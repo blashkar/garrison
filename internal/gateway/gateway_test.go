@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
@@ -48,6 +49,7 @@ type env struct {
 	executor *upstream
 	audit    *bytes.Buffer
 	auditMu  *sync.Mutex
+	handled  int // requests sent that reached the handler, so each one is audited
 }
 
 func id(t *testing.T, path ...string) spiffeid.ID {
@@ -139,16 +141,38 @@ func (e *env) do(c *http.Client, method, path string, body string, header ...str
 	if err != nil {
 		e.t.Fatalf("%s %s: %v", method, path, err)
 	}
+	e.handled++
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b)
 }
 
+// auditLines waits for every handled request's record: the gateway writes it
+// once the response has gone out, so it can land just after the client reads.
+func (e *env) auditLines() []string {
+	e.t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.auditMu.Lock()
+		text := strings.TrimSpace(e.audit.String())
+		e.auditMu.Unlock()
+		var lines []string
+		if text != "" {
+			lines = strings.Split(text, "\n")
+		}
+		if len(lines) >= e.handled || time.Now().After(deadline) {
+			return lines
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func (e *env) lastAudit() audit.Record {
 	e.t.Helper()
-	e.auditMu.Lock()
-	defer e.auditMu.Unlock()
-	lines := strings.Split(strings.TrimSpace(e.audit.String()), "\n")
+	lines := e.auditLines()
+	if len(lines) == 0 {
+		e.t.Fatal("no audit records")
+	}
 	var r audit.Record
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &r); err != nil {
 		e.t.Fatalf("audit: %v", err)
@@ -302,10 +326,7 @@ func TestEveryRequestIsAudited(t *testing.T) { // I9
 	e.do(c, "POST", "/model/x", "{}")
 	e.do(c, "POST", "/mcp", toolCall("send_email"))
 	e.do(c, "GET", "/nope", "")
-	e.auditMu.Lock()
-	n := strings.Count(e.audit.String(), "\n")
-	e.auditMu.Unlock()
-	if n != 3 {
+	if n := len(e.auditLines()); n != 3 {
 		t.Fatalf("%d audit records for 3 requests", n)
 	}
 }

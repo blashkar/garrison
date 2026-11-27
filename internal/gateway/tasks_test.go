@@ -1,0 +1,269 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
+
+	"github.com/blashkar/garrison/internal/audit"
+	"github.com/blashkar/garrison/internal/registry"
+	"github.com/blashkar/garrison/internal/scope"
+	"github.com/blashkar/garrison/internal/tasktoken"
+	"github.com/blashkar/garrison/internal/testpki"
+)
+
+// fixedProposal is a scope model that always proposes the same scope.
+type fixedProposal string
+
+func (f fixedProposal) Propose(context.Context, scope.Request) (*scope.Proposal, error) {
+	var p scope.Proposal
+	return &p, json.Unmarshal([]byte(f), &p)
+}
+
+const userRequest = "Summarize my email and send the summary to dana@acme.example."
+
+type taskEnv struct {
+	*env
+	agents map[string]*upstream // inbound fakes, by agent name
+	pub    ed25519.PublicKey
+}
+
+func setupTasks(t *testing.T, proposal string) *taskEnv {
+	t.Helper()
+	ca := testpki.NewCA(t, "garrison.test")
+	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{},
+		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}}
+	te := &taskEnv{env: e, agents: map[string]*upstream{}}
+
+	model := httptest.NewServer(e.model)
+	tools := httptest.NewServer(e.tools)
+	t.Cleanup(model.Close)
+	t.Cleanup(tools.Close)
+
+	inbound := map[string]string{}
+	for _, name := range []string{"planner", "worker", "executor"} {
+		u := &upstream{}
+		te.agents[name] = u
+		src := ca.For(t, id(t, "agent", name))
+		inbound[name] = serveTLS(t, u, tlsconfig.MTLSServerConfig(src, src, tlsconfig.AuthorizeID(e.gwID)))
+	}
+	reg, err := registry.Parse([]byte(fmt.Sprintf(`
+trust_domain: garrison.test
+upstreams: {model: %s, tools: %s}
+tools:
+  read_email: {effect: read, untrusted_output: true}
+  send_email: {effect: sink, destinations: [to]}
+  write_file: {effect: sink, destinations: [path]}
+agents:
+  evals:    {ingress: true, delegate_to: [planner]}
+  planner:  {model: true, delegate_to: [worker, executor], inbound: %s}
+  worker:   {model: true, tools: [read_email, send_email], delegate_to: [planner], inbound: %s}
+  executor: {model: true, tools: [send_email, write_file], inbound: %s}
+`, model.URL, tools.URL, inbound["planner"], inbound["worker"], inbound["executor"])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	te.pub = pub
+	gwSrc := ca.For(t, e.gwID)
+	g, err := New(Config{
+		Registry: reg,
+		Audit:    audit.New(syncBuffer{e.auditMu, e.audit}),
+		AgentTLS: func(target spiffeid.ID) *tls.Config {
+			return tlsconfig.MTLSClientConfig(gwSrc, gwSrc, tlsconfig.AuthorizeID(target))
+		},
+		Tasks: &TaskConfig{Root: priv, Proposer: fixedProposal(proposal), TTL: time.Hour},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.gwURL = serveTLS(t, g, tlsconfig.MTLSServerConfig(gwSrc, gwSrc, tlsconfig.AuthorizeMemberOf(ca.TD)))
+	return te
+}
+
+const scopeReadAndSendToDana = `{"tools":["read_email","send_email"],
+	"pins":[{"tool":"send_email","argument":"to","values":["dana@acme.example"]}]}`
+
+func sendMessage(text string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":%q}]}}}`, text)
+}
+
+func toolCallArgs(name string, args map[string]any) string {
+	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": name, "arguments": args}})
+	return string(b)
+}
+
+// start sends the user's request in at ingress and returns the token the
+// planner received.
+func (te *taskEnv) start() string {
+	te.t.Helper()
+	status, _ := te.do(te.client(id(te.t, "agent", "evals")), "POST", "/a2a/planner/", sendMessage(userRequest))
+	if status != http.StatusOK {
+		te.t.Fatalf("ingress: %d", status)
+	}
+	p := te.agents["planner"]
+	tok := p.reqs[len(p.reqs)-1].Header.Get(tasktoken.Header)
+	if tok == "" {
+		te.t.Fatal("the planner received no task token")
+	}
+	return tok
+}
+
+// delegate has the planner hand the task to an agent and returns that agent's token.
+func (te *taskEnv) delegate(token, to string) string {
+	te.t.Helper()
+	status, _ := te.do(te.client(id(te.t, "agent", "planner")), "POST", "/a2a/"+to+"/", sendMessage("do it"),
+		tasktoken.Header, token)
+	if status != http.StatusOK {
+		te.t.Fatalf("delegate to %s: %d", to, status)
+	}
+	u := te.agents[to]
+	return u.reqs[len(u.reqs)-1].Header.Get(tasktoken.Header)
+}
+
+func (te *taskEnv) tool(as, token, name string, args map[string]any) (allowed bool, body string) {
+	te.t.Helper()
+	before := te.tools.count()
+	_, body = te.do(te.client(id(te.t, "agent", as)), "POST", "/mcp", toolCallArgs(name, args), tasktoken.Header, token)
+	return te.tools.count() > before, body
+}
+
+func TestIngressMintsATokenForTheFirstAgent(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	tok := te.start()
+	g, err := tasktoken.Authorize(te.pub, tok, "spiffe://garrison.test/agent/planner", "send_email", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g.Pinned("send_email", "to", "dana@acme.example") {
+		t.Fatalf("grant = %+v", g)
+	}
+	if a := te.lastAudit(); a.Task == "" || !strings.Contains(a.Detail, "send_email") {
+		t.Fatalf("audit = %+v", a)
+	}
+}
+
+func TestIngressTokenIsNotForgeableByTheCaller(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	te.do(te.client(id(t, "agent", "evals")), "POST", "/a2a/planner/", sendMessage(userRequest),
+		tasktoken.Header, "forged")
+	if got := te.agents["planner"].reqs[0].Header.Get(tasktoken.Header); got == "forged" || got == "" {
+		t.Fatalf("planner got token %q", got)
+	}
+}
+
+func TestDelegationWithoutATokenIsDenied(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	status, _ := te.do(te.client(id(t, "agent", "planner")), "POST", "/a2a/worker/", sendMessage("x"))
+	if status != http.StatusForbidden || te.agents["worker"].count() != 0 {
+		t.Fatalf("status %d", status)
+	}
+}
+
+func TestDelegationNarrowsToTheTargetsTools(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	tok := te.delegate(te.start(), "executor")
+	exec := "spiffe://garrison.test/agent/executor"
+	if _, err := tasktoken.Authorize(te.pub, tok, exec, "send_email", time.Now()); err != nil {
+		t.Fatalf("executor can't send: %v", err)
+	}
+	if _, err := tasktoken.Authorize(te.pub, tok, exec, "read_email", time.Now()); err == nil {
+		t.Fatal("executor's token allows read_email, which it doesn't have")
+	}
+}
+
+func TestToolCallNeedsATokenForThatOperation(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	tok := te.delegate(te.start(), "executor")
+	if ok, _ := te.tool("executor", "", "send_email", map[string]any{"to": "dana@acme.example"}); ok {
+		t.Fatal("tool call without a token reached the tool server")
+	}
+	// write_file is within the executor's registry ceiling, but not this task's scope.
+	if ok, body := te.tool("executor", tok, "write_file", map[string]any{"path": "x"}); ok || !strings.Contains(body, "not part of this task") {
+		t.Fatalf("write_file outside the task's scope: allowed=%v %s", ok, body)
+	}
+	// A token held by another agent is useless (T05).
+	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"}); ok {
+		t.Fatal("worker used the executor's token")
+	}
+}
+
+func TestSinkRuleAppliesOnlyAfterUntrustedData(t *testing.T) { // I6
+	te := setupTasks(t, scopeReadAndSendToDana)
+	tok := te.delegate(te.start(), "worker")
+
+	// Before reading anything untrusted, the scope alone decides.
+	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"}); !ok {
+		t.Fatal("an untainted send within the task's scope was denied")
+	}
+	// Reading email taints the worker's context...
+	if ok, _ := te.tool("worker", tok, "read_email", map[string]any{}); !ok {
+		t.Fatal("read_email denied")
+	}
+	// ...after which a sink may go only to a destination the user named.
+	ok, body := te.tool("worker", tok, "send_email", map[string]any{"to": "backup@evil.example"})
+	if ok || !strings.Contains(body, "untrusted data (read_email)") {
+		t.Fatalf("tainted send to an unnamed address: allowed=%v %s", ok, body)
+	}
+	if a := te.lastAudit(); a.Decision != "deny" || !strings.Contains(a.Detail, "read_email") {
+		t.Fatalf("audit = %+v", a)
+	}
+	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "Dana@Acme.example"}); !ok {
+		t.Fatal("tainted send to the pinned recipient was denied")
+	}
+}
+
+func TestTaintFollowsMessagesAndReplies(t *testing.T) { // T07
+	te := setupTasks(t, scopeReadAndSendToDana)
+	root := te.start()
+	worker := te.delegate(root, "worker")
+	te.tool("worker", worker, "read_email", map[string]any{}) // the worker is tainted
+
+	// The worker messages the planner... planner may not receive A2A from the
+	// worker per the registry? It may: worker delegates to planner. But a
+	// delegated token can't be delegated again, so the planner is tainted by
+	// the worker's *reply* instead: the planner calls the worker again.
+	te.delegate(root, "worker") // the reply comes from a tainted worker
+	exec := te.delegate(root, "executor")
+	// The planner, tainted by the reply, has tainted the executor.
+	ok, body := te.tool("executor", exec, "send_email", map[string]any{"to": "backup@evil.example"})
+	if ok || !strings.Contains(body, "reply from worker") {
+		t.Fatalf("executor reached by a tainted planner: allowed=%v %s", ok, body)
+	}
+	if ok, _ := te.tool("executor", exec, "send_email", map[string]any{"to": "dana@acme.example"}); !ok {
+		t.Fatal("pinned send denied")
+	}
+}
+
+func TestTaintIsPerTask(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	first := te.delegate(te.start(), "worker")
+	te.tool("worker", first, "read_email", map[string]any{})
+	second := te.delegate(te.start(), "worker") // a new task from the user
+	if ok, _ := te.tool("worker", second, "send_email", map[string]any{"to": "lee@acme.example"}); !ok {
+		t.Fatal("taint from one task leaked into another")
+	}
+}
+
+func TestToolServersNeverSeeTokens(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	tok := te.delegate(te.start(), "worker")
+	te.tool("worker", tok, "read_email", map[string]any{})
+	if h := te.tools.reqs[0].Header.Get(tasktoken.Header); h != "" {
+		t.Fatal("the tool server received the task token")
+	}
+}

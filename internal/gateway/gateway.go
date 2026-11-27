@@ -41,6 +41,9 @@ type Config struct {
 	// ModelHeaders are added to every model request: the credentials agents
 	// never see (I3). Empty for a local Ollama.
 	ModelHeaders map[string]string
+	// Tasks turns on task tokens and the sink rule (M3). Nil: identity and
+	// registry only (M2).
+	Tasks *TaskConfig
 }
 
 // Gateway is an http.Handler. Serve it behind a TLS listener that requires and
@@ -51,11 +54,15 @@ type Gateway struct {
 	model  *httputil.ReverseProxy
 	tools  *httputil.ReverseProxy
 	agents map[string]*httputil.ReverseProxy
+	taints taints
 }
 
 // New builds a gateway from a validated registry.
 func New(cfg Config) (*Gateway, error) {
 	g := &Gateway{cfg: cfg, agents: map[string]*httputil.ReverseProxy{}}
+	if cfg.Tasks != nil && !cfg.Registry.HasCatalog() {
+		return nil, errors.New("task tokens need a tools catalog in the registry")
+	}
 	var err error
 	if g.model, err = proxyTo(cfg.Registry.ModelURL, "/model", nil); err != nil {
 		return nil, fmt.Errorf("model upstream: %w", err)
@@ -91,13 +98,39 @@ func proxyTo(upstream, prefix string, tr http.RoundTripper) (*httputil.ReversePr
 			pr.Out.URL.RawPath = ""
 			pr.SetURL(u) // joins u's path with the stripped path and sets the Host
 		},
-		Transport:     tr,
-		FlushInterval: -1, // stream SSE and chunked responses as they come
+		Transport:      tr,
+		FlushInterval:  -1, // stream SSE and chunked responses as they come
+		ModifyResponse: runOnResponse,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			slog.Warn("upstream failed", "url", upstream, "err", err)
 			http.Error(w, "garrison: upstream unavailable", http.StatusBadGateway)
 		},
 	}, nil
+}
+
+// recordState is the audit record being built for one request, with the
+// response writer, so any stage can deny.
+type recordState struct {
+	r *audit.Record
+	w http.ResponseWriter
+}
+
+func (s *recordState) deny(status int, reason string) {
+	s.r.Decision, s.r.Reason = "deny", reason
+	http.Error(s.w, "garrison: "+reason, status)
+}
+
+// readBody reads a request body the gateway must inspect and puts it back for
+// forwarding. Too large to inspect is a denial (I8).
+func readBody(r *http.Request, rec *recordState) ([]byte, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxToolBody+1))
+	if err != nil || len(body) > maxToolBody {
+		rec.deny(http.StatusRequestEntityTooLarge, "request too large to inspect")
+		return nil, false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	return body, true
 }
 
 // recorder captures the status code for the audit record.
@@ -123,10 +156,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			slog.Error("audit write failed", "err", err)
 		}
 	}()
-	deny := func(status int, reason string) {
-		rec.Decision, rec.Reason = "deny", reason
-		http.Error(rw, "garrison: "+reason, status)
-	}
+	st := &recordState{r: &rec, w: rw}
+	deny := st.deny
 
 	// 1. Authenticate: the SPIFFE ID comes from the verified certificate only.
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
@@ -166,7 +197,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case path == "/mcp" || strings.HasPrefix(path, "/mcp/"):
 		rec.Route = "tools"
-		g.serveTools(rw, r, agent, &rec, deny)
+		g.serveTools(rw, r, agent, st)
 
 	case strings.HasPrefix(path, "/a2a/"):
 		rec.Route = "a2a"
@@ -181,6 +212,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny(http.StatusForbidden, fmt.Sprintf("%s may not call %s", agent.Name, name))
 			return
 		}
+		if g.cfg.Tasks != nil {
+			var ok bool
+			if r, ok = g.a2aTask(r, agent, g.cfg.Registry.ByName(name), st); !ok {
+				return
+			}
+		}
 		rec.Decision = "allow"
 		proxy.ServeHTTP(rw, r)
 
@@ -194,14 +231,15 @@ type jsonRPC struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
 	Params struct {
-		Name string `json:"name"`
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
 	} `json:"params"`
 }
 
-func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *registry.Agent,
-	rec *audit.Record, deny func(int, string)) {
+func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *registry.Agent, st *recordState) {
+	rec := st.r
 	if len(agent.Tools) == 0 {
-		deny(http.StatusForbidden, "agent may not call tools")
+		st.deny(http.StatusForbidden, "agent may not call tools")
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -209,15 +247,14 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		g.tools.ServeHTTP(w, r)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxToolBody+1))
-	if err != nil || len(body) > maxToolBody {
-		deny(http.StatusRequestEntityTooLarge, "request too large to inspect")
+	body, ok := readBody(r, st)
+	if !ok {
 		return
 	}
 	var msg jsonRPC
 	if err := json.Unmarshal(body, &msg); err != nil {
 		// A batch or malformed body: refuse rather than forward what wasn't inspected.
-		deny(http.StatusBadRequest, "not a single JSON-RPC request")
+		st.deny(http.StatusBadRequest, "not a single JSON-RPC request")
 		return
 	}
 	rec.Method = msg.Method
@@ -229,9 +266,10 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 			return
 		}
 	}
+	if g.cfg.Tasks != nil && !g.toolTask(w, r, agent, &msg, st) {
+		return
+	}
 	rec.Decision = "allow"
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.ContentLength = int64(len(body))
 	g.tools.ServeHTTP(w, r)
 }
 
