@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Checks, from the Mac and from inside the VM, that the agentlab VM is isolated
+# the way lab/agentlab.yaml says. Run it with `make lab-check`.
+#
+# Where a check could pass for the wrong reason (a connection failing because
+# nothing listens, not because it's blocked), it has a control: the same
+# target is shown to be reachable another way first.
+set -uo pipefail
+
+VM=${VM:-agentlab}
+REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}
+OUT_MOUNT=/mnt/lab-out
+fails=0
+
+ok()   { printf 'ok    %s\n' "$1"; }
+fail() { printf 'FAIL  %s\n' "$1"; fails=$((fails + 1)); }
+check() { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else fail "$name"; fi; }
+vm()   { limactl shell --workdir / "$VM" bash -c "$1"; }
+
+if ! limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -qx Running; then
+  echo "VM $VM is not running; start it with: make lab-up" >&2
+  exit 2
+fi
+
+# --- Files --------------------------------------------------------------------
+
+mounts=$(vm "findmnt -rn -t virtiofs -o TARGET,OPTIONS")
+expected=$(printf '%s\n%s\n' "$OUT_MOUNT" "$REPO" | sort)
+actual=$(printf '%s\n' "$mounts" | awk 'NF{print $1}' | sort)
+if [[ "$actual" == "$expected" ]]; then ok "only the repo and .lab-out are shared"
+else fail "only the repo and .lab-out are shared (found: $(echo $actual))"; fi
+
+check "the repo is mounted read-only" \
+  grep -Eq "^${REPO//\//\\/} ([^ ]*,)?ro(,|$)" <<<"$mounts"
+check "writing to the repo fails" \
+  bash -c "! limactl shell --workdir / $VM touch '$REPO/.lab-write-probe' 2>/dev/null"
+check ".lab-out is writable" \
+  vm "touch $OUT_MOUNT/.probe && rm $OUT_MOUNT/.probe"
+check "the Mac's home folder is not visible" \
+  vm "! test -e '$HOME/.ssh' && ! test -e '$HOME/Documents'"
+
+# --- Credentials --------------------------------------------------------------
+
+check "no SSH agent forwarded" \
+  vm '[ -z "${SSH_AUTH_SOCK:-}" ] && ! test -e /run/host-services/ssh-auth.sock'
+check "no SSH private keys in the VM user's ~/.ssh" \
+  vm '! ls ~/.ssh/id_* 2>/dev/null | grep -v "\.pub$" | grep -q .'
+
+# --- The VM can't reach the Mac -----------------------------------------------
+
+port=$((40000 + RANDOM % 20000))
+nc -lk 127.0.0.1 "$port" >/dev/null 2>&1 &
+listener=$!
+trap 'kill $listener 2>/dev/null' EXIT
+sleep 0.5
+check "control: a listener on the Mac's 127.0.0.1:$port accepts connections" nc -z -w 2 127.0.0.1 "$port"
+
+before=$(vm "sudo nft -j list table inet agentlab_hostblock" | grep -o '"packets": *[0-9]*' | grep -o '[0-9]*$' | head -1)
+check "the VM can't connect to the Mac (host.lima.internal:$port)" \
+  vm "! timeout 3 bash -c '</dev/tcp/host.lima.internal/$port'"
+after=$(vm "sudo nft -j list table inet agentlab_hostblock" | grep -o '"packets": *[0-9]*' | grep -o '[0-9]*$' | head -1)
+if [[ -n "$before" && -n "$after" && "$after" -gt "$before" ]]; then
+  ok "control: it was the agentlab_hostblock rule that rejected it"
+else
+  fail "control: it was the agentlab_hostblock rule that rejected it (counter $before -> $after)"
+fi
+
+# --- Port forwarding ----------------------------------------------------------
+
+serve() { vm "mkdir -p /tmp/empty && cd /tmp/empty && nohup timeout 20 python3 -m http.server $1 --bind 127.0.0.1 >/dev/null 2>&1 &"; }
+reachable() { for _ in 1 2 3 4 5 6 7 8; do nc -z -w 1 127.0.0.1 "$1" 2>/dev/null && return 0; sleep 1; done; return 1; }
+
+serve 8085
+check "control: a dashboard port (8085) is forwarded to the Mac" reachable 8085
+other=$((20000 + RANDOM % 10000))
+serve "$other"
+check "any other port ($other) is not forwarded" bash -c "! nc -z -w 1 127.0.0.1 $other && sleep 4 && ! nc -z -w 1 127.0.0.1 $other"
+
+# --- Containers ---------------------------------------------------------------
+
+check "Docker runs rootless" vm "docker info --format '{{.SecurityOptions}}' | grep -q rootless"
+check "Docker can't see the Mac's home folder either" \
+  vm "! docker run --rm -v '$HOME':/h:ro busybox:1.37 test -e /h/.ssh"
+
+# --- Outbound ----------------------------------------------------------------
+
+check "DNS works (Lima's resolver on the Mac is the one allowed exception)" \
+  vm "getent hosts github.com"
+check "the VM can reach the internet over HTTPS (needed for model APIs)" \
+  vm "curl -fsS -o /dev/null -m 10 https://github.com"
+
+echo
+if ((fails)); then echo "$fails check(s) failed"; exit 1; fi
+echo "all checks passed"

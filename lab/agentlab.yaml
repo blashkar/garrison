@@ -1,0 +1,116 @@
+# agentlab: the Lima VM this project's agents, attacks and evals run in.
+#
+# Create it with `make lab-up`, not `limactl` directly: the Makefile adds the
+# two mounts below, which need this checkout's absolute path.
+#
+# What this VM is for: running deliberately vulnerable agents and attack
+# payloads without giving them a way back to the Mac. Every setting here is
+# about that, and `make lab-check` (lab/check.sh) tests each one from inside.
+#
+#   - Mounts: this repo READ-ONLY, plus .lab-out/ writable for results.
+#     Nothing else from the Mac, and not the home folder Lima shares by default.
+#     The repo is read-only because a writable .git/ would let code in the VM
+#     plant hooks or a core.fsmonitor command that git on the Mac would run.
+#   - No SSH agent forwarding and no ~/.ssh keys: the VM can't use your keys.
+#   - The VM can't open connections to the Mac (host.lima.internal), so it
+#     can't reach services listening on the Mac's localhost (Ollama, dev servers).
+#   - Only ports 8080-8099 in the VM are forwarded to the Mac's 127.0.0.1,
+#     for dashboards. Lima forwards every port by default.
+#   - Docker runs rootless: a container escape lands as an unprivileged user.
+
+minimumLimaVersion: 2.0.0
+
+# Ubuntu LTS cloud image, pinned by digest in Lima's template.
+# Deliberately NOT template:_default/mounts, which shares the home folder.
+base:
+- template:_images/ubuntu-lts
+
+vmType: vz
+cpus: 6
+memory: 16GiB
+disk: 60GiB
+
+# Set by `make lab-up` (repo read-only, .lab-out writable). Empty here so that
+# a plain `limactl create lab/agentlab.yaml` shares nothing at all.
+mounts: []
+
+ssh:
+  forwardAgent: false
+  loadDotSSHPubKeys: false
+  forwardX11: false
+
+# Docker is installed by the provisioning below, not Lima's containerd.
+containerd:
+  system: false
+  user: false
+
+portForwards:
+# Dashboards only.
+- guestPortRange: [8080, 8099]
+  hostIP: 127.0.0.1
+# Everything else stays inside the VM.
+- guestIP: 0.0.0.0
+  guestIPMustBeZero: false
+  proto: any
+  ignore: true
+- guestIP: 127.0.0.1
+  proto: any
+  ignore: true
+
+provision:
+# Block the VM from opening connections to the Mac. host.lima.internal is the
+# Mac's loopback as seen from the VM. The one exception is port 53: with vz,
+# the VM's DNS server is Lima's resolver at that same address. Lima itself talks
+# to the VM over vsock, so it's unaffected. Runs on every boot; replaces the
+# table so it stays idempotent.
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eu -o pipefail
+    command -v nft >/dev/null || { apt-get update -q && apt-get install -yq nftables; }
+    host_ip=$(getent ahostsv4 host.lima.internal | awk 'NR==1{print $1}')
+    host_ip=${host_ip:-192.168.5.2}
+    nft -f - <<EOF
+    table inet agentlab_hostblock
+    delete table inet agentlab_hostblock
+    table inet agentlab_hostblock {
+      chain out {
+        type filter hook output priority 0; policy accept;
+        ip daddr $host_ip udp dport 53 accept
+        ip daddr $host_ip tcp dport 53 accept
+        ip daddr $host_ip ct state new counter reject
+      }
+    }
+    EOF
+# Rootless Docker, as in Lima's docker template.
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    command -v docker >/dev/null 2>&1 && exit 0
+    export DEBIAN_FRONTEND=noninteractive
+    curl -fsSL https://get.docker.com | sh
+    systemctl disable --now docker.service docker.socket containerd.service containerd.socket || true
+    systemctl mask docker.service docker.socket containerd.service containerd.socket || true
+    apt-get install -y uidmap dbus-user-session make jq python3
+- mode: user
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    systemctl --user start dbus
+    docker context inspect rootless >/dev/null 2>&1 || dockerd-rootless-setuptool.sh install
+    docker context use rootless
+
+probes:
+- script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    if ! timeout 60s bash -c "until command -v docker >/dev/null 2>&1; do sleep 3; done"; then
+      echo >&2 "docker is not installed yet"
+      exit 1
+    fi
+    if ! timeout 60s bash -c "until pgrep rootlesskit; do sleep 3; done"; then
+      echo >&2 "rootlesskit (used by rootless docker) is not running"
+      exit 1
+    fi
+  hint: See "/var/log/cloud-init-output.log" in the guest
