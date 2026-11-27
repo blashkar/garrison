@@ -39,7 +39,7 @@ garrison's agents are deliberately attacked, so they never run on the developer'
 
 - **Files:** only this repo, read-only (a writable `.git/` would let code in the VM plant hooks that git on the Mac runs), and `.lab-out/` for results. Not the home folder, which Lima shares by default.
 - **Credentials:** no SSH agent forwarding, no keys.
-- **The Mac:** the VM can't open connections to it, except DNS to Lima's own resolver.
+- **The Mac:** the VM can't open connections to it, except DNS to Lima's own resolver and Ollama on port 11434. Models run on the Mac because VMs get no GPU; Ollama listens only on the Mac's loopback, and inside the VM only the gateway has a route to it.
 - **Ports:** only 8080–8099 are forwarded, for dashboards.
 - **Containers:** Docker runs rootless.
 
@@ -64,15 +64,17 @@ ok    no SSH private keys in the VM user's ~/.ssh
 ok    control: a listener on the Mac's 127.0.0.1:42805 accepts connections
 ok    the VM can't connect to the Mac (host.lima.internal:42805)
 ok    control: it was the agentlab_hostblock rule that rejected it
+ok    Ollama listens only on the Mac's loopback, not the network
+ok    the VM can reach port 11434 on the Mac (Ollama, the one allowed port)
 ok    control: a dashboard port (8085) is forwarded to the Mac
-ok    any other port (20663) is not forwarded
+ok    any other port (28938) is not forwarded
 ok    Docker runs rootless
 ok    Docker can't see the Mac's home folder either
-ok    DNS works (Lima's resolver on the Mac is the one allowed exception)
+ok    DNS works (Lima's resolver on the Mac is allowed)
 ok    the VM can reach the internet over HTTPS (needed for model APIs)
 ```
 
-**What it doesn't cover:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Docker is installed with `get.docker.com`, as in Lima's template, not pinned.
+**What it doesn't cover:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Anything that reaches Ollama can use its whole API, including pulling or deleting models. Docker is installed with `get.docker.com`, as in Lima's template, not pinned.
 
 ## License
 

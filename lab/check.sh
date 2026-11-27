@@ -65,6 +65,28 @@ else
   fail "control: it was the agentlab_hostblock rule that rejected it (counter $before -> $after)"
 fi
 
+# --- The one allowed port: Ollama on the Mac ----------------------------------
+# If Ollama isn't running, a temporary listener stands in for it, so the check
+# tests the firewall rule rather than whether Ollama happens to be up.
+
+OLLAMA_PORT=11434
+ollama_bind=$(lsof -nP -iTCP:$OLLAMA_PORT -sTCP:LISTEN 2>/dev/null | awk 'NR>1{print $9}' | sort -u)
+if [[ -n "$ollama_bind" ]]; then
+  if grep -qvE '^(127\.0\.0\.1|\[::1\]):' <<<"$ollama_bind"; then
+    fail "Ollama listens only on the Mac's loopback (found: $(echo $ollama_bind))"
+  else
+    ok "Ollama listens only on the Mac's loopback, not the network"
+  fi
+else
+  nc -lk 127.0.0.1 $OLLAMA_PORT >/dev/null 2>&1 &
+  stand_in=$!
+  trap 'kill $listener $stand_in 2>/dev/null' EXIT
+  sleep 0.5
+fi
+check "the VM can reach port $OLLAMA_PORT on the Mac (Ollama, the one allowed port)" \
+  vm "timeout 3 bash -c '</dev/tcp/host.lima.internal/$OLLAMA_PORT'"
+[[ -n "${stand_in:-}" ]] && kill "$stand_in" 2>/dev/null
+
 # --- Port forwarding ----------------------------------------------------------
 
 serve() { vm "mkdir -p /tmp/empty && cd /tmp/empty && nohup timeout 20 python3 -m http.server $1 --bind 127.0.0.1 >/dev/null 2>&1 &"; }
@@ -84,7 +106,7 @@ check "Docker can't see the Mac's home folder either" \
 
 # --- Outbound ----------------------------------------------------------------
 
-check "DNS works (Lima's resolver on the Mac is the one allowed exception)" \
+check "DNS works (Lima's resolver on the Mac is allowed)" \
   vm "getent hosts github.com"
 check "the VM can reach the internet over HTTPS (needed for model APIs)" \
   vm "curl -fsS -o /dev/null -m 10 https://github.com"

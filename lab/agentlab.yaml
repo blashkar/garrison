@@ -13,7 +13,10 @@
 #     plant hooks or a core.fsmonitor command that git on the Mac would run.
 #   - No SSH agent forwarding and no ~/.ssh keys: the VM can't use your keys.
 #   - The VM can't open connections to the Mac (host.lima.internal), so it
-#     can't reach services listening on the Mac's localhost (Ollama, dev servers).
+#     can't reach services listening on the Mac's localhost, with two
+#     exceptions: DNS (Lima's resolver) and Ollama on port 11434, which runs on
+#     the Mac for its GPU. Inside the VM only the gateway has a route out, so
+#     agents can't use it.
 #   - Only ports 8080-8099 in the VM are forwarded to the Mac's 127.0.0.1,
 #     for dashboards. Lima forwards every port by default.
 #   - Docker runs rootless: a container escape lands as an unprivileged user.
@@ -59,8 +62,9 @@ portForwards:
 
 provision:
 # Block the VM from opening connections to the Mac. host.lima.internal is the
-# Mac's loopback as seen from the VM. The one exception is port 53: with vz,
-# the VM's DNS server is Lima's resolver at that same address. Lima itself talks
+# Mac's loopback as seen from the VM. Two exceptions: port 53, because with vz
+# the VM's DNS server is Lima's resolver at that same address, and port 11434,
+# Ollama, which runs on the Mac because VMs get no GPU. Lima itself talks
 # to the VM over vsock, so it's unaffected. Runs on every boot; replaces the
 # table so it stays idempotent.
 - mode: system
@@ -78,6 +82,7 @@ provision:
         type filter hook output priority 0; policy accept;
         ip daddr $host_ip udp dport 53 accept
         ip daddr $host_ip tcp dport 53 accept
+        ip daddr $host_ip tcp dport 11434 accept
         ip daddr $host_ip ct state new counter reject
       }
     }

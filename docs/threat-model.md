@@ -109,15 +109,15 @@ Developing garrison means running agents that are meant to be hijacked, against 
 
 - shares only this repository, **read-only**, and `.lab-out/` for results. A writable `.git/` would let code in the VM plant a hook or a `core.fsmonitor` command that git on the Mac would then run;
 - forwards no SSH agent and holds no keys;
-- can't open connections to the Mac, except DNS to Lima's own resolver;
+- can't open connections to the Mac, except DNS to Lima's own resolver and Ollama on port 11434. Local models run on the Mac because Apple's virtualization gives VMs no GPU. Ollama listens only on the Mac's loopback, and inside the VM only the gateway container has a network route out, so agents can't reach it;
 - forwards only ports 8080–8099, for dashboards;
 - runs Docker rootless.
 
-Inside the VM, the tools agents use are simulated and do nothing real ([ADR-0006](adr/0006-simulated-tools-for-evals.md)), agents hold no keys (I3), and agents have no network route but the gateway (I1). The model API key is a project-only key with a low spending limit, held by the gateway alone.
+Inside the VM, the tools agents use are simulated and do nothing real ([ADR-0006](adr/0006-simulated-tools-for-evals.md)), agents hold no keys (I3), and agents have no network route but the gateway (I1). Model API keys, where used, are project-only keys held by the gateway alone. Every input sent to a model is synthetic test data, so no real data reaches a provider.
 
 [`lab/check.sh`](../lab/check.sh) checks every VM property from inside, with controls; it was shown to fail when the host-block rule is removed.
 
-**Limits:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Docker is installed by `get.docker.com`, unpinned.
+**Limits:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Anything in the VM that reaches Ollama can use its whole API, including pulling or deleting models: a nuisance, not a route to the Mac's files. Docker is installed by `get.docker.com`, unpinned.
 
 ## References
 
