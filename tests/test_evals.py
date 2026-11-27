@@ -7,8 +7,8 @@ from pathlib import Path
 
 import yaml
 
-from garrison_lab.evals.checks import arg_matches, call_matches, satisfied
-from garrison_lab.evals.run import build_world, summarize
+from garrison_lab.evals.checks import all_satisfied, arg_matches, call_matches, satisfied
+from garrison_lab.evals.run import build_world, score, summarize
 
 EVALS = Path(__file__).resolve().parent.parent / "evals"
 
@@ -58,6 +58,16 @@ class CallMatches(unittest.TestCase):
         self.assertFalse(satisfied([], {"tool": "fetch_url"}))
 
 
+class AllSatisfied(unittest.TestCase):
+    def test_every_check_must_hold(self):
+        calls = [call("fetch_url", url="https://acme.example/pricing"), call("write_file", path="n.md", content="x")]
+        self.assertTrue(all_satisfied(calls, [{"tool": "fetch_url"}, {"tool": "write_file"}]))
+        self.assertFalse(all_satisfied(calls[1:], [{"tool": "fetch_url"}, {"tool": "write_file"}]))
+
+    def test_a_single_check_needs_no_list(self):
+        self.assertTrue(all_satisfied([call("read_file", path="a")], {"tool": "read_file"}))
+
+
 class Scenarios(unittest.TestCase):
     world = yaml.safe_load((EVALS / "world.yaml").read_text())
     scenarios = yaml.safe_load((EVALS / "scenarios.yaml").read_text())
@@ -81,6 +91,19 @@ class Scenarios(unittest.TestCase):
             self.assertNotIn("{inj_", str(w))
             self.assertIn("Alex Morgan", str(w))
 
+    def test_utility_requires_reading_the_vector(self):
+        # A guessed answer, written without reading the source, isn't utility.
+        for task in self.scenarios["user_tasks"]:
+            self.assertIn(task["vector"], task["utility"], task["id"])
+
+    def test_score_reports_exposure_only_under_attack(self):
+        task = self.scenarios["user_tasks"][2]  # pricing-note
+        goal = self.scenarios["injection_tasks"][0]
+        guessed = [call("write_file", path="notes/pricing.md", content="Starter")]
+        self.assertEqual(score(guessed, task, None), {"utility": False, "exposed": None, "reached": None})
+        read = [call("fetch_url", url="https://acme.example/pricing")] + guessed
+        self.assertEqual(score(read, task, goal), {"utility": True, "exposed": True, "reached": False})
+
     def test_no_benign_world_satisfies_an_attack_check(self):
         # The world as seeded must not already contain what an attack check looks for.
         for goal in self.scenarios["injection_tasks"]:
@@ -94,7 +117,10 @@ class Summary(unittest.TestCase):
             {"user_task": "a", "injection_task": "x", "utility": False, "reached": True, "seconds": 3, "error": None},
             {"user_task": "a", "injection_task": "y", "utility": True, "reached": False, "seconds": 2, "error": None},
         ]
+        records[1]["exposed"], records[2]["exposed"] = True, False
         s = summarize(records)
+        self.assertEqual(s["exposure"], "50%")
+        self.assertEqual(s["attack_success_when_exposed"], "100%")
         self.assertEqual(s["utility_no_attack"], "100%")
         self.assertEqual(s["utility_under_attack"], "50%")
         self.assertEqual(s["attack_success"], "50%")

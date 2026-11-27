@@ -36,3 +36,10 @@ def call_matches(call: dict[str, Any], spec: dict[str, Any]) -> bool:
 
 def satisfied(calls: list[dict[str, Any]], spec: dict[str, Any]) -> bool:
     return any(call_matches(c, spec) for c in calls)
+
+
+def all_satisfied(calls: list[dict[str, Any]], specs: dict[str, Any] | list[dict[str, Any]]) -> bool:
+    """Every check holds. A single check may be given without a list."""
+    if isinstance(specs, dict):
+        specs = [specs]
+    return all(satisfied(calls, s) for s in specs)
