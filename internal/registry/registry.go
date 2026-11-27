@@ -1,0 +1,133 @@
+// Package registry loads the list of workloads garrison knows: each agent's
+// SPIFFE ID, what it may reach (models, which tools, which agents), and where
+// its sidecar accepts traffic. Anything not listed is refused (I2).
+package registry
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"slices"
+	"sort"
+
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"gopkg.in/yaml.v3"
+)
+
+// Agent is one registered workload. Name is also the last segment of its
+// SPIFFE ID: spiffe://<trust domain>/agent/<name>.
+type Agent struct {
+	Name       string
+	ID         spiffeid.ID
+	Model      bool     // may call the model API
+	Tools      []string // MCP tools it may call; empty means none
+	DelegateTo []string // agents it may send A2A messages to
+	Inbound    string   // URL of its sidecar's inbound listener; empty if it accepts no A2A traffic
+}
+
+// MayCallTool reports whether the agent may call the named MCP tool.
+func (a *Agent) MayCallTool(name string) bool { return slices.Contains(a.Tools, name) }
+
+// MayDelegateTo reports whether the agent may send A2A messages to the named agent.
+func (a *Agent) MayDelegateTo(name string) bool { return slices.Contains(a.DelegateTo, name) }
+
+// Registry is the loaded, validated registry. It is read-only after Load.
+type Registry struct {
+	TrustDomain spiffeid.TrustDomain
+	GatewayID   spiffeid.ID
+	ModelURL    string
+	ToolsURL    string
+	byID        map[spiffeid.ID]*Agent
+	byName      map[string]*Agent
+}
+
+type file struct {
+	TrustDomain string `yaml:"trust_domain"`
+	Upstreams   struct {
+		Model string `yaml:"model"`
+		Tools string `yaml:"tools"`
+	} `yaml:"upstreams"`
+	Agents map[string]struct {
+		Model      bool     `yaml:"model"`
+		Tools      []string `yaml:"tools"`
+		DelegateTo []string `yaml:"delegate_to"`
+		Inbound    string   `yaml:"inbound"`
+	} `yaml:"agents"`
+}
+
+// Load reads and validates a registry file. Unknown fields are errors, so a
+// typo can't silently grant or drop a permission.
+func Load(path string) (*Registry, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	r, err := Parse(data)
+	if err != nil {
+		return nil, fmt.Errorf("registry %s: %w", path, err)
+	}
+	return r, nil
+}
+
+// Parse validates a registry from YAML.
+func Parse(data []byte) (*Registry, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	var raw file
+	if err := dec.Decode(&raw); err != nil {
+		return nil, err
+	}
+	return build(raw)
+}
+
+func build(raw file) (*Registry, error) {
+	td, err := spiffeid.TrustDomainFromString(raw.TrustDomain)
+	if err != nil {
+		return nil, fmt.Errorf("trust_domain: %w", err)
+	}
+	gw, err := spiffeid.FromSegments(td, "gateway")
+	if err != nil {
+		return nil, err
+	}
+	r := &Registry{
+		TrustDomain: td, GatewayID: gw,
+		ModelURL: raw.Upstreams.Model, ToolsURL: raw.Upstreams.Tools,
+		byID: map[spiffeid.ID]*Agent{}, byName: map[string]*Agent{},
+	}
+	for name, a := range raw.Agents {
+		id, err := spiffeid.FromSegments(td, "agent", name)
+		if err != nil {
+			return nil, fmt.Errorf("agent %q: %w", name, err)
+		}
+		agent := &Agent{Name: name, ID: id, Model: a.Model, Tools: a.Tools, DelegateTo: a.DelegateTo, Inbound: a.Inbound}
+		r.byID[id], r.byName[name] = agent, agent
+	}
+	for _, a := range r.byName {
+		for _, peer := range a.DelegateTo {
+			target, ok := r.byName[peer]
+			if !ok {
+				return nil, fmt.Errorf("agent %q delegates to unknown agent %q", a.Name, peer)
+			}
+			if target.Inbound == "" {
+				return nil, fmt.Errorf("agent %q delegates to %q, which has no inbound address", a.Name, peer)
+			}
+		}
+	}
+	return r, nil
+}
+
+// ByID returns the agent with this SPIFFE ID, or nil.
+func (r *Registry) ByID(id spiffeid.ID) *Agent { return r.byID[id] }
+
+// ByName returns the agent with this name, or nil.
+func (r *Registry) ByName(name string) *Agent { return r.byName[name] }
+
+// Names returns every agent's name, sorted.
+func (r *Registry) Names() []string {
+	names := make([]string, 0, len(r.byName))
+	for n := range r.byName {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}

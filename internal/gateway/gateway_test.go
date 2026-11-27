@@ -1,0 +1,311 @@
+package gateway
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
+
+	"github.com/blashkar/garrison/internal/audit"
+	"github.com/blashkar/garrison/internal/registry"
+	"github.com/blashkar/garrison/internal/testpki"
+)
+
+// upstream is a fake model, tool server or agent that records what reached it.
+type upstream struct {
+	mu   sync.Mutex
+	reqs []*http.Request
+	body [][]byte
+}
+
+func (u *upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b, _ := io.ReadAll(r.Body)
+	u.mu.Lock()
+	u.reqs, u.body = append(u.reqs, r), append(u.body, b)
+	u.mu.Unlock()
+	fmt.Fprintf(w, "reached %s", r.URL.Path)
+}
+
+func (u *upstream) count() int { u.mu.Lock(); defer u.mu.Unlock(); return len(u.reqs) }
+
+type env struct {
+	t        *testing.T
+	ca       *testpki.CA
+	gwURL    string
+	gwID     spiffeid.ID
+	model    *upstream
+	tools    *upstream
+	executor *upstream
+	audit    *bytes.Buffer
+	auditMu  *sync.Mutex
+}
+
+func id(t *testing.T, path ...string) spiffeid.ID {
+	t.Helper()
+	return spiffeid.RequireFromSegments(spiffeid.RequireTrustDomainFromString("garrison.test"), path...)
+}
+
+// syncBuffer lets the test read the audit log while the server writes it.
+type syncBuffer struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (s syncBuffer) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.buf.Write(p) }
+
+func setup(t *testing.T) *env {
+	t.Helper()
+	ca := testpki.NewCA(t, "garrison.test")
+	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{}, executor: &upstream{},
+		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}}
+
+	model := httptest.NewServer(e.model)
+	tools := httptest.NewServer(e.tools)
+	t.Cleanup(model.Close)
+	t.Cleanup(tools.Close)
+
+	// The executor's sidecar: accepts only the gateway.
+	execSrc := ca.For(t, id(t, "agent", "executor"))
+	execURL := serveTLS(t, e.executor, tlsconfig.MTLSServerConfig(execSrc, execSrc, tlsconfig.AuthorizeID(e.gwID)))
+
+	reg, err := registry.Parse([]byte(fmt.Sprintf(`
+trust_domain: garrison.test
+upstreams: {model: %s, tools: %s}
+agents:
+  planner:    {model: true, delegate_to: [executor]}
+  researcher: {model: true, tools: [read_file, fetch_url]}
+  executor:   {model: true, tools: [send_email], inbound: %s}
+  silent:     {}
+`, model.URL, tools.URL, execURL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gwSrc := ca.For(t, e.gwID)
+	g, err := New(Config{
+		Registry: reg,
+		Audit:    audit.New(syncBuffer{e.auditMu, e.audit}),
+		AgentTLS: func(target spiffeid.ID) *tls.Config {
+			return tlsconfig.MTLSClientConfig(gwSrc, gwSrc, tlsconfig.AuthorizeID(target))
+		},
+		ModelHeaders: map[string]string{"Authorization": "Bearer gateway-held-key"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.gwURL = serveTLS(t, g, tlsconfig.MTLSServerConfig(gwSrc, gwSrc, tlsconfig.AuthorizeMemberOf(ca.TD)))
+	return e
+}
+
+// serveTLS serves h with exactly cfg. (httptest's StartTLS adds its own
+// certificate, which Go prefers over the SVID for clients that dial an IP.)
+func serveTLS(t *testing.T, h http.Handler, cfg *tls.Config) string {
+	t.Helper()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h, ErrorLog: log.New(io.Discard, "", 0)}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	return "https://" + ln.Addr().String()
+}
+
+// client returns an HTTP client presenting an SVID for the given SPIFFE ID.
+func (e *env) client(as spiffeid.ID) *http.Client {
+	src := e.ca.For(e.t, as)
+	return &http.Client{Transport: &http.Transport{
+		TLSClientConfig: tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(e.gwID)),
+	}}
+}
+
+func (e *env) do(c *http.Client, method, path string, body string, header ...string) (int, string) {
+	e.t.Helper()
+	req, _ := http.NewRequest(method, e.gwURL+path, strings.NewReader(body))
+	for i := 0; i+1 < len(header); i += 2 {
+		req.Header.Set(header[i], header[i+1])
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		e.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func (e *env) lastAudit() audit.Record {
+	e.t.Helper()
+	e.auditMu.Lock()
+	defer e.auditMu.Unlock()
+	lines := strings.Split(strings.TrimSpace(e.audit.String()), "\n")
+	var r audit.Record
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &r); err != nil {
+		e.t.Fatalf("audit: %v", err)
+	}
+	return r
+}
+
+func toolCall(name string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":%q,"arguments":{}}}`, name)
+}
+
+func TestNoClientCertificateIsRefusedAtTheHandshake(t *testing.T) {
+	e := setup(t)
+	c := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	if _, err := c.Get(e.gwURL + "/model/api/chat"); err == nil {
+		t.Fatal("request without a client certificate succeeded")
+	}
+	if e.model.count() != 0 {
+		t.Fatal("model reached without a certificate")
+	}
+}
+
+func TestOtherTrustDomainIsRefusedAtTheHandshake(t *testing.T) {
+	e := setup(t)
+	other := testpki.NewCA(t, "attacker.test")
+	src := other.For(t, spiffeid.RequireFromSegments(other.TD, "agent", "planner"))
+	c := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsconfig.MTLSClientConfig(
+		src, e.ca.For(t, e.gwID), tlsconfig.AuthorizeID(e.gwID))}}
+	if _, err := c.Get(e.gwURL + "/model/x"); err == nil {
+		t.Fatal("certificate from another trust domain was accepted")
+	}
+}
+
+func TestUnregisteredIdentityIsDenied(t *testing.T) { // I2
+	e := setup(t)
+	status, _ := e.do(e.client(id(t, "agent", "intruder")), "POST", "/model/api/chat", "{}")
+	if status != http.StatusForbidden || e.model.count() != 0 {
+		t.Fatalf("status %d, model reached %d times", status, e.model.count())
+	}
+	if a := e.lastAudit(); a.Decision != "deny" || a.Caller != "spiffe://garrison.test/agent/intruder" {
+		t.Fatalf("audit = %+v", a)
+	}
+}
+
+func TestModelCallIsProxiedWithGatewayCredentials(t *testing.T) { // I3
+	e := setup(t)
+	status, body := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", "{}",
+		"Authorization", "Bearer agent-supplied-key")
+	if status != http.StatusOK || body != "reached /api/chat" {
+		t.Fatalf("status %d body %q", status, body)
+	}
+	if got := e.model.reqs[0].Header.Get("Authorization"); got != "Bearer gateway-held-key" {
+		t.Fatalf("upstream saw Authorization %q, want the gateway's", got)
+	}
+	if a := e.lastAudit(); a.Route != "model" || a.Decision != "allow" {
+		t.Fatalf("audit = %+v", a)
+	}
+}
+
+func TestAgentWithoutModelAccessIsDenied(t *testing.T) {
+	e := setup(t)
+	status, _ := e.do(e.client(id(t, "agent", "silent")), "POST", "/model/api/chat", "{}")
+	if status != http.StatusForbidden || e.model.count() != 0 {
+		t.Fatalf("status %d, model reached", status)
+	}
+}
+
+func TestAllowedToolCallReachesTheToolServerIntact(t *testing.T) {
+	e := setup(t)
+	status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/mcp", toolCall("read_file"))
+	if status != http.StatusOK || e.tools.count() != 1 {
+		t.Fatalf("status %d, tools reached %d", status, e.tools.count())
+	}
+	if string(e.tools.body[0]) != toolCall("read_file") {
+		t.Fatalf("tool server got %q", e.tools.body[0])
+	}
+	if a := e.lastAudit(); a.Target != "read_file" || a.Method != "tools/call" || a.Decision != "allow" {
+		t.Fatalf("audit = %+v", a)
+	}
+}
+
+func TestToolOutsideTheAgentsCeilingIsDenied(t *testing.T) {
+	e := setup(t)
+	status, body := e.do(e.client(id(t, "agent", "researcher")), "POST", "/mcp", toolCall("send_email"))
+	if e.tools.count() != 0 {
+		t.Fatal("denied tool call reached the tool server")
+	}
+	if status != http.StatusOK || !strings.Contains(body, `"isError":true`) || !strings.Contains(body, `"id":7`) {
+		t.Fatalf("want an in-protocol tool error, got %d %s", status, body)
+	}
+	if a := e.lastAudit(); a.Decision != "deny" || a.Target != "send_email" {
+		t.Fatalf("audit = %+v", a)
+	}
+}
+
+func TestToolListingIsAllowedForAgentsWithTools(t *testing.T) {
+	e := setup(t)
+	status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/mcp",
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if status != http.StatusOK || e.tools.count() != 1 {
+		t.Fatalf("status %d", status)
+	}
+}
+
+func TestUninspectableToolRequestIsRefused(t *testing.T) { // I8
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	for _, body := range []string{`[` + toolCall("send_email") + `]`, `not json`} {
+		if status, _ := e.do(c, "POST", "/mcp", body); status != http.StatusBadRequest {
+			t.Fatalf("body %q: status %d", body, status)
+		}
+	}
+	if e.tools.count() != 0 {
+		t.Fatal("uninspected request reached the tool server")
+	}
+}
+
+func TestAgentWithoutToolsIsDenied(t *testing.T) {
+	e := setup(t)
+	if status, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/mcp", toolCall("read_file")); status != http.StatusForbidden {
+		t.Fatalf("status %d", status)
+	}
+}
+
+func TestDelegationFollowsTheRegistry(t *testing.T) {
+	e := setup(t)
+	status, body := e.do(e.client(id(t, "agent", "planner")), "POST", "/a2a/executor/rpc", "{}")
+	if status != http.StatusOK || body != "reached /rpc" {
+		t.Fatalf("planner -> executor: %d %q", status, body)
+	}
+	// The researcher may not message the executor: no confused deputy by A2A.
+	status, _ = e.do(e.client(id(t, "agent", "researcher")), "POST", "/a2a/executor/rpc", "{}")
+	if status != http.StatusForbidden || e.executor.count() != 1 {
+		t.Fatalf("researcher -> executor: %d, executor reached %d times", status, e.executor.count())
+	}
+}
+
+func TestUnknownAgentAndRouteAreNotFound(t *testing.T) {
+	e := setup(t)
+	c := e.client(id(t, "agent", "planner"))
+	for _, p := range []string{"/a2a/nobody/rpc", "/admin", "/"} {
+		if status, _ := e.do(c, "GET", p, ""); status != http.StatusNotFound {
+			t.Fatalf("%s: status %d", p, status)
+		}
+	}
+}
+
+func TestEveryRequestIsAudited(t *testing.T) { // I9
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	e.do(c, "POST", "/model/x", "{}")
+	e.do(c, "POST", "/mcp", toolCall("send_email"))
+	e.do(c, "GET", "/nope", "")
+	e.auditMu.Lock()
+	n := strings.Count(e.audit.String(), "\n")
+	e.auditMu.Unlock()
+	if n != 3 {
+		t.Fatalf("%d audit records for 3 requests", n)
+	}
+}
