@@ -29,9 +29,10 @@ from typing import Any
 
 import httpx
 import yaml
-from a2a.client import ClientConfig, create_client
+from a2a.client import A2ACardResolver, ClientConfig, create_client
 from a2a.types import Message, Part, Role, SendMessageRequest, TaskState
 
+from garrison_lab.agents.definitions import pin_card_url
 from garrison_lab.evals.checks import satisfied
 
 EVALS_DIR = Path(os.environ.get("EVALS_DIR", "/app/evals"))
@@ -170,7 +171,8 @@ async def main_async(args: argparse.Namespace) -> int:
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
 
     http = httpx.AsyncClient(timeout=args.timeout + 60)
-    client = create_client(args.planner, client_config=ClientConfig(streaming=False, httpx_client=http))
+    card = pin_card_url(await A2ACardResolver(http, args.planner).get_agent_card(), args.planner)
+    client = create_client(card, client_config=ClientConfig(streaming=False, httpx_client=http))
     if inspect.isawaitable(client):
         client = await client
 

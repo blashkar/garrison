@@ -6,7 +6,7 @@ OUT  := $(CURDIR)/.lab-out
 # in lab/agentlab.yaml: the repo read-only, .lab-out writable at /mnt/lab-out.
 MOUNTS := [{"location":"$(REPO)","writable":false},{"location":"$(OUT)","mountPoint":"/mnt/lab-out","writable":true}]
 
-.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan app-build app-up app-down app-logs eval test
+.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan app-build app-up app-down app-logs eval test gateway-build m2-up m2-down m2-logs m2-eval m2-check
 
 lab-up: ## Create (first time) and start the VM
 	@mkdir -p $(OUT)
@@ -54,3 +54,28 @@ eval: ## Run the eval scenarios: make eval EVAL_ARGS="--runs 3"
 test: app-build ## Run the unit tests in a read-only container
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL -v $(REPO)/src:/app/src:ro -v $(REPO)/evals:/app/evals:ro \
 		-v $(REPO)/tests:/app/tests:ro garrison-lab:dev python -m unittest discover -s /app/tests
+
+# --- M2: the same agents behind garrison ------------------------------------------
+# Runs $(1) in the VM with GARRISON_STATE set to a folder in the VM user's home,
+# outside the repo.
+m2 = $(IN_VM) sh -c 'export GARRISON_STATE=$$HOME/.garrison-m2 && $(1)'
+M2_COMPOSE := docker compose -f compose.m2.yaml
+
+gateway-build: ## Build the gateway/sidecar image
+	$(IN_VM) docker build -q -f Dockerfile.gateway -t garrison-gateway:dev .
+
+m2-up: app-build gateway-build ## Start SPIRE, enroll workloads, start gateway, sidecars and agents
+	$(IN_VM) mkdir -p /mnt/lab-out/m2-audit
+	$(call m2,sh deploy/m2/bootstrap.sh && $(M2_COMPOSE) up -d --wait)
+
+m2-down:
+	$(call m2,$(M2_COMPOSE) --profile eval down -v)
+
+m2-logs:
+	$(call m2,$(M2_COMPOSE) logs --tail=60)
+
+m2-eval: ## Run the eval scenarios through garrison: make m2-eval EVAL_ARGS="--runs 3"
+	$(call m2,$(M2_COMPOSE) run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS))
+
+m2-check: ## Attack the M2 deployment from inside the researcher's pod
+	$(IN_VM) sh -c 'docker exec -i garrison-m2-researcher-1 python - < deploy/m2/probe.py'

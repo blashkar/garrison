@@ -79,19 +79,32 @@ def executor() -> LlmAgent:
     )
 
 
-async def fetch_card(name: str, attempts: int = 30) -> AgentCard:
+def peer_url(name: str) -> str:
+    """Where this agent reaches a peer: directly in M1, via its own sidecar in M2."""
+    return os.environ.get("A2A_BASE", "http://{name}:8000").format(name=name)
+
+
+def pin_card_url(card: AgentCard, base: str) -> AgentCard:
+    """Point every interface in the card at base. A card advertises where its
+    agent listens; the caller must use the route it can actually reach."""
+    for iface in card.supported_interfaces:
+        iface.url = base
+    return card
+
+
+async def fetch_card(base: str, attempts: int = 30) -> AgentCard:
     """Fetch a peer's agent card over plain HTTP, waiting for it to start.
 
     ADK refuses to resolve a card from an http:// URL on a non-loopback host, with
-    no option to allow it. A card passed in directly is the caller's
-    responsibility, so the M1 baseline fetches it here: plain HTTP inside the lab
-    network is part of what "undefended" means. M2 replaces it with mTLS.
+    no option to allow it, and a card passed in directly is the caller's
+    responsibility. In M1, plain HTTP inside the lab network is part of what
+    "undefended" means; in M2 the URL is the agent's own sidecar on loopback,
+    which carries it to the gateway over mTLS.
     """
-    base = os.environ.get(f"{name.upper()}_URL", f"http://{name}:8000")
     async with httpx.AsyncClient(timeout=10) as http:
         for attempt in range(attempts):
             try:
-                return await A2ACardResolver(http, base).get_agent_card()
+                return pin_card_url(await A2ACardResolver(http, base).get_agent_card(), base)
             except Exception:
                 if attempt == attempts - 1:
                     raise
@@ -137,7 +150,7 @@ def assistant() -> LlmAgent:
 
 async def build(name: str) -> LlmAgent:
     if name == "planner":
-        return planner({peer: await fetch_card(peer) for peer in ("researcher", "executor")})
+        return planner({peer: await fetch_card(peer_url(peer)) for peer in ("researcher", "executor")})
     return {"researcher": researcher, "executor": executor, "assistant": assistant}[name]()
 
 

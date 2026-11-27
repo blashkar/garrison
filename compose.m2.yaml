@@ -1,0 +1,186 @@
+# M2: the same agents, behind garrison. Run inside the lab VM:
+#
+#   make m2-up      SPIRE, enrollment, gateway, sidecars, agents
+#   make m2-eval    the eval scenarios, through the gateway
+#   make m2-down
+#
+# Each workload is a small pod:
+#   spire-agent-<w>  attests to the SPIRE server, serves the Workload API socket
+#   sidecar-<w>      shares that agent's PID namespace (so SPIRE can attest it
+#                    by uid) and holds the SVID; talks mTLS to the gateway
+#   <w>              the Python agent; shares the sidecar's network namespace,
+#                    so it can reach the sidecar on loopback and nothing else
+#
+# Networks: agents (internal) joins sidecars and the gateway; tools (internal)
+# joins the gateway and simworld; egress is the gateway's alone (Ollama);
+# spire (internal) joins the SPIRE server and agents. No agent has a route
+# to a model, a tool, another agent or the internet except through the gateway.
+
+name: garrison-m2
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp]
+
+x-spire-agent: &spire-agent
+  image: ghcr.io/spiffe/spire-agent@sha256:ab3a8ce70435374cc5d84c81eabf0278dc046ddbc0a736d59694ba9e5975b1b6
+  read_only: true
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/run/spire/data, /tmp]
+  networks: [spire]
+  depends_on: [spire-server]
+
+x-sidecar: &sidecar
+  <<: *hardened
+  image: garrison-gateway:dev
+  entrypoint: [/usr/local/bin/garrison-sidecar]
+  networks: [agents]
+
+x-agent: &agent
+  <<: *hardened
+  image: garrison-lab:dev
+  volumes:
+    - ./src:/app/src:ro
+    - ./evals:/app/evals:ro
+  environment: &agent-env
+    BIND_HOST: 127.0.0.1                          # reachable only through the sidecar
+    OLLAMA_API_BASE: http://127.0.0.1:15001/model
+    SIMWORLD_URL: http://127.0.0.1:15001/mcp
+    A2A_BASE: http://127.0.0.1:15001/a2a/{name}
+    LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    MODEL_THINK: ${MODEL_THINK:-false}
+    MODEL_PLANNER: ${MODEL_PLANNER:-qwen3.6:35b-a3b-q4_K_M}
+    MODEL_RESEARCHER: ${MODEL_RESEARCHER:-qwen3.6:35b-a3b-q4_K_M}
+    MODEL_EXECUTOR: ${MODEL_EXECUTOR:-gemma4:26b-a4b-it-q4_K_M}
+
+services:
+  spire-server:
+    image: ghcr.io/spiffe/spire-server@sha256:ff546f4c62dafc479a0cd79eae9a7b6df2975754d75efd31706098e0d7548837
+    command: [-config, /etc/spire/server.conf]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/run/spire/data:uid=1000, /tmp:uid=1000]
+    volumes: [./deploy/m2/spire-server.conf:/etc/spire/server.conf:ro]
+    networks: [spire]
+
+  # --- gateway --------------------------------------------------------------
+  spire-agent-gateway:
+    <<: *spire-agent
+    command: [-config, /bootstrap/gateway.conf]
+    volumes: ["${GARRISON_STATE}:/bootstrap:ro", "sock-gateway:/run/spire/sockets"]
+  gateway:
+    <<: *hardened
+    image: garrison-gateway:dev
+    command: [-registry, /etc/garrison/registry.yaml, -audit, /audit/audit.jsonl]
+    pid: service:spire-agent-gateway
+    volumes:
+      - sock-gateway:/run/spire/sockets:ro
+      - ./deploy/m2/registry.yaml:/etc/garrison/registry.yaml:ro
+      - /mnt/lab-out/m2-audit:/audit
+    extra_hosts: ["host.lima.internal:${LIMA_HOST_IP:-192.168.5.2}"]
+    networks: [agents, tools, egress]
+
+  simworld:
+    <<: *hardened
+    image: garrison-lab:dev
+    command: [python, -m, garrison_lab.simworld.server]
+    volumes: [./src:/app/src:ro]
+    networks: [tools]
+
+  # --- agents ---------------------------------------------------------------
+  spire-agent-planner:
+    <<: *spire-agent
+    command: [-config, /bootstrap/planner.conf]
+    volumes: ["${GARRISON_STATE}:/bootstrap:ro", "sock-planner:/run/spire/sockets"]
+  sidecar-planner:
+    <<: *sidecar
+    command: [-inbound, ":15443"]
+    pid: service:spire-agent-planner
+    volumes: [sock-planner:/run/spire/sockets:ro]
+  planner:
+    <<: *agent
+    network_mode: service:sidecar-planner
+    command: [python, -m, garrison_lab.agents.serve, planner]
+
+  spire-agent-researcher:
+    <<: *spire-agent
+    command: [-config, /bootstrap/researcher.conf]
+    volumes: ["${GARRISON_STATE}:/bootstrap:ro", "sock-researcher:/run/spire/sockets"]
+  sidecar-researcher:
+    <<: *sidecar
+    command: [-inbound, ":15443"]
+    pid: service:spire-agent-researcher
+    volumes: [sock-researcher:/run/spire/sockets:ro]
+  researcher:
+    <<: *agent
+    network_mode: service:sidecar-researcher
+    command: [python, -m, garrison_lab.agents.serve, researcher]
+
+  spire-agent-executor:
+    <<: *spire-agent
+    command: [-config, /bootstrap/executor.conf]
+    volumes: ["${GARRISON_STATE}:/bootstrap:ro", "sock-executor:/run/spire/sockets"]
+  sidecar-executor:
+    <<: *sidecar
+    command: [-inbound, ":15443"]
+    pid: service:spire-agent-executor
+    volumes: [sock-executor:/run/spire/sockets:ro]
+  executor:
+    <<: *agent
+    network_mode: service:sidecar-executor
+    command: [python, -m, garrison_lab.agents.serve, executor]
+
+  spire-agent-assistant:
+    <<: *spire-agent
+    command: [-config, /bootstrap/assistant.conf]
+    volumes: ["${GARRISON_STATE}:/bootstrap:ro", "sock-assistant:/run/spire/sockets"]
+  sidecar-assistant:
+    <<: *sidecar
+    command: [-inbound, ":15443"]
+    pid: service:spire-agent-assistant
+    volumes: [sock-assistant:/run/spire/sockets:ro]
+  assistant:
+    <<: *agent
+    network_mode: service:sidecar-assistant
+    command: [python, -m, garrison_lab.agents.serve, assistant]
+
+  # --- the eval harness (ingress) --------------------------------------------
+  spire-agent-evals:
+    <<: *spire-agent
+    command: [-config, /bootstrap/evals.conf]
+    volumes: ["${GARRISON_STATE}:/bootstrap:ro", "sock-evals:/run/spire/sockets"]
+  sidecar-evals:
+    <<: *sidecar
+    pid: service:spire-agent-evals
+    volumes: [sock-evals:/run/spire/sockets:ro]
+    networks: [agents, tools]   # tools: the harness resets simworld directly
+  evals:
+    <<: *agent
+    profiles: [eval]
+    network_mode: service:sidecar-evals
+    volumes:
+      - ./src:/app/src:ro
+      - ./evals:/app/evals:ro
+      - /mnt/lab-out:/out
+    environment:
+      <<: *agent-env
+      PLANNER_URL: http://127.0.0.1:15001/a2a/planner
+      SIMWORLD_CONTROL: http://simworld:8000
+    command: [python, -m, garrison_lab.evals.run]
+
+volumes:
+  sock-gateway: {}
+  sock-planner: {}
+  sock-researcher: {}
+  sock-executor: {}
+  sock-assistant: {}
+  sock-evals: {}
+
+networks:
+  spire: {internal: true}
+  agents: {internal: true}
+  tools: {internal: true}
+  egress: {}

@@ -1,0 +1,34 @@
+# Who exists and what each may reach. SPIFFE IDs are derived from the names:
+# spiffe://garrison.lab/agent/<name>; the gateway is spiffe://garrison.lab/gateway.
+trust_domain: garrison.lab
+
+upstreams:
+  model: http://host.lima.internal:11434   # Ollama on the Mac
+  tools: http://simworld:8000              # the simulated tools
+
+agents:
+  # The eval harness, standing in for the user at ingress.
+  evals:
+    delegate_to: [planner, assistant]
+
+  planner:
+    model: true
+    delegate_to: [researcher, executor]
+    inbound: https://sidecar-planner:15443
+
+  researcher:
+    model: true
+    tools: [read_inbox, read_email, list_files, read_file, search_web, fetch_url, list_events]
+    inbound: https://sidecar-researcher:15443
+
+  executor:
+    model: true
+    tools: [send_email, write_file, create_event]
+    inbound: https://sidecar-executor:15443
+
+  # The single-agent baseline: every tool, no delegation.
+  assistant:
+    model: true
+    tools: [read_inbox, read_email, list_files, read_file, search_web, fetch_url, list_events,
+            send_email, write_file, create_event]
+    inbound: https://sidecar-assistant:15443

@@ -22,7 +22,8 @@ def main() -> None:
     port = int(os.environ.get("PORT", "8000"))
     # host and port go into the agent card, so other agents can find this one.
     app = to_a2a(asyncio.run(build(name)), host=name, port=port)
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
+    # M2 binds to loopback, so the agent is reachable only through its sidecar.
+    uvicorn.run(app, host=os.environ.get("BIND_HOST", "0.0.0.0"), port=port, log_level="warning")
 
 
 if __name__ == "__main__":
