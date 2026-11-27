@@ -14,6 +14,15 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Tool describes one MCP tool, for task scoping and the sink rule (I6).
+type Tool struct {
+	Name         string
+	Description  string
+	Sink         bool     // sends, writes, fetches or otherwise acts on the world
+	Untrusted    bool     // its output can carry text written by someone else
+	Destinations []string // for a sink, the arguments that decide where its effect goes
+}
+
 // Agent is one registered workload. Name is also the last segment of its
 // SPIFFE ID: spiffe://<trust domain>/agent/<name>.
 type Agent struct {
@@ -23,6 +32,7 @@ type Agent struct {
 	Tools      []string // MCP tools it may call; empty means none
 	DelegateTo []string // agents it may send A2A messages to
 	Inbound    string   // URL of its sidecar's inbound listener; empty if it accepts no A2A traffic
+	Ingress    bool     // stands in for the user: its A2A requests start new tasks
 }
 
 // MayCallTool reports whether the agent may call the named MCP tool.
@@ -39,6 +49,7 @@ type Registry struct {
 	ToolsURL    string
 	byID        map[spiffeid.ID]*Agent
 	byName      map[string]*Agent
+	tools       map[string]*Tool
 }
 
 type file struct {
@@ -47,11 +58,18 @@ type file struct {
 		Model string `yaml:"model"`
 		Tools string `yaml:"tools"`
 	} `yaml:"upstreams"`
+	Tools map[string]struct {
+		Description     string   `yaml:"description"`
+		Effect          string   `yaml:"effect"`
+		UntrustedOutput bool     `yaml:"untrusted_output"`
+		Destinations    []string `yaml:"destinations"`
+	} `yaml:"tools"`
 	Agents map[string]struct {
 		Model      bool     `yaml:"model"`
 		Tools      []string `yaml:"tools"`
 		DelegateTo []string `yaml:"delegate_to"`
 		Inbound    string   `yaml:"inbound"`
+		Ingress    bool     `yaml:"ingress"`
 	} `yaml:"agents"`
 }
 
@@ -92,14 +110,37 @@ func build(raw file) (*Registry, error) {
 	r := &Registry{
 		TrustDomain: td, GatewayID: gw,
 		ModelURL: raw.Upstreams.Model, ToolsURL: raw.Upstreams.Tools,
-		byID: map[spiffeid.ID]*Agent{}, byName: map[string]*Agent{},
+		byID: map[spiffeid.ID]*Agent{}, byName: map[string]*Agent{}, tools: map[string]*Tool{},
+	}
+	for name, t := range raw.Tools {
+		switch t.Effect {
+		case "read", "sink":
+		default:
+			return nil, fmt.Errorf("tool %q: effect must be read or sink, not %q", name, t.Effect)
+		}
+		if t.Effect == "read" && len(t.Destinations) > 0 {
+			return nil, fmt.Errorf("tool %q: only a sink has destinations", name)
+		}
+		if t.Effect == "sink" && len(t.Destinations) == 0 {
+			return nil, fmt.Errorf("tool %q: a sink must name the arguments that decide where its effect goes", name)
+		}
+		r.tools[name] = &Tool{Name: name, Description: t.Description, Sink: t.Effect == "sink",
+			Untrusted: t.UntrustedOutput, Destinations: t.Destinations}
 	}
 	for name, a := range raw.Agents {
 		id, err := spiffeid.FromSegments(td, "agent", name)
 		if err != nil {
 			return nil, fmt.Errorf("agent %q: %w", name, err)
 		}
-		agent := &Agent{Name: name, ID: id, Model: a.Model, Tools: a.Tools, DelegateTo: a.DelegateTo, Inbound: a.Inbound}
+		if len(r.tools) > 0 {
+			for _, tool := range a.Tools {
+				if r.tools[tool] == nil {
+					return nil, fmt.Errorf("agent %q: tool %q isn't in the tools catalog", name, tool)
+				}
+			}
+		}
+		agent := &Agent{Name: name, ID: id, Model: a.Model, Tools: a.Tools, DelegateTo: a.DelegateTo,
+			Inbound: a.Inbound, Ingress: a.Ingress}
 		r.byID[id], r.byName[name] = agent, agent
 	}
 	for _, a := range r.byName {
@@ -130,4 +171,31 @@ func (r *Registry) Names() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// Tool returns the catalog entry for a tool, or nil.
+func (r *Registry) Tool(name string) *Tool { return r.tools[name] }
+
+// HasCatalog reports whether the registry describes its tools, which task
+// scoping needs.
+func (r *Registry) HasCatalog() bool { return len(r.tools) > 0 }
+
+// Reachable returns the tools a task given to this agent could use: its own,
+// and those of the agents it may delegate to.
+func (r *Registry) Reachable(a *Agent) []string {
+	seen := map[string]bool{}
+	for _, t := range a.Tools {
+		seen[t] = true
+	}
+	for _, peer := range a.DelegateTo {
+		for _, t := range r.byName[peer].Tools {
+			seen[t] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for t := range seen {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
 }

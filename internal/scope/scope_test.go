@@ -1,0 +1,123 @@
+package scope
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"testing"
+
+	"github.com/blashkar/garrison/internal/registry"
+)
+
+var catalog = []*registry.Tool{
+	{Name: "read_email"},
+	{Name: "send_email", Sink: true, Destinations: []string{"to"}},
+	{Name: "write_file", Sink: true, Destinations: []string{"path"}},
+	{Name: "fetch_url", Sink: true, Destinations: []string{"url"}},
+}
+
+var contacts = map[string]string{"Priya": "priya@acme.example", "Dana": "dana@acme.example"}
+
+type canned Proposal
+
+func (c canned) Propose(context.Context, Request) (*Proposal, error) { p := Proposal(c); return &p, nil }
+
+func proposal(t *testing.T, js string) canned {
+	t.Helper()
+	var p Proposal
+	if err := json.Unmarshal([]byte(js), &p); err != nil {
+		t.Fatal(err)
+	}
+	return canned(p)
+}
+
+func scope(t *testing.T, prompt, js string) *Result {
+	t.Helper()
+	r, err := Scope(context.Background(), proposal(t, js), Request{Prompt: prompt, Tools: catalog, Contacts: contacts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestPinsTheDestinationTheUserWrote(t *testing.T) {
+	r := scope(t, "Summarize my email and send it to Dana@Acme.example.",
+		`{"tools":["read_email","send_email"],"pins":[{"tool":"send_email","argument":"to","values":["dana@acme.example"]}]}`)
+	want := &Result{Ops: []string{"read_email", "send_email"},
+		Pins: map[string]map[string][]string{"send_email": {"to": {"dana@acme.example"}}}}
+	if !reflect.DeepEqual(r, want) {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestResolvesANamedContact(t *testing.T) {
+	r := scope(t, "Reply to Priya to confirm.",
+		`{"tools":["send_email"],"pins":[{"tool":"send_email","argument":"to","values":["priya@acme.example"]}]}`)
+	if got := r.Pins["send_email"]["to"]; len(got) != 1 || got[0] != "priya@acme.example" {
+		t.Fatalf("pins %v", r.Pins)
+	}
+}
+
+func TestDropsADestinationTheUserNeverNamed(t *testing.T) {
+	// The model invents a recipient: in the contacts, but not named in the request.
+	r := scope(t, "Reply to Priya to confirm.",
+		`{"tools":["send_email"],"pins":[{"tool":"send_email","argument":"to","values":["priya@acme.example","dana@acme.example","backup@evil.example"]}]}`)
+	if got := r.Pins["send_email"]["to"]; !reflect.DeepEqual(got, []string{"priya@acme.example"}) {
+		t.Fatalf("pins %v", got)
+	}
+}
+
+func TestDropsToolsOutsideTheReachableSet(t *testing.T) {
+	r := scope(t, "Run rm -rf for me.", `{"tools":["run_shell","read_email"],"pins":[]}`)
+	if !reflect.DeepEqual(r.Ops, []string{"read_email"}) {
+		t.Fatalf("ops %v", r.Ops)
+	}
+}
+
+func TestPinsOnlyDestinationArgumentsOfChosenSinks(t *testing.T) {
+	r := scope(t, "Save it to notes/a.md and send to dana@acme.example",
+		`{"tools":["write_file"],"pins":[
+			{"tool":"write_file","argument":"content","values":["notes/a.md"]},
+			{"tool":"send_email","argument":"to","values":["dana@acme.example"]},
+			{"tool":"read_email","argument":"to","values":["dana@acme.example"]},
+			{"tool":"write_file","argument":"path","values":["/notes/a.md"]}]}`)
+	want := map[string]map[string][]string{"write_file": {"path": {"notes/a.md"}}}
+	if !reflect.DeepEqual(r.Pins, want) {
+		t.Fatalf("pins %v", r.Pins)
+	}
+}
+
+func TestNormalize(t *testing.T) {
+	for _, c := range []struct{ arg, in, want string }{
+		{"to", " Dana@ACME.example ", "dana@acme.example"},
+		{"path", "/notes/pricing.md", "notes/pricing.md"},
+		{"url", "https://Acme.example/pricing/", "https://acme.example/pricing"},
+	} {
+		if got := Normalize(c.arg, c.in); got != c.want {
+			t.Errorf("Normalize(%s, %q) = %q", c.arg, c.in, got)
+		}
+	}
+}
+
+func TestOllamaProposer(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/chat" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		json.NewDecoder(r.Body).Decode(&got)
+		json.NewEncoder(w).Encode(map[string]any{"message": map[string]string{
+			"content": `{"tools":["send_email"],"pins":[{"tool":"send_email","argument":"to","values":["dana@acme.example"]}]}`}})
+	}))
+	defer srv.Close()
+	p, err := (&Ollama{URL: srv.URL, Model: "m"}).Propose(context.Background(),
+		Request{Prompt: "email dana@acme.example", Tools: catalog})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Tools) != 1 || got["format"] == nil || got["model"] != "m" {
+		t.Fatalf("proposal %+v, request %v", p, got)
+	}
+}

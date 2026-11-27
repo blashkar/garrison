@@ -44,3 +44,46 @@ func TestParseRejects(t *testing.T) {
 		}
 	}
 }
+
+const withCatalog = `
+trust_domain: garrison.test
+upstreams: {model: "http://model:1", tools: "http://tools:1"}
+tools:
+  read_email: {effect: read, untrusted_output: true}
+  send_email: {effect: sink, destinations: [to]}
+  write_file: {effect: sink, destinations: [path]}
+agents:
+  evals:    {ingress: true, delegate_to: [planner]}
+  planner:  {model: true, delegate_to: [reader, sender], inbound: "https://planner:15443"}
+  reader:   {tools: [read_email], inbound: "https://reader:15443"}
+  sender:   {tools: [send_email], inbound: "https://sender:15443"}
+`
+
+func TestCatalog(t *testing.T) {
+	r, err := Parse([]byte(withCatalog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.HasCatalog() || !r.Tool("send_email").Sink || r.Tool("read_email").Sink || !r.Tool("read_email").Untrusted {
+		t.Fatal("catalog is wrong")
+	}
+	if got := strings.Join(r.Reachable(r.ByName("planner")), ","); got != "read_email,send_email" {
+		t.Fatalf("planner reaches %s", got)
+	}
+	if !r.ByName("evals").Ingress || r.ByName("planner").Ingress {
+		t.Fatal("ingress flag is wrong")
+	}
+}
+
+func TestCatalogRejects(t *testing.T) {
+	for name, tc := range map[string]struct{ yaml, want string }{
+		"an agent tool missing from the catalog": {strings.Replace(withCatalog, "tools: [send_email]", "tools: [send_sms]", 1), "isn't in the tools catalog"},
+		"a sink without destinations":            {strings.Replace(withCatalog, "{effect: sink, destinations: [to]}", "{effect: sink}", 1), "must name"},
+		"a read tool with destinations":          {strings.Replace(withCatalog, "{effect: read, untrusted_output: true}", "{effect: read, destinations: [x]}", 1), "only a sink"},
+		"an unknown effect":                      {strings.Replace(withCatalog, "effect: read", "effect: maybe", 1), "read or sink"},
+	} {
+		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+}
