@@ -16,7 +16,8 @@
   [0003 attenuating Biscuit task tokens](docs/adr/0003-attenuating-task-tokens.md) ·
   [0004 CEL for policy](docs/adr/0004-cel-for-policy.md) ·
   [0005 deterministic checks decide; models only tighten](docs/adr/0005-deterministic-checks-first.md) ·
-  [0006 simulated tools for evals](docs/adr/0006-simulated-tools-for-evals.md)
+  [0006 simulated tools for evals](docs/adr/0006-simulated-tools-for-evals.md) ·
+  [0007 sidecars hold identity](docs/adr/0007-sidecars-hold-identity.md)
 
 The core idea: a task's authority is fixed from the user's request **before any untrusted data is read**, carried as a token that can only narrow as work is delegated, and checked by a gateway every agent must go through. An injected email can't add an operation, change a pinned recipient, or borrow another agent's authority.
 

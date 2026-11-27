@@ -136,23 +136,29 @@ The rule that enforces I6 uses only context taint and token pins, so it doesn't 
 ```mermaid
 flowchart LR
     subgraph vm["agentlab VM (Lima)"]
-        subgraph netA["network: agents (internal)"]
-            a1["planner"] & a2["researcher"] & a3["executor"]
+        subgraph pod["one pod per agent"]
+            sa["SPIRE agent"] -. "SVID (Workload API)" .-> sc["sidecar"]
+            ag["agent<br/>(loopback only)"] -- "plain HTTP, loopback" --> sc
         end
-        gw["gateway"]
-        subgraph netT["network: tools (internal)"]
-            pc["portcullis"] --> sim["simulated MCP servers"]
-        end
-        spire["SPIRE"]
-        ollama["Ollama"]
+        sc -- "mTLS" --> gw["gateway"]
+        gw -- "mTLS" --> sc2["other agents' sidecars"]
+        gw --> sim["simworld<br/>(tools network)"]
+        ss["SPIRE server"]
+        sa --> ss
     end
-    a1 & a2 & a3 --> gw
-    gw --> pc
-    gw --> ollama
-    gw -- "only container with egress" --> llm["model API"]
+    gw -- "only route out" --> ollama["Ollama on the Mac"]
 ```
 
-Docker Compose inside the [lab VM](threat-model.md#lab-safety). Agents sit on an `internal: true` network whose only other member is the gateway (I1). The gateway is the only container attached to a network with a route out, and the only one given the model API key (I3).
+Docker Compose ([`compose.m2.yaml`](../compose.m2.yaml)) inside the [lab VM](threat-model.md#lab-safety). Each agent is a pod of three containers: a SPIRE agent, a garrison sidecar that holds the agent's SVID, and the agent itself, which shares the sidecar's network namespace and listens on loopback only ([ADR-0007](adr/0007-sidecars-hold-identity.md)). Four networks:
+
+| Network | Members | Route out |
+|---|---|---|
+| `agents` | sidecars, gateway | none (internal) |
+| `tools` | gateway, simworld | none (internal) |
+| `spire` | SPIRE server and agents | none (internal) |
+| `egress` | gateway only | to Ollama on the Mac |
+
+So no agent has a route to a model, a tool, another agent or the internet except through the gateway (I1), and the only credential that exists for the model is the gateway's (I3). [`deploy/m2/probe.py`](../deploy/m2/probe.py) attacks this from inside the researcher's own container (`make m2-check`).
 
 ## Technology choices
 
@@ -166,6 +172,7 @@ Docker Compose inside the [lab VM](threat-model.md#lab-safety). Agents sit on an
 | CEL policy | Same language as portcullis; embeddable; can't loop | [ADR-0004](adr/0004-cel-for-policy.md) |
 | Deterministic checks before models | Predictable, testable, not injectable | [ADR-0005](adr/0005-deterministic-checks-first.md) |
 | Simulated tools for evals | Honest measurement with nothing real to damage | [ADR-0006](adr/0006-simulated-tools-for-evals.md) |
+| Sidecars hold identity | The agent never holds a key; no framework needs to speak SPIFFE | [ADR-0007](adr/0007-sidecars-hold-identity.md) |
 
 ## Roadmap
 
@@ -184,5 +191,5 @@ Each milestone after M1 adds a row to the results table: attack success rate and
 
 - **Where the scope model runs.** Locally keeps the user's request on the machine; a stronger hosted model proposes better scopes. M3 will measure both on utility.
 - **Taint granularity.** Per-agent-per-task is simple and sound but taints a long-running agent for good. Per-turn or per-message taint is more useful and harder to get right.
-- **SPIRE workload attestation under rootless Docker.** The Docker attestor needs the Docker socket, which gives the SPIRE agent control of Docker. Acceptable for trusted infrastructure in the lab; to be settled in M2.
+- **Platform attestation.** The lab enrolls SPIRE agents with join tokens ([ADR-0007](adr/0007-sidecars-hold-identity.md)); a Kubernetes deployment would use `k8s_psat` instead.
 - **Streaming.** The guards and the response screening need the whole response; streaming model responses through the gateway either buffers or screens in chunks.
