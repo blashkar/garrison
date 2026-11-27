@@ -6,7 +6,7 @@ OUT  := $(CURDIR)/.lab-out
 # in lab/agentlab.yaml: the repo read-only, .lab-out writable at /mnt/lab-out.
 MOUNTS := [{"location":"$(REPO)","writable":false},{"location":"$(OUT)","mountPoint":"/mnt/lab-out","writable":true}]
 
-.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy
+.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan
 
 lab-up: ## Create (first time) and start the VM
 	@mkdir -p $(OUT)
@@ -25,3 +25,9 @@ lab-stop:
 
 lab-destroy: ## Delete the VM and everything in it (.lab-out on the Mac is kept)
 	limactl delete --force $(VM)
+
+hooks: ## Enable the repo's git hooks (gitleaks on every commit)
+	git config core.hooksPath .githooks
+
+secrets-scan: ## Scan the whole git history for secrets
+	gitleaks git --redact --no-banner --verbose .
