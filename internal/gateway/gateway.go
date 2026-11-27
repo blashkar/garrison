@@ -25,6 +25,7 @@ import (
 
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
+	"github.com/blashkar/garrison/internal/strictjson"
 )
 
 // maxToolBody caps an MCP request the gateway reads to inspect, matching the
@@ -226,6 +227,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// rpcFields are the keys the gateway decodes from JSON-RPC bodies (MCP and A2A).
+var rpcFields = strictjson.Fields{"jsonrpc", "id", "method", "params", "name", "arguments", "message", "parts", "text"}
+
 // jsonRPC is the part of an MCP request the gateway reads.
 type jsonRPC struct {
 	ID     json.RawMessage `json:"id"`
@@ -249,6 +253,11 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	}
 	body, ok := readBody(r, st)
 	if !ok {
+		return
+	}
+	// Refuse anything the tool server could read differently from the gateway.
+	if err := strictjson.CheckFields(body, rpcFields); err != nil {
+		st.deny(http.StatusBadRequest, "ambiguous request: "+err.Error())
 		return
 	}
 	var msg jsonRPC

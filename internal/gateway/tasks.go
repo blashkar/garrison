@@ -18,6 +18,7 @@ import (
 
 	"github.com/blashkar/garrison/internal/registry"
 	"github.com/blashkar/garrison/internal/scope"
+	"github.com/blashkar/garrison/internal/strictjson"
 	"github.com/blashkar/garrison/internal/tasktoken"
 )
 
@@ -138,6 +139,10 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 	}
 	body, ok := readBody(r, rec)
 	if !ok {
+		return nil, false
+	}
+	if err := strictjson.CheckFields(body, rpcFields); err != nil {
+		rec.deny(http.StatusBadRequest, "ambiguous request: "+err.Error())
 		return nil, false
 	}
 	incoming := r.Header.Get(tasktoken.Header)
