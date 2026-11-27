@@ -4,7 +4,34 @@
 
 [portcullis](https://github.com/blashkar/portcullis) guards the gate between an agent and its tools. garrison governs everyone inside the walls: every agent gets a verifiable identity, every task carries a scoped grant that only narrows as work is delegated, and every agent-to-agent, agent-to-model and agent-to-tool call goes through a gateway that checks it.
 
-> **Status:** just started. So far: the isolated lab the project is developed and attacked in. The threat model and architecture come next.
+> **Status:** design (milestone 0). The threat model, architecture and decision records are written, and the isolated lab the project is developed and attacked in is running. No gateway code yet.
+
+## Design
+
+- **[Threat model](docs/threat-model.md):** assets, adversaries, trust boundaries, nine invariants garrison promises, seventeen threats mapped to the [OWASP Agentic](https://genai.owasp.org/top-10-for-agentic-applications-2026/) and [LLM](https://genai.owasp.org/top-10-for-llm-applications-2026/) Top 10s for 2026, and what garrison doesn't defend against.
+- **[Architecture](docs/architecture.md):** the gateway and its decision pipeline, a request traced end to end through an injection attempt, task tokens, data-origin tracking, the roadmap.
+- **Decisions:**
+  [0001 enforce at protocol boundaries, not framework hooks](docs/adr/0001-enforce-at-protocol-boundaries.md) ·
+  [0002 SPIFFE identity; the gateway brokers credentials](docs/adr/0002-spiffe-workload-identity.md) ·
+  [0003 attenuating Biscuit task tokens](docs/adr/0003-attenuating-task-tokens.md) ·
+  [0004 CEL for policy](docs/adr/0004-cel-for-policy.md) ·
+  [0005 deterministic checks decide; models only tighten](docs/adr/0005-deterministic-checks-first.md) ·
+  [0006 simulated tools for evals](docs/adr/0006-simulated-tools-for-evals.md)
+
+The core idea: a task's authority is fixed from the user's request **before any untrusted data is read**, carried as a token that can only narrow as work is delegated, and checked by a gateway every agent must go through. An injected email can't add an operation, change a pinned recipient, or borrow another agent's authority.
+
+## Roadmap
+
+| | Milestone | |
+|---|---|---|
+| M0 | Threat model, architecture, ADRs, lab VM | ✅ |
+| M1 | Vulnerable multi-agent app + eval harness: the baseline numbers | |
+| M2 | SPIFFE identity, mTLS gateway, credential brokering | |
+| M3 | Task tokens, data-origin tracking, the sink rule | |
+| M4 | Injection and leak guards on model traffic | |
+| M5 | Signed agent registry and delegation graph | |
+
+Every milestone from M2 on re-runs the same attack and utility suites, so the results table shows what each layer buys.
 
 ## The lab
 
