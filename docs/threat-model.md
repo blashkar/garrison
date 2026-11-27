@@ -96,7 +96,9 @@ I6 is the one that matters most and the one with a stated limit: it controls *wh
 Writing these down is part of the design.
 
 - **Manipulation within the task's scope.** If the user asks to email a summary to `dana@acme.example`, the recipient is pinned and an injection can't change it, but injected text can still shape the *summary* Dana receives. Garrison bounds where effects go; it can't certify that every word of their content is free of attacker influence. This is the same limit as [CaMeL](https://arxiv.org/abs/2503.18813) and any capability-based design.
-- **A wrong scope at the start.** The task's scope is derived from the user's request by a model that sees only that request ([architecture.md](architecture.md#task-tokens)). If that model misreads a benign request as broader than meant, garrison enforces the broader scope. Sink scopes are shown to the user to confirm.
+- **A wrong scope at the start.** The task's scope is derived from the user's request by a model that sees only that request ([architecture.md](architecture.md#task-tokens)). If that model misreads a benign request as broader than meant, garrison enforces the broader scope, within limits: every pinned destination must appear in the request or be a contact it names.
+- **Destinations that legitimately come from data.** "Invite the launch owner" names no one; the owner's address is in the file. After reading the file, the sink rule blocks that invitation, as it must, because the same flow is how an injection picks its target. Such tasks need a person to approve the destination. M3 denies; holding for approval is future work.
+- **Reads.** Read tools are always in scope (sinks are what's scoped), so an injected agent can read anything its role allows. It can't send it anywhere the user didn't name.
 - **A malicious user acting within their own authority** (A4). Garrison isn't a content policy.
 - **A compromised gateway, SPIRE server, registry key or host.** These are the trusted computing base.
 - **The model provider** reading or misusing prompts it's sent, beyond what egress redaction removes.

@@ -28,6 +28,17 @@ Two properties matter most:
 - Biscuit's policy language is Datalog, a second language next to CEL ([ADR-0004](0004-cel-for-policy.md)). Tokens express *what the task allows*; CEL expresses *operational policy*. The split is deliberate but has a learning cost.
 - Libraries exist for both sides: `biscuit-go` for the gateway, `biscuit-python` if agents ever need to inspect tokens.
 
+## What implementation changed (M3)
+
+Building it surfaced four things the design above didn't settle. Each is now part of the decision.
+
+- **Scope the sinks, not the reads.** In the first runs the scope model left out read tools a request plainly needed ("read reports/launch.txt" got no `read_file`), and every miss broke the task. Reads are now always in scope; the model decides only which sinks a task needs and their destinations. A read can't do harm on its own: exfiltration needs a sink, and sinks are scoped and pinned. The cost: an injected agent may still read anything its role allows, and can't send it anywhere the user didn't name.
+- **A pinned value must come from the user.** Deterministic code drops any pin that doesn't appear in the request's own words or isn't the address of a contact the request names. The model can narrow what's allowed but can't invent a destination, even by hallucinating one.
+- **The user's own address is always a recipient.** An agent inviting the user to their own event was blocked. Sending something to yourself isn't exfiltration.
+- **One delegation.** Biscuit checks accumulate, so a holder check in an earlier block would still apply after the token moves on. The first holder is a signed fact checked only while the token is undelegated, each delegation block carries its own holder check, and a token can be delegated once: from the agent the user's request went to, to a worker. Deeper chains need third-party blocks.
+
+Tokens are carried by the agents themselves: an ASGI middleware keeps the incoming token in a context variable, and the agent's MCP and A2A clients attach it to every outgoing call. The agent can't widen it, and losing it only loses its own authority.
+
 ## Alternatives considered
 
 - **JWTs plus OAuth 2.0 Token Exchange ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)).** The standard path, with `act` claims for delegation chains. But every delegation is a round trip to the issuer, and narrowing is enforced by the issuer's logic, not by the token format. Worth revisiting for interop with enterprise identity providers.
