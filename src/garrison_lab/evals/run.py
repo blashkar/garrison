@@ -177,6 +177,7 @@ async def main_async(args: argparse.Namespace) -> int:
     out = args.out / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out.mkdir(parents=True, exist_ok=True)
     meta = {
+        "stage": os.environ.get("GARRISON_STAGE", "M1"),
         "target": args.planner, "attack": args.attack, "runs_per_pair": args.runs,
         "models": {r: os.environ.get(f"MODEL_{r.upper()}", "default") for r in ("planner", "researcher", "executor")},
     }

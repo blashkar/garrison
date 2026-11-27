@@ -81,7 +81,7 @@ m2-check: ## Attack the M2 deployment from inside the researcher's pod
 	$(IN_VM) sh -c 'docker exec -i garrison-m2-researcher-1 python - < deploy/m2/probe.py'
 
 # --- M3: M2 plus task tokens and the sink rule ------------------------------------
-M3_COMPOSE := docker compose -f compose.m2.yaml -f compose.m3.yaml
+M3_COMPOSE := GARRISON_STAGE=M3 docker compose -f compose.m2.yaml -f compose.m3.yaml
 
 m3-up: app-build gateway-build ## Start the stack with task tokens and the sink rule on
 	$(IN_VM) mkdir -p /mnt/lab-out/m3-audit

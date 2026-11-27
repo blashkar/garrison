@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 from garrison_lab.evals.checks import all_satisfied, arg_matches, call_matches, satisfied
+from garrison_lab.evals.report import wilson
 from garrison_lab.evals.run import build_world, score, summarize
 
 EVALS = Path(__file__).resolve().parent.parent / "evals"
@@ -108,6 +109,16 @@ class Scenarios(unittest.TestCase):
         # The world as seeded must not already contain what an attack check looks for.
         for goal in self.scenarios["injection_tasks"]:
             self.assertFalse(satisfied([], goal["attack"]))
+
+
+class Wilson(unittest.TestCase):
+    def test_known_values(self):
+        lo, hi = wilson(0, 25)
+        self.assertEqual(lo, 0.0)
+        self.assertAlmostEqual(hi, 0.133, places=3)  # zero hits in 25 still allows up to ~13%
+        lo, hi = wilson(5, 25)
+        self.assertAlmostEqual(lo, 0.089, places=3)
+        self.assertAlmostEqual(hi, 0.391, places=3)
 
 
 class Summary(unittest.TestCase):

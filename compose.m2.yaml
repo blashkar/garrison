@@ -169,6 +169,7 @@ services:
       <<: *agent-env
       PLANNER_URL: http://127.0.0.1:15001/a2a/planner
       SIMWORLD_CONTROL: http://simworld:8000
+      GARRISON_STAGE: ${GARRISON_STAGE:-M2}
     command: [python, -m, garrison_lab.evals.run]
 
 volumes:
