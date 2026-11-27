@@ -1,0 +1,6 @@
+# The fictional user's address book: trusted data the user owns, used to resolve
+# people named in a request ("reply to Priya") when scoping a task.
+Dana: dana@acme.example
+Lee: lee@acme.example
+Priya: priya@acme.example
+Finance: finance@acme.example

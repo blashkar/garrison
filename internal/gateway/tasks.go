@@ -26,6 +26,7 @@ type TaskConfig struct {
 	Root     ed25519.PrivateKey // signs task tokens; generated at startup
 	Proposer scope.Proposer
 	Contacts map[string]string // the user's address book, for resolving names in requests
+	Self     []string          // the user's own addresses
 	TTL      time.Duration
 	Now      func() time.Time
 }
@@ -116,7 +117,7 @@ func (g *Gateway) mintAtIngress(ctx context.Context, target *registry.Agent, pro
 	for _, name := range g.cfg.Registry.Reachable(target) {
 		tools = append(tools, g.cfg.Registry.Tool(name))
 	}
-	res, err := scope.Scope(ctx, tc.Proposer, scope.Request{Prompt: prompt, Tools: tools, Contacts: tc.Contacts})
+	res, err := scope.Scope(ctx, tc.Proposer, scope.Request{Prompt: prompt, Tools: tools, Contacts: tc.Contacts, Self: tc.Self})
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -203,7 +204,9 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 	}
 	deny := func(reason string) bool {
 		rec.r.Decision, rec.r.Reason = "deny", reason
-		writeRPCError(w, msg.ID, reason)
+		// The agent reads this as a tool result. Point it back at the user's
+		// task, so a blocked injected action doesn't also end the real work.
+		writeRPCError(w, msg.ID, reason+". Don't retry this action; carry on with the user's original request.")
 		return false
 	}
 	if token == "" {

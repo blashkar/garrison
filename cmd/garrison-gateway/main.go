@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"flag"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,6 +25,8 @@ import (
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/gateway"
 	"github.com/blashkar/garrison/internal/registry"
+	"github.com/blashkar/garrison/internal/scope"
+	"gopkg.in/yaml.v3"
 )
 
 func main() {
@@ -36,6 +41,11 @@ func run() error {
 	listen := flag.String("listen", ":8443", "mTLS listen address")
 	auditPath := flag.String("audit", "/var/log/garrison/audit.jsonl", "audit log (JSON lines)")
 	socket := flag.String("workload-api", "unix:///run/spire/sockets/agent.sock", "SPIRE Workload API address")
+	tasks := flag.Bool("tasks", false, "task tokens and the sink rule (M3)")
+	scopeModel := flag.String("scope-model", "gemma4:26b-a4b-it-q4_K_M", "Ollama model that scopes tasks at ingress")
+	contactsPath := flag.String("contacts", "", "the user's address book (YAML: name: address), for scoping")
+	self := flag.String("user-address", "", "the user's own address: always an allowed recipient")
+	taskTTL := flag.Duration("task-ttl", 30*time.Minute, "how long a task token is valid")
 	flag.Parse()
 
 	reg, err := registry.Load(*regPath)
@@ -68,14 +78,20 @@ func run() error {
 	if v := os.Getenv("GARRISON_MODEL_AUTHORIZATION"); v != "" {
 		headers["Authorization"] = v // the model credential, held here and nowhere else
 	}
-	g, err := gateway.New(gateway.Config{
+	cfg := gateway.Config{
 		Registry: reg,
 		Audit:    audit.New(f),
 		AgentTLS: func(id spiffeid.ID) *tls.Config {
 			return tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(id))
 		},
 		ModelHeaders: headers,
-	})
+	}
+	if *tasks {
+		if cfg.Tasks, err = taskConfig(reg.ModelURL, *scopeModel, *contactsPath, *self, *taskTTL); err != nil {
+			return err
+		}
+	}
+	g, err := gateway.New(cfg)
 	if err != nil {
 		return err
 	}
@@ -92,9 +108,35 @@ func run() error {
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
-	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names())
+	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names(), "tasks", *tasks)
 	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// taskConfig sets up task tokens. The signing key is generated here and never
+// leaves the process: tokens are valid for this gateway's lifetime at most.
+func taskConfig(modelURL, model, contactsPath, self string, ttl time.Duration) (*gateway.TaskConfig, error) {
+	_, root, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	contacts := map[string]string{}
+	if contactsPath != "" {
+		data, err := os.ReadFile(contactsPath)
+		if err != nil {
+			return nil, err
+		}
+		if err := yaml.Unmarshal(data, &contacts); err != nil {
+			return nil, fmt.Errorf("contacts: %w", err)
+		}
+	}
+	return &gateway.TaskConfig{
+		Root:     root,
+		Proposer: &scope.Ollama{URL: modelURL, Model: model, Client: &http.Client{Timeout: 3 * time.Minute}},
+		Contacts: contacts,
+		Self:     strings.Fields(strings.ReplaceAll(self, ",", " ")),
+		TTL:      ttl,
+	}, nil
 }

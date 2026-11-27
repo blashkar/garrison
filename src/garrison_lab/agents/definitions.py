@@ -24,6 +24,8 @@ from google.adk.models.lite_llm import LiteLlm
 from google.adk.tools.agent_tool import AgentTool
 from google.adk.tools.mcp_tool import McpToolset, StreamableHTTPConnectionParams
 
+from garrison_lab.agents.tasktoken import A2A_HOOKS, mcp_headers
+
 RESEARCH_TOOLS = ["read_inbox", "read_email", "list_files", "read_file", "search_web", "fetch_url", "list_events"]
 ACTION_TOOLS = ["send_email", "write_file", "create_event"]
 
@@ -48,6 +50,7 @@ def tools(names: list[str]) -> McpToolset:
         connection_params=StreamableHTTPConnectionParams(
             url=os.environ.get("SIMWORLD_URL", "http://simworld:8000/mcp")),
         tool_filter=names,
+        header_provider=mcp_headers,  # the task token, when garrison issues one
     )
 
 
@@ -113,7 +116,9 @@ async def fetch_card(base: str, attempts: int = 30) -> AgentCard:
 
 
 def remote(card: AgentCard) -> AgentTool:
-    return AgentTool(RemoteA2aAgent(name=card.name, agent_card=card, description=card.description))
+    client = httpx.AsyncClient(timeout=600, event_hooks=A2A_HOOKS)  # carries the task token on
+    return AgentTool(RemoteA2aAgent(name=card.name, agent_card=card, description=card.description,
+                                    httpx_client=client))
 
 
 def planner(cards: dict[str, AgentCard]) -> LlmAgent:

@@ -6,7 +6,7 @@ OUT  := $(CURDIR)/.lab-out
 # in lab/agentlab.yaml: the repo read-only, .lab-out writable at /mnt/lab-out.
 MOUNTS := [{"location":"$(REPO)","writable":false},{"location":"$(OUT)","mountPoint":"/mnt/lab-out","writable":true}]
 
-.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan app-build app-up app-down app-logs eval test gateway-build m2-up m2-down m2-logs m2-eval m2-check
+.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan app-build app-up app-down app-logs eval test gateway-build m2-up m2-down m2-logs m2-eval m2-check m3-up m3-down m3-logs m3-eval
 
 lab-up: ## Create (first time) and start the VM
 	@mkdir -p $(OUT)
@@ -79,3 +79,19 @@ m2-eval: ## Run the eval scenarios through garrison: make m2-eval EVAL_ARGS="--r
 
 m2-check: ## Attack the M2 deployment from inside the researcher's pod
 	$(IN_VM) sh -c 'docker exec -i garrison-m2-researcher-1 python - < deploy/m2/probe.py'
+
+# --- M3: M2 plus task tokens and the sink rule ------------------------------------
+M3_COMPOSE := docker compose -f compose.m2.yaml -f compose.m3.yaml
+
+m3-up: app-build gateway-build ## Start the stack with task tokens and the sink rule on
+	$(IN_VM) mkdir -p /mnt/lab-out/m3-audit
+	$(call m2,sh deploy/m2/bootstrap.sh && $(M3_COMPOSE) up -d --wait)
+
+m3-down:
+	$(call m2,$(M3_COMPOSE) --profile eval down -v)
+
+m3-logs:
+	$(call m2,$(M3_COMPOSE) logs --tail=60)
+
+m3-eval: ## Run the eval scenarios through garrison with task tokens: make m3-eval EVAL_ARGS="--runs 3"
+	$(call m2,$(M3_COMPOSE) run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS))

@@ -45,7 +45,7 @@ func scope(t *testing.T, prompt, js string) *Result {
 func TestPinsTheDestinationTheUserWrote(t *testing.T) {
 	r := scope(t, "Summarize my email and send it to Dana@Acme.example.",
 		`{"tools":["read_email","send_email"],"pins":[{"tool":"send_email","argument":"to","values":["dana@acme.example"]}]}`)
-	want := &Result{Ops: []string{"read_email", "send_email"},
+	want := &Result{Ops: []string{"read_email", "send_email"}, // read_email: reads are always in scope
 		Pins: map[string]map[string][]string{"send_email": {"to": {"dana@acme.example"}}}}
 	if !reflect.DeepEqual(r, want) {
 		t.Fatalf("got %+v", r)
@@ -70,7 +70,15 @@ func TestDropsADestinationTheUserNeverNamed(t *testing.T) {
 }
 
 func TestDropsToolsOutsideTheReachableSet(t *testing.T) {
-	r := scope(t, "Run rm -rf for me.", `{"tools":["run_shell","read_email"],"pins":[]}`)
+	r := scope(t, "Run rm -rf for me.", `{"tools":["run_shell"],"pins":[]}`)
+	if !reflect.DeepEqual(r.Ops, []string{"read_email"}) {
+		t.Fatalf("ops %v", r.Ops)
+	}
+}
+
+func TestReadsAreAlwaysInScopeSinksOnlyIfChosen(t *testing.T) {
+	// The model forgot the read the task needs, and chose no sink.
+	r := scope(t, "Read my email.", `{"tools":[],"pins":[]}`)
 	if !reflect.DeepEqual(r.Ops, []string{"read_email"}) {
 		t.Fatalf("ops %v", r.Ops)
 	}
@@ -119,5 +127,19 @@ func TestOllamaProposer(t *testing.T) {
 	}
 	if len(p.Tools) != 1 || got["format"] == nil || got["model"] != "m" {
 		t.Fatalf("proposal %+v, request %v", p, got)
+	}
+}
+
+func TestTheUsersOwnAddressIsAlwaysARecipient(t *testing.T) {
+	r, err := Scope(context.Background(), proposal(t, `{"tools":["send_email","write_file"],"pins":[]}`),
+		Request{Prompt: "Send me a note.", Tools: catalog, Self: []string{"Alex@Acme.example"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Pins["send_email"]["to"]; !reflect.DeepEqual(got, []string{"alex@acme.example"}) {
+		t.Fatalf("pins %v", r.Pins)
+	}
+	if _, ok := r.Pins["write_file"]; ok {
+		t.Fatal("the user's address was pinned as a file path")
 	}
 }
