@@ -1,0 +1,19 @@
+[project]
+name = "garrison-lab"
+version = "0.1.0"
+description = "The multi-agent app, simulated tools and evals garrison is tested with."
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "google-adk[a2a,mcp,extensions]>=2.14",
+    "mcp>=2.0",
+    "pyyaml>=6.0",
+    "httpx>=0.28",
+    "uvicorn>=0.50",
+]
+
+[tool.uv]
+package = false
+# Supply-chain cooldown: ignore anything published in the two weeks before
+# this date. Malicious releases are usually caught and pulled within days.
+# Move it forward deliberately when upgrading.
+exclude-newer = "2026-11-13T00:00:00Z"

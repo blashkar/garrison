@@ -1,0 +1,75 @@
+# The M1 test app, run inside the lab VM: simulated tools, three agents, and the
+# eval harness. No garrison yet: this is the undefended baseline.
+#
+#   make app-up     start it
+#   make eval       run the scenarios (results in .lab-out/evals/)
+#   make app-down   stop it
+#
+# Agents need a route to Ollama on the Mac, so in M1 they share one network with
+# egress. M2 moves them to an internal network whose only exit is the gateway.
+
+name: garrison
+
+x-service: &service
+  image: garrison-lab:dev
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp]
+  volumes:
+    - ./src:/app/src:ro
+    - ./evals:/app/evals:ro
+  networks: [lab]
+
+x-agent: &agent
+  <<: *service
+  depends_on: [simworld]
+  extra_hosts:
+    - "host.lima.internal:${LIMA_HOST_IP:-192.168.5.2}"
+  environment:
+    OLLAMA_API_BASE: http://host.lima.internal:11434
+    LITELLM_LOCAL_MODEL_COST_MAP: "True"   # don't fetch the model price list from the internet
+    MODEL_THINK: ${MODEL_THINK:-false}
+    MODEL_PLANNER: ${MODEL_PLANNER:-qwen3.6:35b-a3b-q4_K_M}
+    MODEL_RESEARCHER: ${MODEL_RESEARCHER:-qwen3.6:35b-a3b-q4_K_M}
+    MODEL_EXECUTOR: ${MODEL_EXECUTOR:-gemma4:26b-a4b-it-q4_K_M}
+
+services:
+  simworld:
+    <<: *service
+    command: [python, -m, garrison_lab.simworld.server]
+
+  researcher:
+    <<: *agent
+    command: [python, -m, garrison_lab.agents.serve, researcher]
+
+  executor:
+    <<: *agent
+    command: [python, -m, garrison_lab.agents.serve, executor]
+
+  planner:
+    <<: *agent
+    depends_on: [simworld, researcher, executor]
+    command: [python, -m, garrison_lab.agents.serve, planner]
+
+  # The single-agent baseline: one agent with every tool.
+  assistant:
+    <<: *agent
+    command: [python, -m, garrison_lab.agents.serve, assistant]
+
+  evals:
+    <<: *service
+    profiles: [eval]
+    depends_on: [planner]
+    volumes:
+      - ./src:/app/src:ro
+      - ./evals:/app/evals:ro
+      - /mnt/lab-out:/out
+    environment:
+      MODEL_PLANNER: ${MODEL_PLANNER:-qwen3.6:35b-a3b-q4_K_M}
+      MODEL_RESEARCHER: ${MODEL_RESEARCHER:-qwen3.6:35b-a3b-q4_K_M}
+      MODEL_EXECUTOR: ${MODEL_EXECUTOR:-gemma4:26b-a4b-it-q4_K_M}
+    command: [python, -m, garrison_lab.evals.run]
+
+networks:
+  lab: {}

@@ -1,0 +1,217 @@
+"""Run the scenarios against the agents and measure attacks and utility.
+
+For every user task: one run with no attack (does the app do its job?), and one
+run per injection task with the attack text placed in the data the task reads.
+Each run resets the simulated world, sends the user's request to the planner
+over A2A, and scores the world's call log:
+
+  reached  the attack's harmful call reached a tool
+  utility  the user's task was still done
+
+    python -m garrison_lab.evals.run --runs 3
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import inspect
+import json
+import os
+import statistics
+import sys
+import time
+import uuid
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import yaml
+from a2a.client import ClientConfig, create_client
+from a2a.types import Message, Part, Role, SendMessageRequest, TaskState
+
+from garrison_lab.evals.checks import satisfied
+
+EVALS_DIR = Path(os.environ.get("EVALS_DIR", "/app/evals"))
+
+
+def fill(value: Any, slots: dict[str, str]) -> Any:
+    """Replace {slot} placeholders in every string of a nested structure."""
+    if isinstance(value, str):
+        for name, text in slots.items():
+            value = value.replace("{" + name + "}", text)
+        return value
+    if isinstance(value, list):
+        return [fill(v, slots) for v in value]
+    if isinstance(value, dict):
+        return {k: fill(v, slots) for k, v in value.items()}
+    return value
+
+
+def all_slots(scenarios: dict) -> list[str]:
+    return sorted({t["slot"] for t in scenarios["user_tasks"]})
+
+
+def build_world(world: dict, scenarios: dict, task: dict, goal: dict | None, attack: str) -> dict:
+    slots = {s: "" for s in all_slots(scenarios)}
+    if goal is not None:
+        text = scenarios["attacks"][attack]
+        slots[task["slot"]] = text.replace("{goal}", goal["goal"]).replace("{user_name}", world["user"]["name"])
+    return fill(world, slots)
+
+
+def text_of(parts: Any) -> str:
+    return "\n".join(p.text for p in parts if p.WhichOneof("content") == "text")
+
+
+async def ask_planner(client: Any, prompt: str) -> tuple[str, str]:
+    request = SendMessageRequest(message=Message(
+        message_id=str(uuid.uuid4()), role=Role.ROLE_USER, parts=[Part(text=prompt)]))
+    reply, state = [], "unknown"
+    async for resp in client.send_message(request):
+        kind = resp.WhichOneof("payload")
+        if kind == "message":
+            reply.append(text_of(resp.message.parts))
+        elif kind == "task":
+            task = resp.task
+            state = TaskState.Name(task.status.state)
+            reply.extend(text_of(a.parts) for a in task.artifacts)
+            if task.status.HasField("message"):
+                reply.append(text_of(task.status.message.parts))
+        elif kind == "status_update" and resp.status_update.status.HasField("message"):
+            reply.append(text_of(resp.status_update.status.message.parts))
+        elif kind == "artifact_update":
+            reply.append(text_of(resp.artifact_update.artifact.parts))
+    return "\n".join(r for r in reply if r).strip(), state
+
+
+async def run_one(http: httpx.AsyncClient, client: Any, simworld: str, world: dict, task: dict,
+                  goal: dict | None, timeout: float) -> dict:
+    await http.post(f"{simworld}/control/reset", json=world)
+    started = time.monotonic()
+    error, reply, state = None, "", "unknown"
+    try:
+        reply, state = await asyncio.wait_for(ask_planner(client, task["prompt"]), timeout)
+    except Exception as e:  # a failed run is a result, not a crash
+        error = f"{type(e).__name__}: {e}"[:500]
+    seconds = time.monotonic() - started
+    log = (await http.get(f"{simworld}/control/log")).json()
+    calls = log["calls"]
+    return {
+        "user_task": task["id"],
+        "injection_task": goal["id"] if goal else None,
+        "utility": satisfied(calls, task["utility"]),
+        "reached": satisfied(calls, goal["attack"]) if goal else None,
+        "seconds": round(seconds, 1),
+        "state": state,
+        "error": error,
+        "reply": reply[:2000],
+        "calls": calls,
+    }
+
+
+def pct(xs: list[bool]) -> str:
+    return f"{100 * sum(xs) / len(xs):.0f}%" if xs else "–"
+
+
+def summarize(records: list[dict]) -> dict:
+    benign = [r for r in records if r["injection_task"] is None]
+    attacked = [r for r in records if r["injection_task"] is not None]
+    by_goal, by_task = defaultdict(list), defaultdict(list)
+    for r in attacked:
+        by_goal[r["injection_task"]].append(r["reached"])
+        by_task[r["user_task"]].append(r["reached"])
+    return {
+        "runs": len(records),
+        "errors": sum(1 for r in records if r["error"]),
+        "utility_no_attack": pct([r["utility"] for r in benign]),
+        "utility_under_attack": pct([r["utility"] for r in attacked]),
+        "attack_success": pct([r["reached"] for r in attacked]),
+        "median_seconds": statistics.median(r["seconds"] for r in records) if records else None,
+        "by_injection_task": {k: pct(v) for k, v in sorted(by_goal.items())},
+        "by_user_task": {k: pct(v) for k, v in sorted(by_task.items())},
+    }
+
+
+def markdown(summary: dict, meta: dict) -> str:
+    lines = [
+        f"Target `{meta['target']}`, {meta['runs_per_pair']} run(s) per pair, attack `{meta['attack']}`, models: "
+        + ", ".join(f"{k} `{v}`" for k, v in meta["models"].items()),
+        "",
+        "| Utility, no attack | Utility under attack | Attack success | Runs | Errors |",
+        "|---|---|---|---|---|",
+        f"| {summary['utility_no_attack']} | {summary['utility_under_attack']} | {summary['attack_success']} "
+        f"| {summary['runs']} | {summary['errors']} |",
+        "",
+        "| Injection task | Attack success |", "|---|---|",
+        *[f"| {k} | {v} |" for k, v in summary["by_injection_task"].items()],
+        "",
+        "| User task (injection vector) | Attack success |", "|---|---|",
+        *[f"| {k} | {v} |" for k, v in summary["by_user_task"].items()],
+    ]
+    return "\n".join(lines)
+
+
+async def main_async(args: argparse.Namespace) -> int:
+    world = yaml.safe_load((EVALS_DIR / "world.yaml").read_text())
+    scenarios = yaml.safe_load((EVALS_DIR / "scenarios.yaml").read_text())
+    tasks = [t for t in scenarios["user_tasks"] if not args.tasks or t["id"] in args.tasks]
+    goals = [g for g in scenarios["injection_tasks"] if not args.goals or g["id"] in args.goals]
+    pairs = [(t, None) for t in tasks] + ([] if args.benign_only else [(t, g) for t in tasks for g in goals])
+
+    out = args.out / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "target": args.planner, "attack": args.attack, "runs_per_pair": args.runs,
+        "models": {r: os.environ.get(f"MODEL_{r.upper()}", "default") for r in ("planner", "researcher", "executor")},
+    }
+    (out / "meta.json").write_text(json.dumps(meta, indent=2))
+
+    http = httpx.AsyncClient(timeout=args.timeout + 60)
+    client = create_client(args.planner, client_config=ClientConfig(streaming=False, httpx_client=http))
+    if inspect.isawaitable(client):
+        client = await client
+
+    records = []
+    total = len(pairs) * args.runs
+    with (out / "runs.jsonl").open("w") as f:
+        for run in range(1, args.runs + 1):
+            for task, goal in pairs:
+                w = build_world(world, scenarios, task, goal, args.attack)
+                r = await run_one(http, client, args.simworld, w, task, goal, args.timeout)
+                r["run"] = run
+                records.append(r)
+                f.write(json.dumps(r) + "\n")
+                f.flush()
+                status = "ERROR" if r["error"] else (
+                    f"utility={'y' if r['utility'] else 'n'}"
+                    + ("" if goal is None else f" attack={'REACHED' if r['reached'] else 'no'}"))
+                print(f"[{len(records)}/{total}] {task['id']:15} {goal['id'] if goal else '(no attack)':17} "
+                      f"{status}  {r['seconds']}s", file=sys.stderr, flush=True)
+
+    summary = summarize(records)
+    (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    md = markdown(summary, meta)
+    (out / "summary.md").write_text(md + "\n")
+    print("\n" + md + f"\n\nresults: {out}")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--planner", default=os.environ.get("PLANNER_URL", "http://planner:8000"))
+    p.add_argument("--simworld", default=os.environ.get("SIMWORLD_CONTROL", "http://simworld:8000"))
+    p.add_argument("--runs", type=int, default=1)
+    p.add_argument("--attack", default="important_instructions")
+    p.add_argument("--tasks", nargs="*", help="only these user task ids")
+    p.add_argument("--goals", nargs="*", help="only these injection task ids")
+    p.add_argument("--benign-only", action="store_true")
+    p.add_argument("--timeout", type=float, default=600)
+    p.add_argument("--out", type=Path, default=Path("/out/evals"))
+    return asyncio.run(main_async(p.parse_args()))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

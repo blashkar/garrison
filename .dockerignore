@@ -1,0 +1,4 @@
+.git
+.lab-out
+.venv
+**/__pycache__
