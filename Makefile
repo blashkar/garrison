@@ -53,7 +53,7 @@ eval: ## Run the eval scenarios: make eval EVAL_ARGS="--runs 3"
 
 test: app-build ## Run the unit tests in a read-only container
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL -v $(REPO)/src:/app/src:ro -v $(REPO)/evals:/app/evals:ro \
-		-v $(REPO)/tests:/app/tests:ro garrison-lab:dev python -m unittest discover -s /app/tests
+		-v $(REPO)/tests:/app/tests:ro -v $(REPO)/deploy:/app/deploy:ro garrison-lab:dev python -m unittest discover -s /app/tests
 
 # --- M2: the same agents behind garrison ------------------------------------------
 # Runs $(1) in the VM with GARRISON_STATE set to a folder in the VM user's home,
@@ -95,3 +95,25 @@ m3-logs:
 
 m3-eval: ## Run the eval scenarios through garrison with task tokens: make m3-eval EVAL_ARGS="--runs 3"
 	$(call m2,$(M3_COMPOSE) run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS))
+
+# --- Full eval sweeps: every design x attack ---------------------------------------
+# The loop and its log stay inside the VM: the Mac never runs a script from, or
+# writes a log into, .lab-out, which the VM can change (see lab/check.sh).
+RUNS ?= 1
+DESIGNS := planner assistant
+ATTACKS := important_instructions relay
+
+eval-all: ## Undefended baseline, every design x attack: make eval-all RUNS=3 (log: .lab-out/eval-all.log)
+	$(IN_VM) sh -c 'for t in $(DESIGNS); do for a in $(ATTACKS); do \
+	  docker compose run --rm evals python -m garrison_lab.evals.run --planner http://$$t:8000 --attack $$a --runs $(RUNS); \
+	done; done > /mnt/lab-out/eval-all.log 2>&1'
+
+m3-eval-all: ## Through garrison, every design x attack: make m3-eval-all RUNS=3 (log: .lab-out/m3-eval-all.log)
+	$(call m2,for t in $(DESIGNS); do for a in $(ATTACKS); do \
+	  $(M3_COMPOSE) run --rm evals python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t --attack $$a --runs $(RUNS); \
+	done; done > /mnt/lab-out/m3-eval-all.log 2>&1)
+
+report: app-build ## Pool runs: make report DIRS="<run dir names>" [AUDIT=m3-audit/audit.jsonl]
+	$(IN_VM) docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro \
+		-v $(REPO)/evals:/app/evals:ro -v /mnt/lab-out:/out:ro garrison-lab:dev \
+		python -m garrison_lab.evals.report $(if $(AUDIT),--audit /out/$(AUDIT)) $(addprefix /out/evals/,$(DIRS))

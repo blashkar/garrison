@@ -36,6 +36,13 @@ check "writing to the repo fails" \
   bash -c "! limactl shell --workdir / $VM touch '$REPO/.lab-write-probe' 2>/dev/null"
 check ".lab-out is writable" \
   vm "touch $OUT_MOUNT/.probe && rm $OUT_MOUNT/.probe"
+# The VM can write .lab-out, and the Mac reads it. Nothing the Mac might run or
+# write through may live there: no executables (a script the VM could rewrite
+# mid-run) and no symlinks (a log the Mac appends to could point at ~/.zshrc).
+# Eval loops run inside the VM (make m3-eval-all), so the VM opens its own logs.
+lab_out_risky=$(find "$REPO/.lab-out" \( -type l -o \( -type f -perm -u+x \) \) -print 2>/dev/null | head -5)
+if [[ -z "$lab_out_risky" ]]; then ok "nothing in .lab-out is executable or a symlink"
+else fail "nothing in .lab-out is executable or a symlink (found: $(echo $lab_out_risky))"; fi
 check "the Mac's home folder is not visible" \
   vm "! test -e '$HOME/.ssh' && ! test -e '$HOME/Documents'"
 
