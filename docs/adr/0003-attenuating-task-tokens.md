@@ -30,11 +30,12 @@ Two properties matter most:
 
 ## What implementation changed (M3)
 
-Building it surfaced four things the design above didn't settle. Each is now part of the decision.
+Building it, and a review of it, surfaced six things the design above didn't settle. Each is now part of the decision.
 
 - **Scope the sinks, not the reads.** In the first runs the scope model left out read tools a request plainly needed ("read reports/launch.txt" got no `read_file`), and every miss broke the task. Reads are now always in scope; the model decides only which sinks a task needs and their destinations. A read can't do harm on its own: exfiltration needs a sink, and sinks are scoped and pinned. The cost: an injected agent may still read anything its role allows, and can't send it anywhere the user didn't name.
-- **A pinned value must come from the user.** Deterministic code drops any pin that doesn't appear in the request's own words or isn't the address of a contact the request names. The model can narrow what's allowed but can't invent a destination, even by hallucinating one.
+- **A pinned value must come from the user.** Deterministic code drops any pin that doesn't appear in the request's own words or isn't the address of a contact the request names. The model can narrow what's allowed but can't invent a destination, even by hallucinating one. "Appears" means as a whole token: the first version matched substrings, so a contact named Lee was "named" by a request about the fleet, and a path pin of `r` matched any request with an r in it.
 - **The user's own address is always a recipient.** An agent inviting the user to their own event was blocked. Sending something to yourself isn't exfiltration.
+- **Taint is the agent's, not the task's.** The first version tainted an agent within one task. But an agent can hold several live tokens, and its memory isn't split by task, so a context tainted in one task could present another task's clean token and skip the sink rule. Taint now covers all of an agent's tasks, for one task TTL after it's last set ([threat model](../threat-model.md#what-garrison-doesnt-defend-against)).
 - **One delegation.** Biscuit checks accumulate, so a holder check in an earlier block would still apply after the token moves on. The first holder is a signed fact checked only while the token is undelegated, each delegation block carries its own holder check, and a token can be delegated once: from the agent the user's request went to, to a worker. Deeper chains need third-party blocks.
 
 Tokens are carried by the agents themselves: an ASGI middleware keeps the incoming token in a context variable, and the agent's MCP and A2A clients attach it to every outgoing call. The agent can't widen it, and losing it only loses its own authority.

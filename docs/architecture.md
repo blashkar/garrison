@@ -126,7 +126,7 @@ A task token is a [Biscuit](https://www.biscuitsec.org/): a signed chain of bloc
 
 The gateway sees every model request an agent sends, so it sees what's in the agent's context without any hook in the agent. It tracks taint at two levels:
 
-- **Context taint (coarse, sound).** Each agent's context, per task, becomes *tainted* when untrusted data enters it: a result from a tool the registry marks untrusted, an A2A message from a tainted context, or memory. Once tainted, it stays tainted for that task.
+- **Context taint (coarse, sound).** An agent becomes *tainted* when untrusted data enters its context: a result from a tool the registry marks untrusted, an A2A message from a tainted agent, or a reply from one. Taint is the agent's, not one task's: an agent can hold several live task tokens, and a context tainted in one task mustn't be able to present another's clean token. It lasts until every token live when it was set has expired (one task TTL from the last time it was set).
 - **Argument provenance (precise, heuristic).** For a sink call from a tainted context, the gateway checks whether destination arguments appear in untrusted data the context received (normalized matching on emails, URLs, paths, hosts). A match is shown to the person in a hold, and recorded. It's evidence, not proof, so it never *allows* a call on its own (I7).
 
 The rule that enforces I6 uses only context taint and token pins, so it doesn't depend on the heuristic being right. This is a gateway-shaped version of the [CaMeL](https://arxiv.org/abs/2503.18813) idea: it controls flows at the level a proxy can see, rather than rewriting the agent into a capability-tracking interpreter, and it states the precision that costs.
@@ -190,6 +190,6 @@ Each milestone after M1 adds a row to the results table: attack success rate and
 ## Open questions
 
 - **Where the scope model runs.** Locally keeps the user's request on the machine; a stronger hosted model proposes better scopes. M3 will measure both on utility.
-- **Taint granularity.** Per-agent-per-task is simple and sound but taints a long-running agent for good. Per-turn or per-message taint is more useful and harder to get right.
+- **Taint granularity.** Per-agent, for one task TTL, is simple and closes cross-task token reuse, but taints a busy agent for everything it does in that time. Per-turn or per-message taint is more useful and needs the gateway to know which context a request belongs to, which it can't verify.
 - **Platform attestation.** The lab enrolls SPIRE agents with join tokens ([ADR-0007](adr/0007-sidecars-hold-identity.md)); a Kubernetes deployment would use `k8s_psat` instead.
 - **Streaming.** The guards and the response screening need the whole response; streaming model responses through the gateway either buffers or screens in chunks.
