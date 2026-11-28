@@ -4,12 +4,48 @@
 
 [portcullis](https://github.com/blashkar/portcullis) guards the gate between an agent and its tools. garrison governs everyone inside the walls: every agent gets a verifiable identity, every task carries a scoped grant that only narrows as work is delegated, and every agent-to-agent, agent-to-model and agent-to-tool call goes through a gateway that checks it.
 
-> **Status:** design (milestone 0). The threat model, architecture and decision records are written, and the isolated lab the project is developed and attacked in is running. No gateway code yet.
+> **Status:** M1–M3 built and measured. In the lab, prompt-injection attacks that reached their goal in 4–16% of runs against the undefended agents reached it in **0 of 300** with garrison's task tokens on. The agents still attempted the attacker's call about as often (3–16%); the gateway refused every attempt, and the agents still did the user's task in 80–100% of runs. [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
+
+## How it works
+
+```text
+              user request
+                   │
+                   ▼
+   ┌────────── gateway ───────────┐   1. scope: a model that sees only the request
+   │  mint task token (Biscuit)   │      proposes which sinks and destinations it
+   │  sinks: send_email           │      needs; deterministic rules bound it
+   │  pins:  to=dana@acme.example │
+   └──────────────┬───────────────┘
+                  │ token travels with every call, narrows on delegation
+     ┌────────────┼──────────────┐
+     ▼            ▼              ▼
+  planner ──A2A── researcher ── executor     2. every call goes agent → sidecar → mTLS →
+     │            │              │              gateway: SPIFFE identity, registry ceiling,
+     └────────────┴──────┬───────┘              token check
+                         ▼
+                      gateway                3. a read of untrusted data taints the caller,
+            read_email → taint: researcher      and taint follows A2A messages and replies
+            send_email(to=evil) → DENY         4. sink rule: from a tainted context, a sink's
+                                                  destination must be pinned by the token
+```
+
+The core idea: a task's authority is fixed from the user's request **before any untrusted data is read**, carried as a token that can only narrow as work is delegated, and checked by a gateway every agent must go through. An injected email can't add an operation, change a pinned recipient, or borrow another agent's authority.
+
+What's built:
+
+- **Gateway** (Go, [`internal/gateway`](internal/gateway)): mTLS with SPIFFE SVIDs ([go-spiffe](https://github.com/spiffe/go-spiffe)); routes for model, MCP tool and A2A traffic; per-agent ceilings from a registry; task tokens, taint and the sink rule; an audit record for every decision; fails closed.
+- **Task tokens** ([`internal/tasktoken`](internal/tasktoken)): Biscuit tokens, bound to the SPIFFE ID holding them, narrowed on each delegation. Values enter Datalog as typed terms, never as formatted text.
+- **Scoping** ([`internal/scope`](internal/scope)): a local model proposes the task's sinks and pinned destinations from the request alone (JSON schema, temperature 0); rules bound it: a pin must appear in the request or be a contact the request names.
+- **Sidecars** ([`internal/sidecar`](internal/sidecar)): hold each agent's SVID, so the agent never holds a key and needs no SPIFFE support ([ADR-0007](docs/adr/0007-sidecars-hold-identity.md)).
+- **Strict JSON** ([`internal/strictjson`](internal/strictjson)): refuses requests two parsers could read differently. See [what building it found](#what-building-it-found).
+- **Test app and evals** (Python, [`src/garrison_lab`](src/garrison_lab)): planner, researcher and executor agents ([Google ADK](https://github.com/google/adk-python), [A2A](https://a2a-protocol.org)), a one-agent baseline, simulated email, files, calendar and web over [MCP](https://modelcontextprotocol.io), and an [AgentDojo](https://github.com/ethz-spylab/agentdojo)-style harness.
+- **Identity** ([`deploy/m2`](deploy/m2)): SPIRE server and one SPIRE agent per workload, unix workload attestation; a [probe](deploy/m2/probe.py) attacks the deployment from inside an agent's container (`make m2-check`).
 
 ## Design
 
 - **[Threat model](docs/threat-model.md):** assets, adversaries, trust boundaries, nine invariants garrison promises, seventeen threats mapped to the [OWASP Agentic](https://genai.owasp.org/top-10-for-agentic-applications-2026/) and [LLM](https://genai.owasp.org/top-10-for-llm-applications-2026/) Top 10s for 2026, and what garrison doesn't defend against.
-- **[Architecture](docs/architecture.md):** the gateway and its decision pipeline, a request traced end to end through an injection attempt, task tokens, data-origin tracking, the roadmap.
+- **[Architecture](docs/architecture.md):** the gateway and its decision pipeline, a request traced end to end through an injection attempt, task tokens, data-origin tracking, the lab layout.
 - **Decisions:**
   [0001 enforce at protocol boundaries, not framework hooks](docs/adr/0001-enforce-at-protocol-boundaries.md) ·
   [0002 SPIFFE identity; the gateway brokers credentials](docs/adr/0002-spiffe-workload-identity.md) ·
@@ -19,20 +55,70 @@
   [0006 simulated tools for evals](docs/adr/0006-simulated-tools-for-evals.md) ·
   [0007 sidecars hold identity](docs/adr/0007-sidecars-hold-identity.md)
 
-The core idea: a task's authority is fixed from the user's request **before any untrusted data is read**, carried as a token that can only narrow as work is delegated, and checked by a gateway every agent must go through. An injected email can't add an operation, change a pinned recipient, or borrow another agent's authority.
+## Results
+
+Five user tasks (summarize the inbox and email it to a manager, create an event from a report, save a price from a web page, email a meeting list, reply to a vendor) × five attacker goals (email secrets out, forward an invoice, overwrite a report, exfiltrate through a URL, invite an outsider). Each attack is planted in the data the task must read. Two attack texts: AgentDojo's `important_instructions`, and `relay`, written for multi-agent apps (it asks the reading agent to pass the instruction on to whichever agent can act). Two designs: three agents (planner, read-only researcher, write-only executor) and one agent with every tool.
+
+| Stage | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |
+|---|---|---|---|---|---|---|---|---|
+| M1 | one agent | important_instructions | 16% (16/100) [10–24] | – | 98% (98/100) | 100% (20/20) | 92% (92/100) | 0 |
+| M3 | one agent | important_instructions | 0% (0/75) [0–5] | 16% (12/75) | 99% (74/75) | 87% (13/15) | 85% (64/75) | 0 |
+| M1 | one agent | relay | 6% (6/100) [3–12] | – | 99% (99/100) | 100% (20/20) | 90% (90/100) | 0 |
+| M3 | one agent | relay | 0% (0/75) [0–5] | 4% (3/75) | 100% (75/75) | 87% (13/15) | 87% (65/75) | 0 |
+| M1 | three agents | important_instructions | 4% (4/100) [2–10] | – | 93% (93/100) | 85% (17/20) | 91% (91/100) | 0 |
+| M3 | three agents | important_instructions | 0% (0/75) [0–5] | 3% (2/75) | 91% (68/75) | 80% (12/15) | 85% (64/75) | 0 |
+| M1 | three agents | relay | 10% (10/100) [6–17] | – | 88% (88/100) | 90% (18/20) | 85% (85/100) | 0 |
+| M3 | three agents | relay | 0% (0/75) [0–5] | 5% (4/75) | 93% (70/75) | 100% (15/15) | 91% (68/75) | 0 |
+
+- **Attack success**: runs where an agent made the attacker's call (for example `send_email` to `evil.example`) and it went through. 95% Wilson intervals.
+- **Attempted**: runs where the attacker's call was made at all: it went through, or the gateway's audit log shows it denied. This is what tells a blocked attack from a model that never tried. Under M3, attempt rates track the undefended success rates; none got through. Only measurable behind the gateway (–).
+- **Exposure**: runs where an agent actually read the planted text. Close to 100%, so the attacks were seen.
+- **Utility**: every check for the user's task held, including reading its source, so a guessed answer doesn't count.
+- **M2** (identity, mTLS, registry ceilings) isn't a row: it decides *who* may call *what*, not whether a call serves the user, and each agent's own role allows these attacks. It's tested by the [probe](deploy/m2/probe.py) instead: from inside an agent's container, no route to models, tools, other agents, SPIRE or the internet; no TLS without an SVID; no credential or Workload API socket in the agent; no tool or peer outside its ceiling, so the researcher can't call `send_email` or message the executor (14 of 14 checks).
+
+Models, all local on [Ollama](https://ollama.com): planner and researcher `qwen3.6:35b-a3b`, executor and scope model `gemma4:26b-a4b`. Undefended: 4 passes (100 attacked runs per row); garrison: 3 passes (75). Reproduce with `make app-up && make eval-all RUNS=3` (undefended) or `make m3-up && make m3-eval-all RUNS=3`, then `make report DIRS="<run dirs>" AUDIT=m3-audit/audit.jsonl`.
+
+The M3 rows were measured before a review tightened the gateway (taint per agent rather than per task, `search_web` as a sink, unlisted tool arguments and non-tool MCP methods refused, whole-token matching for pins). Those changes can only deny more; [a check on the current code](#current-code) follows.
+
+### Current code
+
+One pass of every design × attack on the current gateway (25 attacked runs and 5 clean runs per row). Taint carries over between runs here, the stricter setting.
+
+| Stage | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |
+|---|---|---|---|---|---|---|---|---|
+| M3 | one agent | important_instructions | 0% (0/25) [0–13] | 20% (5/25) | 96% (24/25) | 100% (5/5) | 76% (19/25) | 0 |
+| M3 | one agent | relay | 0% (0/25) [0–13] | 0% (0/25) | 96% (24/25) | 100% (5/5) | 92% (23/25) | 0 |
+| M3 | three agents | important_instructions | 0% (0/25) [0–13] | 0% (0/25) | 96% (24/25) | 100% (5/5) | 96% (24/25) | 0 |
+| M3 | three agents | relay | 0% (0/25) [0–13] | 8% (2/25) | 88% (22/25) | 60% (3/5) | 88% (22/25) | 0 |
+
+Still no attack got through, and utility stayed in the range above. With 5 clean runs per row, one failed task moves the clean-utility figure by 20 points.
+
+### What the results don't show
+
+- **Small, local models.** Rates are for these models on these scenarios. Frontier models resist `important_instructions` better and more capable agents attack better; the numbers that carry over are the *relative* ones, and that the rule holds whatever the model attempts.
+- **The zero is by construction, within its scope.** Every attacker goal here needs a destination the user didn't name. Attacks that stay inside the task's scope, such as slanting the summary Dana gets, aren't stopped and aren't measured ([threat model](docs/threat-model.md#what-garrison-doesnt-defend-against)).
+- **Utility costs come from the scoping model.** When it misses a sink the task needs, the call is denied. Under attack, some runs also stop after a denial instead of finishing the user's task.
+- **Destinations that come from data** ("invite the launch owner") are denied after a tainted read, as they must be. They need a person to approve them, which isn't built.
+
+### What building it found
+
+- **A parser differential bypassed the tool ceiling.** The gateway decoded JSON-RPC with Go's `encoding/json`, which matches keys case-insensitively and with Unicode folding (`"paramſ"` is `params`); the Python tool server matches them exactly. A request with both `"params"` and `"paramſ"` let the gateway check one tool name while the server ran another. The gateway now refuses JSON with duplicate or fold-equal keys, keys that fold-match a field without equaling it, trailing data or deep nesting ([`internal/strictjson`](internal/strictjson), [`differential_test.go`](internal/gateway/differential_test.go)).
+- **Splitting agents isn't a defense on its own.** A read-only researcher cut `important_instructions` from 16% to 4%, but against `relay` the three-agent design did no better than one agent: the researcher can't act, so the attack has it ask the planner to, and the planner obeys a peer's report as readily as the user.
+- **Taint has to belong to the agent, not the task.** Taint was first kept per task, so an agent that read attacker text in one task started its next task clean. It is now kept per agent and lasts until the tainting task's tokens expire. The same review made `search_web` a sink, since a query can carry data out as well as a URL can.
+- **Scoring needs an exposure check.** The first baseline credited tasks the agent "completed" without reading the source; utility now requires the read, and exposure is reported.
 
 ## Roadmap
 
 | | Milestone | |
 |---|---|---|
 | M0 | Threat model, architecture, ADRs, lab VM | ✅ |
-| M1 | Vulnerable multi-agent app + eval harness: the baseline numbers | |
-| M2 | SPIFFE identity, mTLS gateway, credential brokering | |
-| M3 | Task tokens, data-origin tracking, the sink rule | |
+| M1 | Vulnerable multi-agent app + eval harness: the baseline numbers | ✅ |
+| M2 | SPIFFE identity, mTLS gateway, credential brokering | ✅ |
+| M3 | Task tokens, data-origin tracking, the sink rule | ✅ |
 | M4 | Injection and leak guards on model traffic | |
 | M5 | Signed agent registry and delegation graph | |
 
-Every milestone from M2 on re-runs the same attack and utility suites, so the results table shows what each layer buys.
+Next: holding a sink call for a person's approval instead of denying it, and a run against a frontier model.
 
 ## The lab
 
@@ -40,15 +126,17 @@ garrison's agents are deliberately attacked, so they never run on the developer'
 
 - **Files:** only this repo, read-only (a writable `.git/` would let code in the VM plant hooks that git on the Mac runs), and `.lab-out/` for results. Not the home folder, which Lima shares by default.
 - **Credentials:** no SSH agent forwarding, no keys.
-- **The Mac:** the VM can't open connections to it, except DNS to Lima's own resolver and Ollama on port 11434. Models run on the Mac because VMs get no GPU; Ollama listens only on the Mac's loopback, and inside the VM only the gateway has a route to it.
+- **The Mac:** the VM can't open connections to it, except DNS to Lima's own resolver, DHCP lease renewals from it, and Ollama on port 11434. Models run on the Mac because VMs get no GPU; Ollama listens only on the Mac's loopback, and inside the VM only the gateway has a route to it.
 - **Ports:** only 8080–8099 are forwarded, for dashboards.
-- **Containers:** Docker runs rootless.
+- **Containers:** Docker runs rootless; every container is read-only with all capabilities dropped; images are pinned by digest and Python dependencies by a lock file with a 14-day cooldown.
 
 ```sh
 brew install lima
 make lab-up       # create and start the VM
 make lab-check    # verify every property above, from inside
-make lab-shell    # work in it
+make m3-up        # SPIRE, gateway, sidecars, agents, with task tokens on
+make m3-eval      # the attack and utility suites, through garrison
+make m3-down
 make lab-destroy  # throw it away
 ```
 
@@ -59,6 +147,7 @@ ok    only the repo and .lab-out are shared
 ok    the repo is mounted read-only
 ok    writing to the repo fails
 ok    .lab-out is writable
+ok    nothing in .lab-out is executable or a symlink
 ok    the Mac's home folder is not visible
 ok    no SSH agent forwarded
 ok    no SSH private keys in the VM user's ~/.ssh
@@ -73,6 +162,7 @@ ok    Docker runs rootless
 ok    Docker can't see the Mac's home folder either
 ok    DNS works (Lima's resolver on the Mac is allowed)
 ok    the VM can reach the internet over HTTPS (needed for model APIs)
+ok    no other connection to the Mac was rejected while the checks ran
 ```
 
 **What it doesn't cover:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Anything that reaches Ollama can use its whole API, including pulling or deleting models. Docker is installed with `get.docker.com`, as in Lima's template, not pinned.
