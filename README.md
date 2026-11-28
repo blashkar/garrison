@@ -6,7 +6,7 @@
 
 [portcullis](https://github.com/blashkar/portcullis) guards the gate between an agent and its tools. garrison governs everyone inside the walls: every agent gets a verifiable identity, every task carries a scoped grant that only narrows as work is delegated, and every agent-to-agent, agent-to-model and agent-to-tool call goes through a gateway that checks it.
 
-> **Status:** the first three layers are built and measured ([roadmap](#roadmap)). In the lab, prompt-injection attacks that reached their goal in 4–16% of runs against the undefended agents reached it in **0 of 300** with garrison's task tokens on. The agents still attempted the attacker's call about as often (3–16%); the gateway refused every attempt, and the agents still did the user's task in 80–100% of runs (76–100% under attack in a smaller check on the current code). [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
+> **Status:** two layers are built and measured: agent identity, and task tokens with taint tracking. Injection guards on model traffic and a signed agent registry are next ([roadmap](#roadmap)). In the lab, prompt-injection attacks that reached their goal in 4–16% of runs against the undefended agents reached it in **0 of 300** with garrison's task tokens on. The agents still attempted the attacker's call about as often (3–16%); the gateway refused every attempt, and the agents still did the user's task in 80–100% of runs (76–100% under attack in a smaller check on the current code). [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
 
 ## How it works
 
@@ -31,6 +31,14 @@
             send_email(to=evil) → DENY         4. sink rule: from a tainted context, a sink's
                                                   destination must be pinned by the token
 ```
+
+Terms used here:
+
+- **Task token:** what the user's request allows: which tools may act, and on which destinations. Signed, carried with every call, and it can only narrow.
+- **Sink:** a tool that sends, writes, fetches or invites, so it can move data out or change something.
+- **Pinned destination:** a recipient, path or URL the user named, fixed in the token.
+- **Tainted:** the agent has read untrusted data (an email, a file, a web page), directly or in a message from another tainted agent.
+- **Ceiling:** the most tools and peer agents an agent's role may ever use, whatever the task.
 
 The core idea: a task's authority is fixed from the user's request **before any untrusted data is read**, carried as a token that can only narrow as work is delegated, and checked by a gateway every agent must go through. An injected email can't add an operation, change a pinned recipient, or borrow another agent's authority.
 
@@ -131,6 +139,8 @@ garrison's agents are deliberately attacked, so they never run on the developer'
 - **The Mac:** the VM can't open connections to it, except DNS to Lima's own resolver, DHCP lease renewals from it, and Ollama on port 11434. Models run on the Mac because VMs get no GPU; Ollama listens only on the Mac's loopback, and inside the VM only the gateway has a route to it.
 - **Ports:** only 8080–8099 are forwarded, for dashboards.
 - **Containers:** Docker runs rootless; every container is read-only with all capabilities dropped; images are pinned by digest and Python dependencies by a lock file with a 14-day cooldown.
+
+The make targets are named after build stages: `app-*` runs the agents with no garrison, `m2-*` adds identity only, and `m3-*` is the full garrison (identity plus task tokens).
 
 ```sh
 brew install lima ollama
