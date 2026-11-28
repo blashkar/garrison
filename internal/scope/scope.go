@@ -132,7 +132,7 @@ func Bound(p *Proposal, r Request) *Result {
 			if n == "" || len(n) > 512 {
 				continue
 			}
-			if !mentions(prompt, strings.ToLower(n)) && !named[n] {
+			if !userWrote(prompt, pin.Argument, n) && !named[n] {
 				continue // not something the user wrote or named: the model invented it
 			}
 			if res.Pins[t.Name] == nil {
@@ -169,6 +169,26 @@ func mentions(text, s string) bool {
 		}
 		i = start + 1
 	}
+}
+
+// userWrote reports whether the request mentions the normalized destination
+// n, in any form Normalize would have reduced to n: a path with its leading
+// slash, a URL with its trailing one.
+func userWrote(prompt, arg, n string) bool {
+	n = strings.ToLower(n)
+	forms := []string{n}
+	switch arg {
+	case "path":
+		forms = append(forms, "/"+n)
+	case "url":
+		forms = append(forms, n+"/")
+	}
+	for _, f := range forms {
+		if mentions(prompt, f) {
+			return true
+		}
+	}
+	return false
 }
 
 // inToken reports whether r can be part of a word, address, path or URL.

@@ -161,6 +161,26 @@ func TestMatchesWholeTokensOnly(t *testing.T) {
 	}
 }
 
+// Normalize trims a path's leading slash and a URL's trailing one; the user
+// writing them that way still names the destination.
+func TestUserWroteNormalizedForms(t *testing.T) {
+	for _, c := range []struct {
+		prompt, arg, n string
+		want           bool
+	}{
+		{"save it to /notes/pricing.md", "path", "notes/pricing.md", true},
+		{"save it to notes/pricing.md.", "path", "notes/pricing.md", true},
+		{"check https://acme.example/pricing/ now", "url", "https://acme.example/pricing", true},
+		{"check https://acme.example/pricing now", "url", "https://acme.example/pricing", true},
+		{"save it to /x/notes/pricing.md", "path", "notes/pricing.md", false},
+		{"check https://acme.example/pricing/old", "url", "https://acme.example/pricing", false},
+	} {
+		if got := userWrote(c.prompt, c.arg, c.n); got != c.want {
+			t.Errorf("userWrote(%q, %s, %q) = %v", c.prompt, c.arg, c.n, got)
+		}
+	}
+}
+
 func TestMentions(t *testing.T) {
 	for _, c := range []struct {
 		text, s string
