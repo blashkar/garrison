@@ -54,14 +54,25 @@ type taints struct {
 }
 
 type taint struct {
-	source string // what tainted it, for the audit record
+	hop    string // how it reached this agent: a tool it read, or a message or reply
+	origin string // the untrusted read it started from
 	until  time.Time
 }
 
+// String describes the taint for the audit record. It names the last hop and
+// the original read, not the whole path: agents that message each other while
+// tainted would otherwise grow the description on every round trip.
+func (tt taint) String() string {
+	if tt.hop == tt.origin {
+		return tt.origin
+	}
+	return tt.hop + ", from " + tt.origin
+}
+
 // mark taints agent until now+ttl. If it's already tainted, the expiry only
-// extends, and the source becomes the latest, so a denial names what most
-// recently tainted it.
-func (t *taints) mark(agent, source string, now time.Time, ttl time.Duration) {
+// extends, and the hop and origin become the latest, so a denial names what
+// most recently tainted it.
+func (t *taints) mark(agent, hop, origin string, now time.Time, ttl time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.m == nil {
@@ -72,15 +83,15 @@ func (t *taints) mark(agent, source string, now time.Time, ttl time.Duration) {
 	if cur, ok := t.m[agent]; ok && cur.until.After(until) {
 		until = cur.until
 	}
-	t.m[agent] = taint{source: source, until: until}
+	t.m[agent] = taint{hop: hop, origin: origin, until: until}
 }
 
-func (t *taints) source(agent string, now time.Time) (string, bool) {
+func (t *taints) get(agent string, now time.Time) (taint, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.prune(now)
 	tt, ok := t.m[agent]
-	return tt.source, ok
+	return tt, ok
 }
 
 // prune drops taints whose every possible token has expired. Callers hold mu.
@@ -213,16 +224,16 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 	}
 	r.Header.Set(tasktoken.Header, next)
 
-	if src, tainted := g.taints.source(caller.Name, tc.now()); tainted {
-		g.taints.mark(target.Name, fmt.Sprintf("message from %s (%s)", caller.Name, src), tc.now(), tc.TTL)
+	if tt, tainted := g.taints.get(caller.Name, tc.now()); tainted {
+		g.taints.mark(target.Name, "message from "+caller.Name, tt.origin, tc.now(), tc.TTL)
 	}
 	callerName, targetName := caller.Name, target.Name
 	// Assumes a non-streaming reply: the target's work is done when its
 	// response headers arrive. A streamed reply (message/stream) would need
 	// taint applied as events arrive; garrison's agents don't stream.
 	return withOnResponse(r, func() {
-		if src, tainted := g.taints.source(targetName, tc.now()); tainted {
-			g.taints.mark(callerName, fmt.Sprintf("reply from %s (%s)", targetName, src), tc.now(), tc.TTL)
+		if tt, tainted := g.taints.get(targetName, tc.now()); tainted {
+			g.taints.mark(callerName, "reply from "+targetName, tt.origin, tc.now(), tc.TTL)
 		}
 	}), true
 }
@@ -265,7 +276,8 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 		}
 	}
 	if tool.Sink {
-		if src, tainted := g.taints.source(caller.Name, tc.now()); tainted {
+		if tt, tainted := g.taints.get(caller.Name, tc.now()); tainted {
+			src := tt.String()
 			for _, arg := range tool.Destinations {
 				for _, v := range argValues(msg.Params.Arguments[arg]) {
 					if !grant.Pinned(name, arg, scope.Normalize(arg, v)) {
@@ -278,7 +290,7 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 		}
 	}
 	if tool.Untrusted {
-		g.taints.mark(caller.Name, name, tc.now(), tc.TTL)
+		g.taints.mark(caller.Name, name, name, tc.now(), tc.TTL)
 	}
 	return true
 }
