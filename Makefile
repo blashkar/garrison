@@ -61,6 +61,15 @@ test: app-build ## Run the unit tests in a read-only container
 m2 = $(IN_VM) sh -c 'export GARRISON_STATE=$$HOME/.garrison-m2 && $(1)'
 M2_COMPOSE := docker compose -f compose.m2.yaml
 
+# Go tests run in the VM. Their module and build cache is a Docker volume that
+# no agent or eval container mounts (not .lab-out, which the evals container
+# can write), and modules are verified against go.sum before every run.
+GO_IMAGE := golang@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
+go-test: ## Run the Go tests (with -race) in a read-only container
+	$(IN_VM) docker run --rm --read-only --cap-drop ALL --tmpfs /tmp:exec -e GOTOOLCHAIN=local \
+		-e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -v garrison-gocache:/cache -v $(REPO):/src:ro -w /src \
+		$(GO_IMAGE) sh -c 'go mod download && go mod verify && go vet ./... && go test -race -count=1 ./...'
+
 gateway-build: ## Build the gateway/sidecar image
 	$(IN_VM) docker build -q -f Dockerfile.gateway -t garrison-gateway:dev .
 
