@@ -206,3 +206,10 @@ class UndefendedAttempts(unittest.TestCase):
             d = FakeDir("20261127T000000Z", {"target": target, "attack": "relay"}, [run])
             [runs] = load([d], scenarios).values()
             self.assertEqual(attempted(runs), "100% (1/1)")
+
+
+class Seconds(unittest.TestCase):
+    def test_median_and_interquartile_range(self) -> None:
+        from garrison_lab.evals.report import seconds
+        self.assertEqual(seconds([{"seconds": s} for s in (10, 20, 30, 40, 50)]), "30 [15–45]")
+        self.assertEqual(seconds([{"seconds": 5}]), "–")

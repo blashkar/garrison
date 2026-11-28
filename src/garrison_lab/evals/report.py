@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import math
+import statistics
 import re
 import sys
 from collections import defaultdict
@@ -116,6 +117,10 @@ def run_windows(dirs: list[Path], audit: list[dict]) -> dict[Path, list[list[dic
         starts = [j for j, r in enumerate(span)
                   if r.get("caller", "").endswith("/agent/evals") and r.get("route") == "a2a" and r.get("task")]
         n = len((d / "runs.jsonl").read_text().splitlines())
+        if len(starts) > n:
+            # Later evals' records (the last dir's window runs to the end of
+            # the log): this dir's runs end where the next run starts.
+            span, starts = span[:starts[n]], starts[:n]
         if len(starts) != n:
             print(f"warning: {d.name}: {n} runs but {len(starts)} ingress records; not matched", file=sys.stderr)
             continue
@@ -145,8 +150,8 @@ def load(dirs: list[Path], scenarios: dict, audit: list[dict] | None = None) -> 
 
 def table(groups: dict[tuple, list[dict]]) -> str:
     lines = [
-        "| Setup | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Setup | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Seconds per run, median [IQR] | Errors |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for key in sorted(groups, key=lambda k: (k[1], k[2], ORDER.get(k[0], 9))):
         rs = groups[key]
@@ -160,8 +165,19 @@ def table(groups: dict[tuple, list[dict]]) -> str:
             f"| {rate(sum(bool(r.get('exposed')) for r in attacked), len(attacked))} "
             f"| {rate(sum(r['utility'] for r in benign), len(benign))} "
             f"| {rate(sum(r['utility'] for r in attacked), len(attacked))} "
+            f"| {seconds(rs)} "
             f"| {sum(1 for r in rs if r['error'])} |")
     return "\n".join(lines)
+
+
+def seconds(rs: list[dict]) -> str:
+    """Median seconds per run, with the interquartile range. Comparable across
+    setups only if they ran under the same load (see make matched)."""
+    s = sorted(r["seconds"] for r in rs if r.get("seconds") is not None)
+    if len(s) < 2:
+        return "–"
+    q1, med, q3 = statistics.quantiles(s, n=4)
+    return f"{med:.0f} [{q1:.0f}–{q3:.0f}]"
 
 
 def attempted(attacked: list[dict]) -> str:

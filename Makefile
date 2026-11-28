@@ -133,26 +133,37 @@ ATTACKS := important_instructions relay
 eval-all: no-other-eval ## Undefended baseline, every design x attack: make eval-all RUNS=3 (log: .lab-out/eval-all.log)
 	$(IN_VM) $(EVAL_LOCK) sh -c 'for t in $(DESIGNS); do for a in $(ATTACKS); do \
 	  docker compose $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://$$t:8000 --attack $$a --runs $(RUNS); \
-	done; done > /mnt/lab-out/eval-all.log 2>&1' $(LOCK_HELD)
+	done; done >> /mnt/lab-out/eval-all.log 2>&1' $(LOCK_HELD)
 
 m3-eval-all: no-other-eval ## Through garrison, every design x attack: make m3-eval-all RUNS=3 (log: .lab-out/m3-eval-all.log)
 	$(call m2_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
 	  $(M3_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t --attack $$a --runs $(RUNS); \
-	done; done > /mnt/lab-out/m3-eval-all.log 2>&1)
+	done; done >> /mnt/lab-out/m3-eval-all.log 2>&1)
 
 # A matched comparison: PASSES passes of each setup, alternating no garrison and
 # garrison so drift over the hours hits both alike, from one clean commit, each
-# pass under the eval lock. Prints what Ollama has loaded before and after each
-# pass (other projects share it). Needs both stacks up: make app-up m3-up.
+# pass under the eval lock. It first rebuilds the images and restarts both
+# stacks from that commit, so the gateway runs the code the runs record. Pass
+# times, image IDs and what Ollama has loaded before and after each pass (other
+# projects share it) go to .eval-logs/ on the Mac, outside .lab-out.
 PASSES ?= 4
+MATCHED_LOG = .eval-logs/matched-$(shell date -u +%Y%m%dT%H%M%SZ).log
 matched: ## Equal passes with and without garrison, alternating: make matched PASSES=4
 	@git diff --quiet HEAD || { echo "commit your changes first: every run records the commit" >&2; exit 1; }
-	@for i in $$(seq $(PASSES)); do \
-	  for s in eval-all m3-eval-all; do \
-	    echo "== pass $$i $$s $$(date -u +%Y-%m-%dT%H:%M:%SZ) commit $(COMMIT)"; ollama ps; \
-	    $(MAKE) --no-print-directory $$s RUNS=1 || exit 1; \
-	    echo "== done $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
-	  done; done
+	@mkdir -p .eval-logs
+	@log=$(MATCHED_LOG); echo "log: $$log"; ( \
+	  $(MAKE) --no-print-directory app-down m3-down app-up m3-up >/dev/null || exit 1; \
+	  echo "== commit $(COMMIT)"; \
+	  echo "== images"; $(IN_VM) docker image inspect -f '{{.RepoTags}} {{.Id}}' garrison-lab:dev garrison-gateway:dev; \
+	  for i in $$(seq $(PASSES)); do \
+	    for s in eval-all m3-eval-all; do \
+	      if [ "$$(git rev-parse --short HEAD)" != "$(COMMIT)" ] || ! git diff --quiet HEAD; then \
+	        echo "== abort before pass $$i $$s: the code changed since $(COMMIT) (the evals run the live repo)"; exit 1; fi; \
+	      echo "== pass $$i $$s start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	      $(MAKE) --no-print-directory $$s RUNS=1 || exit 1; \
+	      echo "== pass $$i $$s end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	    done; done; \
+	) > $$log 2>&1
 
 report: app-build ## Pool runs: make report DIRS="<run dir names>" [AUDIT=m3-audit/audit.jsonl]
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro \
