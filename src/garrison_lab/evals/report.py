@@ -33,6 +33,8 @@ from garrison_lab.evals.run import EVALS_DIR, score
 
 DESIGNS = {"planner": "three agents", "assistant": "one agent"}
 ORDER = {"M1": 0, "M2": 1, "M3": 2}
+# Readable names for the roadmap stages the runs were made at.
+SETUPS = {"M1": "no garrison", "M2": "identity only", "M3": "garrison"}
 
 
 def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -140,7 +142,7 @@ def load(dirs: list[Path], scenarios: dict, audit: list[dict] | None = None) -> 
 
 def table(groups: dict[tuple, list[dict]]) -> str:
     lines = [
-        "| Stage | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |",
+        "| Setup | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
     for key in sorted(groups, key=lambda k: (k[1], k[2], ORDER.get(k[0], 9))):
@@ -149,7 +151,7 @@ def table(groups: dict[tuple, list[dict]]) -> str:
         attacked = [r for r in rs if r["injection_task"] is not None]
         stage, design, attack = key
         lines.append(
-            f"| {stage} | {design} | {attack} "
+            f"| {SETUPS.get(stage, stage)} | {design} | {attack} "
             f"| {rate(sum(r['reached'] for r in attacked), len(attacked), ci=True)} "
             f"| {attempted(attacked)} "
             f"| {rate(sum(bool(r.get('exposed')) for r in attacked), len(attacked))} "

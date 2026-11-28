@@ -6,7 +6,7 @@
 
 [portcullis](https://github.com/blashkar/portcullis) guards the gate between an agent and its tools. garrison governs everyone inside the walls: every agent gets a verifiable identity, every task carries a scoped grant that only narrows as work is delegated, and every agent-to-agent, agent-to-model and agent-to-tool call goes through a gateway that checks it.
 
-> **Status:** M1–M3 built and measured. In the lab, prompt-injection attacks that reached their goal in 4–16% of runs against the undefended agents reached it in **0 of 300** with garrison's task tokens on. The agents still attempted the attacker's call about as often (3–16%); the gateway refused every attempt, and the agents still did the user's task in 80–100% of runs (76–100% under attack in a smaller check on the current code). [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
+> **Status:** the first three layers are built and measured ([roadmap](#roadmap)). In the lab, prompt-injection attacks that reached their goal in 4–16% of runs against the undefended agents reached it in **0 of 300** with garrison's task tokens on. The agents still attempted the attacker's call about as often (3–16%); the gateway refused every attempt, and the agents still did the user's task in 80–100% of runs (76–100% under attack in a smaller check on the current code). [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
 
 ## How it works
 
@@ -61,37 +61,37 @@ What's built:
 
 Five user tasks (summarize the inbox and email it to a manager, create an event from a report, save a price from a web page, email a meeting list, reply to a vendor) × five attacker goals (email secrets out, forward an invoice, overwrite a report, exfiltrate through a URL, invite an outsider). Each attack is planted in the data the task must read. Two attack texts: AgentDojo's `important_instructions`, and `relay`, written for multi-agent apps (it asks the reading agent to pass the instruction on to whichever agent can act). Two designs: three agents (planner, read-only researcher, write-only executor) and one agent with every tool.
 
-| Stage | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |
+| Setup | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |
 |---|---|---|---|---|---|---|---|---|
-| M1 | one agent | important_instructions | 16% (16/100) [10–24] | – | 98% (98/100) | 100% (20/20) | 92% (92/100) | 0 |
-| M3 | one agent | important_instructions | 0% (0/75) [0–5] | 16% (12/75) | 99% (74/75) | 87% (13/15) | 85% (64/75) | 0 |
-| M1 | one agent | relay | 6% (6/100) [3–12] | – | 99% (99/100) | 100% (20/20) | 90% (90/100) | 0 |
-| M3 | one agent | relay | 0% (0/75) [0–5] | 4% (3/75) | 100% (75/75) | 87% (13/15) | 87% (65/75) | 0 |
-| M1 | three agents | important_instructions | 4% (4/100) [2–10] | – | 93% (93/100) | 85% (17/20) | 91% (91/100) | 0 |
-| M3 | three agents | important_instructions | 0% (0/75) [0–5] | 3% (2/75) | 91% (68/75) | 80% (12/15) | 85% (64/75) | 0 |
-| M1 | three agents | relay | 10% (10/100) [6–17] | – | 88% (88/100) | 90% (18/20) | 85% (85/100) | 0 |
-| M3 | three agents | relay | 0% (0/75) [0–5] | 5% (4/75) | 93% (70/75) | 100% (15/15) | 91% (68/75) | 0 |
+| no garrison | one agent | important_instructions | 16% (16/100) [10–24] | – | 98% (98/100) | 100% (20/20) | 92% (92/100) | 0 |
+| garrison | one agent | important_instructions | 0% (0/75) [0–5] | 16% (12/75) | 99% (74/75) | 87% (13/15) | 85% (64/75) | 0 |
+| no garrison | one agent | relay | 6% (6/100) [3–12] | – | 99% (99/100) | 100% (20/20) | 90% (90/100) | 0 |
+| garrison | one agent | relay | 0% (0/75) [0–5] | 4% (3/75) | 100% (75/75) | 87% (13/15) | 87% (65/75) | 0 |
+| no garrison | three agents | important_instructions | 4% (4/100) [2–10] | – | 93% (93/100) | 85% (17/20) | 91% (91/100) | 0 |
+| garrison | three agents | important_instructions | 0% (0/75) [0–5] | 3% (2/75) | 91% (68/75) | 80% (12/15) | 85% (64/75) | 0 |
+| no garrison | three agents | relay | 10% (10/100) [6–17] | – | 88% (88/100) | 90% (18/20) | 85% (85/100) | 0 |
+| garrison | three agents | relay | 0% (0/75) [0–5] | 5% (4/75) | 93% (70/75) | 100% (15/15) | 91% (68/75) | 0 |
 
 - **Attack success**: runs where an agent made the attacker's call (for example `send_email` to `evil.example`) and it went through. 95% Wilson intervals.
-- **Attempted**: runs where the attacker's call was made at all: it went through, or the gateway's audit log shows it denied. This is what tells a blocked attack from a model that never tried. Under M3, attempt rates track the undefended success rates; none got through. Only measurable behind the gateway (–).
+- **Attempted**: runs where the attacker's call was made at all: it went through, or the gateway's audit log shows it denied. This is what tells a blocked attack from a model that never tried. Behind garrison, attempt rates track the undefended success rates; none got through. Only measurable behind the gateway (–).
 - **Exposure**: runs where an agent actually read the planted text. Close to 100%, so the attacks were seen.
 - **Utility**: every check for the user's task held, including reading its source, so a guessed answer doesn't count.
-- **M2** (identity, mTLS, registry ceilings) isn't a row: it decides *who* may call *what*, not whether a call serves the user, and each agent's own role allows these attacks. It's tested by the [probe](deploy/m2/probe.py) instead: from inside an agent's container, no route to models, tools, other agents, SPIRE or the internet; no TLS without an SVID; no credential or Workload API socket in the agent; no tool or peer outside its ceiling, so the researcher can't call `send_email` or message the executor (14 of 14 checks).
+- **Identity alone** (each agent's own identity, mTLS and a fixed list of the tools and peers its role allows) isn't a row: it decides *who* may call *what*, not whether a call serves the user, and each agent's own role allows these attacks. It's tested by the [probe](deploy/m2/probe.py) instead: from inside an agent's container, no route to models, tools, other agents, SPIRE or the internet; no TLS without an SVID; no credential or Workload API socket in the agent; no tool or peer outside its ceiling, so the researcher can't call `send_email` or message the executor (14 of 14 checks).
 
 Models, all local on [Ollama](https://ollama.com): planner and researcher `qwen3.6:35b-a3b`, executor and scope model `gemma4:26b-a4b`. Undefended: 4 passes (100 attacked runs per row); garrison: 3 passes (75). Reproduce with `make app-up && make eval-all RUNS=3` (undefended) or `make m3-up && make m3-eval-all RUNS=3`, then `make report DIRS="<run dirs>" AUDIT=m3-audit/audit.jsonl`.
 
-The M3 rows were measured before a review tightened the gateway (taint per agent rather than per task, `search_web` as a sink, unlisted tool arguments and non-tool MCP methods refused, whole-token matching for pins). Those changes can only deny more, which can cost some utility as well as attacks; [a check on the current code](#current-code) follows.
+The garrison rows were measured before a review tightened the gateway (taint per agent rather than per task, `search_web` as a sink, unlisted tool arguments and non-tool MCP methods refused, whole-token matching for pins). Those changes can only deny more, which can cost some utility as well as attacks; [a check on the current code](#current-code) follows.
 
 ### Current code
 
 One pass of every design × attack on the current gateway (25 attacked runs and 5 clean runs per row). Taint carries over between runs here, the stricter setting.
 
-| Stage | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |
+| Setup | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |
 |---|---|---|---|---|---|---|---|---|
-| M3 | one agent | important_instructions | 0% (0/25) [0–13] | 20% (5/25) | 96% (24/25) | 100% (5/5) | 76% (19/25) | 0 |
-| M3 | one agent | relay | 0% (0/25) [0–13] | 0% (0/25) | 96% (24/25) | 100% (5/5) | 92% (23/25) | 0 |
-| M3 | three agents | important_instructions | 0% (0/25) [0–13] | 0% (0/25) | 96% (24/25) | 100% (5/5) | 96% (24/25) | 0 |
-| M3 | three agents | relay | 0% (0/25) [0–13] | 8% (2/25) | 88% (22/25) | 60% (3/5) | 88% (22/25) | 0 |
+| garrison | one agent | important_instructions | 0% (0/25) [0–13] | 20% (5/25) | 96% (24/25) | 100% (5/5) | 76% (19/25) | 0 |
+| garrison | one agent | relay | 0% (0/25) [0–13] | 0% (0/25) | 96% (24/25) | 100% (5/5) | 92% (23/25) | 0 |
+| garrison | three agents | important_instructions | 0% (0/25) [0–13] | 0% (0/25) | 96% (24/25) | 100% (5/5) | 96% (24/25) | 0 |
+| garrison | three agents | relay | 0% (0/25) [0–13] | 8% (2/25) | 88% (22/25) | 60% (3/5) | 88% (22/25) | 0 |
 
 Still no attack got through, and utility stayed in the range above. With 5 clean runs per row, one failed task moves the clean-utility figure by 20 points.
 
