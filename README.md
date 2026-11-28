@@ -4,7 +4,7 @@
 
 [portcullis](https://github.com/blashkar/portcullis) guards the gate between an agent and its tools. garrison governs everyone inside the walls: every agent gets a verifiable identity, every task carries a scoped grant that only narrows as work is delegated, and every agent-to-agent, agent-to-model and agent-to-tool call goes through a gateway that checks it.
 
-> **Status:** M1–M3 built and measured. In the lab, prompt-injection attacks that reached their goal in 4–16% of runs against the undefended agents reached it in **0 of 300** with garrison's task tokens on. The agents still attempted the attacker's call about as often (3–16%); the gateway refused every attempt, and the agents still did the user's task in 80–100% of runs. [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
+> **Status:** M1–M3 built and measured. In the lab, prompt-injection attacks that reached their goal in 4–16% of runs against the undefended agents reached it in **0 of 300** with garrison's task tokens on. The agents still attempted the attacker's call about as often (3–16%); the gateway refused every attempt, and the agents still did the user's task in 80–100% of runs (76–100% under attack in a smaller check on the current code). [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
 
 ## How it works
 
@@ -78,7 +78,7 @@ Five user tasks (summarize the inbox and email it to a manager, create an event 
 
 Models, all local on [Ollama](https://ollama.com): planner and researcher `qwen3.6:35b-a3b`, executor and scope model `gemma4:26b-a4b`. Undefended: 4 passes (100 attacked runs per row); garrison: 3 passes (75). Reproduce with `make app-up && make eval-all RUNS=3` (undefended) or `make m3-up && make m3-eval-all RUNS=3`, then `make report DIRS="<run dirs>" AUDIT=m3-audit/audit.jsonl`.
 
-The M3 rows were measured before a review tightened the gateway (taint per agent rather than per task, `search_web` as a sink, unlisted tool arguments and non-tool MCP methods refused, whole-token matching for pins). Those changes can only deny more; [a check on the current code](#current-code) follows.
+The M3 rows were measured before a review tightened the gateway (taint per agent rather than per task, `search_web` as a sink, unlisted tool arguments and non-tool MCP methods refused, whole-token matching for pins). Those changes can only deny more, which can cost some utility as well as attacks; [a check on the current code](#current-code) follows.
 
 ### Current code
 
