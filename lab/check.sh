@@ -22,6 +22,12 @@ if ! limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -qx Running; t
   exit 2
 fi
 
+# The host block's reject counter. Every reject during the checks must come
+# from the one deliberate probe below; any other attempt by the VM to reach the
+# Mac while the checks run fails the last check, instead of hiding in a total.
+rejects() { vm "sudo nft list chain inet agentlab_hostblock out" | grep ' reject' | grep -o 'packets [0-9]*' | grep -o '[0-9]*$'; }
+rejects_start=$(rejects)
+
 # --- Files --------------------------------------------------------------------
 
 mounts=$(vm "findmnt -rn -t virtiofs -o TARGET,OPTIONS")
@@ -62,10 +68,10 @@ trap 'kill $listener 2>/dev/null' EXIT
 sleep 0.5
 check "control: a listener on the Mac's 127.0.0.1:$port accepts connections" nc -z -w 2 127.0.0.1 "$port"
 
-before=$(vm "sudo nft -j list table inet agentlab_hostblock" | grep -o '"packets": *[0-9]*' | grep -o '[0-9]*$' | head -1)
+before=$(rejects)
 check "the VM can't connect to the Mac (host.lima.internal:$port)" \
   vm "! timeout 3 bash -c '</dev/tcp/host.lima.internal/$port'"
-after=$(vm "sudo nft -j list table inet agentlab_hostblock" | grep -o '"packets": *[0-9]*' | grep -o '[0-9]*$' | head -1)
+after=$(rejects)
 if [[ -n "$before" && -n "$after" && "$after" -gt "$before" ]]; then
   ok "control: it was the agentlab_hostblock rule that rejected it"
 else
@@ -117,6 +123,14 @@ check "DNS works (Lima's resolver on the Mac is allowed)" \
   vm "getent hosts github.com"
 check "the VM can reach the internet over HTTPS (needed for model APIs)" \
   vm "curl -fsS -o /dev/null -m 10 https://github.com"
+
+rejects_end=$(rejects)
+if [[ -n "$rejects_start" && -n "$rejects_end" && -n "$before" && -n "$after" ]] &&
+   (( rejects_end - rejects_start == after - before )); then
+  ok "no other connection to the Mac was rejected while the checks ran"
+else
+  fail "no other connection to the Mac was rejected while the checks ran (rejects $rejects_start -> $rejects_end, $((after - before)) from the probe; on a VM created before the DHCP rule, a lease renewal can cause this; the rule applies only to a VM created from the current lab/agentlab.yaml: make lab-destroy && make lab-up)"
+fi
 
 echo
 if ((fails)); then echo "$fails check(s) failed"; exit 1; fi

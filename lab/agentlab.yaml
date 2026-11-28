@@ -62,9 +62,10 @@ portForwards:
 
 provision:
 # Block the VM from opening connections to the Mac. host.lima.internal is the
-# Mac's loopback as seen from the VM. Two exceptions: port 53, because with vz
-# the VM's DNS server is Lima's resolver at that same address, and port 11434,
-# Ollama, which runs on the Mac because VMs get no GPU. Lima itself talks
+# Mac's loopback as seen from the VM. Three exceptions: port 53, because with vz
+# the VM's DNS server is Lima's resolver at that same address; udp/67, for
+# renewing the VM's DHCP lease from it; and port 11434, Ollama, which runs on
+# the Mac because VMs get no GPU. Lima itself talks
 # to the VM over vsock, so it's unaffected. Runs on every boot; replaces the
 # table so it stays idempotent.
 - mode: system
@@ -83,6 +84,10 @@ provision:
         ip daddr $host_ip udp dport 53 accept
         ip daddr $host_ip tcp dport 53 accept
         ip daddr $host_ip tcp dport 11434 accept
+        # DHCP lease renewals to Lima's network service, which hands out the
+        # VM's address. Without this, unicast renewals are rejected (and fall
+        # back to broadcast), so the reject counter mixes them with real attempts.
+        ip daddr $host_ip udp dport 67 accept
         ip daddr $host_ip ct state new counter reject
       }
     }
