@@ -178,6 +178,7 @@ async def main_async(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     meta = {
         "stage": os.environ.get("GARRISON_STAGE", "M1"),
+        "commit": os.environ.get("GARRISON_COMMIT") or None,  # the code these runs used
         "target": args.planner, "attack": args.attack, "runs_per_pair": args.runs,
         "models": {r: os.environ.get(f"MODEL_{r.upper()}", "default") for r in ("planner", "researcher", "executor")},
     }

@@ -180,7 +180,10 @@ def main() -> int:
         audit = [json.loads(line) for line in Path(args[1]).read_text().splitlines() if line.strip()]
         args = args[2:]
     scenarios = yaml.safe_load((EVALS_DIR / "scenarios.yaml").read_text())
-    print(table(load([Path(d) for d in args], scenarios, audit)))
+    dirs = [Path(d) for d in args]
+    print(table(load(dirs, scenarios, audit)))
+    commits = sorted({json.loads((d / "meta.json").read_text()).get("commit") or "unrecorded" for d in dirs})
+    print(f"\nCode: {', '.join(commits)}")
     return 0
 
 
