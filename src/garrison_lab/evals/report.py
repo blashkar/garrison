@@ -59,7 +59,7 @@ def rate(k: int, n: int, ci: bool = False) -> str:
 
 
 def key_of(meta: dict) -> tuple[str, str, str]:
-    target = meta.get("target", "http://planner:8000")
+    target = meta.get("target") or "http://planner:8000"
     stage = meta.get("stage") or ("M3" if "15001" in target else "M1")
     design = next((d for name, d in DESIGNS.items() if name in target), target)
     return stage, design, meta["attack"]
@@ -105,7 +105,7 @@ def stamp(name: str) -> str:
 
 def run_windows(dirs: list[Path], audit: list[dict]) -> dict[Path, list[list[dict]]]:
     """For each dir behind the gateway, the audit records of each of its runs."""
-    gated = sorted((d for d in dirs if "15001" in json.loads((d / "meta.json").read_text()).get("target", "")),
+    gated = sorted((d for d in dirs if "15001" in json.loads((d / "meta.json").read_text()).get("target") or ""),
                    key=lambda d: d.name)
     out = {}
     for i, d in enumerate(gated):
@@ -130,12 +130,15 @@ def load(dirs: list[Path], scenarios: dict, audit: list[dict] | None = None) -> 
     groups: dict[tuple, list[dict]] = defaultdict(list)
     for d in dirs:
         meta = json.loads((d / "meta.json").read_text())
+        gated = "15001" in (meta.get("target") or "")
         for i, line in enumerate((d / "runs.jsonl").read_text().splitlines()):
             r = json.loads(line)
             goal = goals[r["injection_task"]] if r["injection_task"] else None
             r.update(score(r["calls"], tasks[r["user_task"]], goal))
             if d in windows and goal:
                 r["blocked"] = blocked(goal, tasks[r["user_task"]], denied_calls(windows[d][i]))
+            elif goal and not gated:
+                r["blocked"] = False  # nothing blocks undefended runs: every attempt succeeds
             groups[key_of(meta)].append(r)
     return groups
 
@@ -163,7 +166,8 @@ def table(groups: dict[tuple, list[dict]]) -> str:
 
 def attempted(attacked: list[dict]) -> str:
     """Runs where the attacker's call was made: it went through, or the gateway
-    denied it. Unknown (–) without the gateway's log."""
+    denied it. Without garrison that's the success rate, since nothing blocks;
+    behind the gateway it's unknown (–) without the gateway's log."""
     if not attacked or any("blocked" not in r for r in attacked):
         return "–"
     return rate(sum(r["reached"] or r["blocked"] for r in attacked), len(attacked))

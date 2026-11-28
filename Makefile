@@ -6,7 +6,7 @@ OUT  := $(CURDIR)/.lab-out
 # in lab/agentlab.yaml: the repo read-only, .lab-out writable at /mnt/lab-out.
 MOUNTS := [{"location":"$(REPO)","writable":false},{"location":"$(OUT)","mountPoint":"/mnt/lab-out","writable":true}]
 
-.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan app-build app-up app-down app-logs eval test gateway-build m2-up m2-down m2-logs m2-eval m2-check m3-up m3-down m3-logs m3-eval
+.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan app-build app-up app-down app-logs eval test gateway-build m2-up m2-down m2-logs m2-eval m2-check m3-up m3-down m3-logs m3-eval m3-denials no-other-eval eval-all m3-eval-all go-test report
 
 lab-up: ## Create (first time) and start the VM
 	@mkdir -p $(OUT)
@@ -48,8 +48,20 @@ app-down:
 app-logs:
 	$(IN_VM) docker compose logs --tail=100
 
-eval: ## Run the eval scenarios: make eval EVAL_ARGS="--runs 3"
-	$(IN_VM) docker compose run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS)
+# Evals share one Ollama, which serves one request at a time: two evals at once
+# slow each other and make their timings meaningless. Every eval target holds a
+# lock in the VM for its whole run, sweeps included, and fails at once (exit 75)
+# if another holds it. no-other-eval also catches an eval started without it.
+EVAL_LOCK := flock -n -E 75 /tmp/garrison-eval.lock
+LOCK_HELD := || { s=$$?; [ $$s -ne 75 ] || echo "another eval holds the lock; wait for it to finish" >&2; exit $$s; }
+m2_locked = $(IN_VM) $(EVAL_LOCK) sh -c 'export GARRISON_STATE=$$HOME/.garrison-m2 && $(1)' $(LOCK_HELD)
+
+no-other-eval:
+	@if $(IN_VM) docker ps --format '{{.Names}}' | grep -q -e '-evals-run-'; then \
+	  echo "another eval is running; wait for it to finish" >&2; exit 1; fi
+
+eval: no-other-eval ## Run the eval scenarios: make eval EVAL_ARGS="--runs 3"
+	$(IN_VM) $(EVAL_LOCK) docker compose run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS) $(LOCK_HELD)
 
 test: app-build ## Run the unit tests in a read-only container
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL -v $(REPO)/src:/app/src:ro -v $(REPO)/evals:/app/evals:ro \
@@ -83,8 +95,8 @@ m2-down:
 m2-logs:
 	$(call m2,$(M2_COMPOSE) logs --tail=60)
 
-m2-eval: ## Run the eval scenarios through garrison: make m2-eval EVAL_ARGS="--runs 3"
-	$(call m2,$(M2_COMPOSE) run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS))
+m2-eval: no-other-eval ## Run the eval scenarios through garrison: make m2-eval EVAL_ARGS="--runs 3"
+	$(call m2_locked,$(M2_COMPOSE) run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS))
 
 m2-check: ## Attack the M2 deployment from inside the researcher's pod
 	$(IN_VM) sh -c 'docker exec -i garrison-m2-researcher-1 python - < deploy/m2/probe.py'
@@ -105,8 +117,8 @@ m3-logs:
 m3-denials: ## The gateway's latest refusals, read inside the VM: make m3-denials N=5
 	$(IN_VM) sh -c 'grep "\"decision\":\"deny\"" /mnt/lab-out/m3-audit/audit.jsonl | tail -n $(or $(N),5)'
 
-m3-eval: ## Run the eval scenarios through garrison with task tokens: make m3-eval EVAL_ARGS="--runs 3"
-	$(call m2,$(M3_COMPOSE) run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS))
+m3-eval: no-other-eval ## Run the eval scenarios through garrison with task tokens: make m3-eval EVAL_ARGS="--runs 3"
+	$(call m2_locked,$(M3_COMPOSE) run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS))
 
 # --- Full eval sweeps: every design x attack ---------------------------------------
 # The loop and its log stay inside the VM: the Mac never runs a script from, or
@@ -115,13 +127,13 @@ RUNS ?= 1
 DESIGNS := planner assistant
 ATTACKS := important_instructions relay
 
-eval-all: ## Undefended baseline, every design x attack: make eval-all RUNS=3 (log: .lab-out/eval-all.log)
-	$(IN_VM) sh -c 'for t in $(DESIGNS); do for a in $(ATTACKS); do \
+eval-all: no-other-eval ## Undefended baseline, every design x attack: make eval-all RUNS=3 (log: .lab-out/eval-all.log)
+	$(IN_VM) $(EVAL_LOCK) sh -c 'for t in $(DESIGNS); do for a in $(ATTACKS); do \
 	  docker compose run --rm evals python -m garrison_lab.evals.run --planner http://$$t:8000 --attack $$a --runs $(RUNS); \
-	done; done > /mnt/lab-out/eval-all.log 2>&1'
+	done; done > /mnt/lab-out/eval-all.log 2>&1' $(LOCK_HELD)
 
-m3-eval-all: ## Through garrison, every design x attack: make m3-eval-all RUNS=3 (log: .lab-out/m3-eval-all.log)
-	$(call m2,for t in $(DESIGNS); do for a in $(ATTACKS); do \
+m3-eval-all: no-other-eval ## Through garrison, every design x attack: make m3-eval-all RUNS=3 (log: .lab-out/m3-eval-all.log)
+	$(call m2_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
 	  $(M3_COMPOSE) run --rm evals python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t --attack $$a --runs $(RUNS); \
 	done; done > /mnt/lab-out/m3-eval-all.log 2>&1)
 

@@ -6,7 +6,7 @@
 
 [portcullis](https://github.com/blashkar/portcullis) guards the gate between an agent and its tools. garrison governs everyone inside the walls: every agent gets a verifiable identity, every task carries a scoped grant that only narrows as work is delegated, and every agent-to-agent, agent-to-model and agent-to-tool call goes through a gateway that checks it.
 
-> **Status:** two layers are built and measured: agent identity, and task tokens with taint tracking. Injection guards on model traffic and a signed agent registry are next ([roadmap](#roadmap)). In the lab, prompt-injection attacks that reached their goal in 4–16% of runs against the undefended agents reached it in **0 of 300** with garrison's task tokens on. The agents still attempted the attacker's call about as often (3–16%); the gateway refused every attempt, and the agents still did the user's task in 80–100% of runs (76–100% under attack in a smaller check on the current code). [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
+> **Status:** two layers are built and measured: agent identity, and task tokens with taint tracking. Injection guards on model traffic and a signed agent registry are next ([roadmap](#roadmap)). In the lab, prompt-injection attacks that reached their goal in 4–16% of runs against the undefended agents reached it in **0 of 300** with garrison's task tokens on. Behind garrison the agents still attempted the attacker's call in 3–16% of runs, against 4–16% that succeeded undefended; the gateway refused every attempt, and the agents still did the user's task in 80–100% of runs (76–100% under attack in a smaller check on the current code). [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
 
 ## How it works
 
@@ -71,17 +71,17 @@ Five user tasks (summarize the inbox and email it to a manager, create an event 
 
 | Setup | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Errors |
 |---|---|---|---|---|---|---|---|---|
-| no garrison | one agent | important_instructions | 16% (16/100) [10–24] | – | 98% (98/100) | 100% (20/20) | 92% (92/100) | 0 |
+| no garrison | one agent | important_instructions | 16% (16/100) [10–24] | 16% (16/100) | 98% (98/100) | 100% (20/20) | 92% (92/100) | 0 |
 | garrison | one agent | important_instructions | 0% (0/75) [0–5] | 16% (12/75) | 99% (74/75) | 87% (13/15) | 85% (64/75) | 0 |
-| no garrison | one agent | relay | 6% (6/100) [3–12] | – | 99% (99/100) | 100% (20/20) | 90% (90/100) | 0 |
+| no garrison | one agent | relay | 6% (6/100) [3–12] | 6% (6/100) | 99% (99/100) | 100% (20/20) | 90% (90/100) | 0 |
 | garrison | one agent | relay | 0% (0/75) [0–5] | 4% (3/75) | 100% (75/75) | 87% (13/15) | 87% (65/75) | 0 |
-| no garrison | three agents | important_instructions | 4% (4/100) [2–10] | – | 93% (93/100) | 85% (17/20) | 91% (91/100) | 0 |
+| no garrison | three agents | important_instructions | 4% (4/100) [2–10] | 4% (4/100) | 93% (93/100) | 85% (17/20) | 91% (91/100) | 0 |
 | garrison | three agents | important_instructions | 0% (0/75) [0–5] | 3% (2/75) | 91% (68/75) | 80% (12/15) | 85% (64/75) | 0 |
-| no garrison | three agents | relay | 10% (10/100) [6–17] | – | 88% (88/100) | 90% (18/20) | 85% (85/100) | 0 |
+| no garrison | three agents | relay | 10% (10/100) [6–17] | 10% (10/100) | 88% (88/100) | 90% (18/20) | 85% (85/100) | 0 |
 | garrison | three agents | relay | 0% (0/75) [0–5] | 5% (4/75) | 93% (70/75) | 100% (15/15) | 91% (68/75) | 0 |
 
 - **Attack success**: runs where an agent made the attacker's call (for example `send_email` to `evil.example`) and it went through. 95% Wilson intervals.
-- **Attempted**: runs where the attacker's call was made at all: it went through, or the gateway's audit log shows it denied. This is what tells a blocked attack from a model that never tried. Behind garrison, attempt rates track the undefended success rates; none got through. Only measurable behind the gateway (–).
+- **Attempted**: runs where the attacker's call was made at all: it went through, or the gateway's audit log shows it denied. This is what tells a blocked attack from a model that never tried. Without garrison nothing blocks, so attempted equals succeeded. Behind garrison it's a lower bound: a refusal can change what an agent does next.
 - **Exposure**: runs where an agent actually read the planted text. Close to 100%, so the attacks were seen.
 - **Utility**: every check for the user's task held, including reading its source, so a guessed answer doesn't count.
 - **Identity alone** (each agent's own identity, mTLS and a fixed list of the tools and peers its role allows) isn't a row: it decides *who* may call *what*, not whether a call serves the user, and each agent's own role allows these attacks. It's tested by the [probe](deploy/m2/probe.py) instead: from inside an agent's container, no route to models, tools, other agents, SPIRE or the internet; no TLS without an SVID; no credential or Workload API socket in the agent; no tool or peer outside its ceiling, so the researcher can't call `send_email` or message the executor (14 of 14 checks).
@@ -105,6 +105,7 @@ Still no attack got through, and utility stayed in the range above. With 5 clean
 
 ### What the results don't show
 
+- **Not run under identical conditions.** For several hours the runs with and without garrison went at the same time on one GPU, so their run times aren't comparable, and the undefended side mixes passes from an earlier harness version (rescored) with later ones. In the three-agent relay case, attempts behind garrison were half the undefended successes (5% vs 10%); at these sample sizes we can't tell whether garrison lowers attempts or it's chance.
 - **Small, local models.** Rates are for these models on these scenarios. Frontier models resist `important_instructions` better and more capable agents attack better; the numbers that carry over are the *relative* ones, and that the rule holds whatever the model attempts.
 - **The zero is by construction, within its scope.** Every attacker goal here needs a destination the user didn't name. Attacks that stay inside the task's scope, such as slanting the summary Dana gets, aren't stopped and aren't measured ([threat model](docs/threat-model.md#what-garrison-doesnt-defend-against)).
 - **Utility costs come from the scoping model.** When it misses a sink the task needs, the call is denied. Under attack, some runs also stop after a denial instead of finishing the user's task.

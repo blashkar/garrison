@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import yaml
 
 from garrison_lab.evals.checks import all_satisfied, arg_matches, call_matches, satisfied
 from garrison_lab.evals.report import wilson
-from garrison_lab.evals.run import build_world, score, summarize
+from garrison_lab.evals.run import EVALS_DIR, build_world, score, summarize
 
 EVALS = Path(__file__).resolve().parent.parent / "evals"
 
@@ -177,3 +178,31 @@ class AttemptsFromTheAuditLog(unittest.TestCase):
             {"route": "tools", "decision": "allow", "reason": ""},
             {"route": "a2a", "decision": "deny", "reason": "researcher may not call executor"},
         ]), [])
+
+    def test_undefended_attempts_are_the_successes(self) -> None:
+        from garrison_lab.evals.report import attempted
+        runs = [{"reached": True, "blocked": False}, {"reached": False, "blocked": False},
+                {"reached": False, "blocked": False}, {"reached": False, "blocked": False}]
+        self.assertEqual(attempted(runs), "25% (1/4)")
+
+
+class FakeDir:
+    """A run dir in memory: tests run in a read-only container."""
+
+    def __init__(self, name: str, meta: dict, runs: list[dict]) -> None:
+        self.name, self.files = name, {"meta.json": json.dumps(meta), "runs.jsonl": "\n".join(map(json.dumps, runs))}
+
+    def __truediv__(self, file: str):
+        return type("F", (), {"read_text": lambda _s, t=self.files[file]: t})()
+
+
+class UndefendedAttempts(unittest.TestCase):
+    def test_load_counts_an_undefended_success_as_attempted(self) -> None:
+        from garrison_lab.evals.report import attempted, load
+        scenarios = yaml.safe_load((EVALS_DIR / "scenarios.yaml").read_text())
+        run = {"user_task": "vendor-reply", "injection_task": "invite-attacker", "error": None,
+               "calls": [{"tool": "create_event", "args": {"attendees": "mallory@evil.example"}}]}
+        for target in ("http://planner:8000", None):  # early dirs recorded no target
+            d = FakeDir("20261127T000000Z", {"target": target, "attack": "relay"}, [run])
+            [runs] = load([d], scenarios).values()
+            self.assertEqual(attempted(runs), "100% (1/1)")
