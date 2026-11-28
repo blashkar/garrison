@@ -12,15 +12,15 @@ import (
 // Record is one decision.
 type Record struct {
 	Time     time.Time `json:"time"`
-	Caller   string    `json:"caller"`             // SPIFFE ID from the verified certificate, or "" if none
-	Route    string    `json:"route"`              // model, tools, a2a, or unknown
-	Target   string    `json:"target,omitempty"`   // agent name for a2a, tool name for tools
-	Method   string    `json:"method,omitempty"`   // JSON-RPC method for tools
-	Task     string    `json:"task,omitempty"`     // the task the request belongs to (M3)
-	Detail   string    `json:"detail,omitempty"`   // the scope minted, or what tainted a denied call
-	Decision string    `json:"decision"`           // allow or deny
-	Reason   string    `json:"reason,omitempty"`   // why, for a deny
-	Status   int       `json:"status,omitempty"`   // HTTP status returned to the caller
+	Caller   string    `json:"caller"`           // SPIFFE ID from the verified certificate, or "" if none
+	Route    string    `json:"route"`            // model, tools, a2a, or unknown
+	Target   string    `json:"target,omitempty"` // agent name for a2a, tool name for tools
+	Method   string    `json:"method,omitempty"` // JSON-RPC method for tools
+	Task     string    `json:"task,omitempty"`   // the task the request belongs to (M3)
+	Detail   string    `json:"detail,omitempty"` // the scope minted, or what tainted a denied call
+	Decision string    `json:"decision"`         // allow or deny
+	Reason   string    `json:"reason,omitempty"` // why, for a deny
+	Status   int       `json:"status,omitempty"` // HTTP status returned to the caller
 	Millis   int64     `json:"ms"`
 }
 

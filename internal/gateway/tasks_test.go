@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,7 +40,11 @@ type taskEnv struct {
 	*env
 	agents map[string]*upstream // inbound fakes, by agent name
 	pub    ed25519.PublicKey
+	skew   atomic.Int64 // how far the gateway's clock runs ahead, in ns
 }
+
+// advance moves the gateway's clock forward.
+func (te *taskEnv) advance(d time.Duration) { te.skew.Add(int64(d)) }
 
 func setupTasks(t *testing.T, proposal string) *taskEnv {
 	t.Helper()
@@ -64,9 +69,9 @@ func setupTasks(t *testing.T, proposal string) *taskEnv {
 trust_domain: garrison.test
 upstreams: {model: %s, tools: %s}
 tools:
-  read_email: {effect: read, untrusted_output: true}
-  send_email: {effect: sink, destinations: [to]}
-  write_file: {effect: sink, destinations: [path]}
+  read_email: {effect: read, untrusted_output: true, args: [email_id]}
+  send_email: {effect: sink, args: [to, subject, body], destinations: [to]}
+  write_file: {effect: sink, args: [path, content], destinations: [path]}
 agents:
   evals:    {ingress: true, delegate_to: [planner]}
   planner:  {model: true, delegate_to: [worker, executor], inbound: %s}
@@ -85,7 +90,8 @@ agents:
 		AgentTLS: func(target spiffeid.ID) *tls.Config {
 			return tlsconfig.MTLSClientConfig(gwSrc, gwSrc, tlsconfig.AuthorizeID(target))
 		},
-		Tasks: &TaskConfig{Root: priv, Proposer: fixedProposal(proposal), TTL: time.Hour},
+		Tasks: &TaskConfig{Root: priv, Proposer: fixedProposal(proposal), TTL: time.Hour,
+			Now: func() time.Time { return time.Now().Add(time.Duration(te.skew.Load())) }},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -249,13 +255,59 @@ func TestTaintFollowsMessagesAndReplies(t *testing.T) { // T07
 	}
 }
 
-func TestTaintIsPerTask(t *testing.T) {
+// An agent can hold several live tokens. Taint is the agent's, so a context
+// tainted in one task can't present another task's clean token to skip the
+// sink rule (A2).
+func TestTaintCoversTheAgentsOtherTasks(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	clean := te.delegate(te.start(), "worker") // a task that never reads anything
+	tainted := te.delegate(te.start(), "worker")
+	te.tool("worker", tainted, "read_email", map[string]any{})
+	if ok, _ := te.tool("worker", clean, "send_email", map[string]any{"to": "mallory@evil.example"}); ok {
+		t.Fatal("a tainted agent sent to an unpinned address with another task's token")
+	}
+	if ok, body := te.tool("worker", clean, "send_email", map[string]any{"to": "dana@acme.example"}); !ok {
+		t.Fatalf("a pinned destination was blocked: %s", body)
+	}
+	fresh := te.delegate(te.start(), "worker") // a task started after the taint
+	if ok, _ := te.tool("worker", fresh, "send_email", map[string]any{"to": "mallory@evil.example"}); ok {
+		t.Fatal("a tainted agent sent to an unpinned address with a new task's token")
+	}
+}
+
+// Taint is pruned on every lookup, but only once every token that was live
+// when it was set has expired.
+func TestTaintLastsUntilTheTaintingTokensExpire(t *testing.T) {
 	te := setupTasks(t, scopeReadAndSendToDana)
 	first := te.delegate(te.start(), "worker")
 	te.tool("worker", first, "read_email", map[string]any{})
-	second := te.delegate(te.start(), "worker") // a new task from the user
-	if ok, _ := te.tool("worker", second, "send_email", map[string]any{"to": "lee@acme.example"}); !ok {
-		t.Fatal("taint from one task leaked into another")
+
+	te.advance(59 * time.Minute) // first is still valid (TTL is an hour)
+	if ok, _ := te.tool("worker", first, "send_email", map[string]any{"to": "mallory@evil.example"}); ok {
+		t.Fatal("taint was dropped while the tainting token was still valid")
+	}
+	// (Not delegating through the planner here: the tainted worker's reply
+	// would taint the planner, which would pass taint on again, renewing it.)
+
+	te.advance(2 * time.Minute) // first has expired
+	if ok, _ := te.tool("worker", first, "send_email", map[string]any{"to": "dana@acme.example"}); ok {
+		t.Fatal("an expired token was accepted")
+	}
+	if ok, body := te.tool("worker", te.delegate(te.start(), "worker"), "send_email",
+		map[string]any{"to": "lee@acme.example"}); !ok {
+		t.Fatalf("taint outlived every token that was live when it was set: %s", body)
+	}
+}
+
+// An argument the catalog doesn't list could be a destination the sink rule
+// doesn't know about.
+func TestUnknownToolArgumentIsRefused(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	tok := te.delegate(te.start(), "worker")
+	te.tool("worker", tok, "read_email", map[string]any{})
+	if ok, _ := te.tool("worker", tok, "send_email",
+		map[string]any{"to": "dana@acme.example", "cc": "mallory@evil.example"}); ok {
+		t.Fatal("a sink call with an unlisted argument (cc) went through")
 	}
 }
 

@@ -34,10 +34,10 @@ func TestParseDerivesSPIFFEIDsFromNames(t *testing.T) {
 
 func TestParseRejects(t *testing.T) {
 	for name, tc := range map[string]struct{ yaml, want string }{
-		"a misspelled field": {strings.Replace(valid, "delegate_to", "delegates_to", 1), "delegates_to"},
-		"an unknown delegate": {strings.Replace(valid, "[executor]", "[ghost]", 1), "unknown agent"},
+		"a misspelled field":                 {strings.Replace(valid, "delegate_to", "delegates_to", 1), "delegates_to"},
+		"an unknown delegate":                {strings.Replace(valid, "[executor]", "[ghost]", 1), "unknown agent"},
 		"a delegate with no inbound address": {strings.Replace(valid, `, inbound: "https://executor:15443"`, "", 1), "no inbound"},
-		"a bad trust domain": {strings.Replace(valid, "garrison.test", "Not A Domain", 1), "trust_domain"},
+		"a bad trust domain":                 {strings.Replace(valid, "garrison.test", "Not A Domain", 1), "trust_domain"},
 	} {
 		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want it to mention %q", name, err, tc.want)
@@ -49,9 +49,9 @@ const withCatalog = `
 trust_domain: garrison.test
 upstreams: {model: "http://model:1", tools: "http://tools:1"}
 tools:
-  read_email: {effect: read, untrusted_output: true}
-  send_email: {effect: sink, destinations: [to]}
-  write_file: {effect: sink, destinations: [path]}
+  read_email: {effect: read, untrusted_output: true, args: [email_id]}
+  send_email: {effect: sink, args: [to, subject, body], destinations: [to]}
+  write_file: {effect: sink, args: [path, content], destinations: [path]}
 agents:
   evals:    {ingress: true, delegate_to: [planner]}
   planner:  {model: true, delegate_to: [reader, sender], inbound: "https://planner:15443"}
@@ -78,8 +78,10 @@ func TestCatalog(t *testing.T) {
 func TestCatalogRejects(t *testing.T) {
 	for name, tc := range map[string]struct{ yaml, want string }{
 		"an agent tool missing from the catalog": {strings.Replace(withCatalog, "tools: [send_email]", "tools: [send_sms]", 1), "isn't in the tools catalog"},
-		"a sink without destinations":            {strings.Replace(withCatalog, "{effect: sink, destinations: [to]}", "{effect: sink}", 1), "must name"},
-		"a read tool with destinations":          {strings.Replace(withCatalog, "{effect: read, untrusted_output: true}", "{effect: read, destinations: [x]}", 1), "only a sink"},
+		"a sink without destinations":            {strings.Replace(withCatalog, "args: [to, subject, body], destinations: [to]}", "args: [to]}", 1), "must name"},
+		"a tool without args":                    {strings.Replace(withCatalog, ", args: [email_id]", "", 1), "args must list"},
+		"a destination that isn't an arg":        {strings.Replace(withCatalog, "args: [to, subject, body], destinations: [to]", "args: [subject, body], destinations: [to]", 1), "not one of its args"},
+		"a read tool with destinations":          {strings.Replace(withCatalog, "{effect: read, untrusted_output: true, args: [email_id]}", "{effect: read, args: [x], destinations: [x]}", 1), "only a sink"},
 		"an unknown effect":                      {strings.Replace(withCatalog, "effect: read", "effect: maybe", 1), "read or sink"},
 	} {
 		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {

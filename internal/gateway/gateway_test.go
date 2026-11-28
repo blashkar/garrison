@@ -63,7 +63,11 @@ type syncBuffer struct {
 	buf *bytes.Buffer
 }
 
-func (s syncBuffer) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.buf.Write(p) }
+func (s syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
 
 func setup(t *testing.T) *env {
 	t.Helper()
@@ -287,6 +291,23 @@ func TestUninspectableToolRequestIsRefused(t *testing.T) { // I8
 	}
 	if e.tools.count() != 0 {
 		t.Fatal("uninspected request reached the tool server")
+	}
+}
+
+func TestUncheckedMCPMethodsAreRefused(t *testing.T) { // I8
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///secrets"}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"x"}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{}}`, // a response to a server request
+	} {
+		if status, _ := e.do(c, "POST", "/mcp", body); status != http.StatusForbidden {
+			t.Errorf("%s: status %d", body, status)
+		}
+	}
+	if e.tools.count() != 0 {
+		t.Fatal("an unchecked MCP method reached the tool server")
 	}
 }
 

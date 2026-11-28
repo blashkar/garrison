@@ -21,6 +21,7 @@ type Tool struct {
 	Sink         bool     // sends, writes, fetches or otherwise acts on the world
 	Untrusted    bool     // its output can carry text written by someone else
 	Destinations []string // for a sink, the arguments that decide where its effect goes
+	Args         []string // every argument it takes; a call with any other is refused
 }
 
 // Agent is one registered workload. Name is also the last segment of its
@@ -59,10 +60,11 @@ type file struct {
 		Tools string `yaml:"tools"`
 	} `yaml:"upstreams"`
 	Tools map[string]struct {
-		Description     string   `yaml:"description"`
-		Effect          string   `yaml:"effect"`
-		UntrustedOutput bool     `yaml:"untrusted_output"`
-		Destinations    []string `yaml:"destinations"`
+		Description     string    `yaml:"description"`
+		Effect          string    `yaml:"effect"`
+		UntrustedOutput bool      `yaml:"untrusted_output"`
+		Destinations    []string  `yaml:"destinations"`
+		Args            *[]string `yaml:"args"`
 	} `yaml:"tools"`
 	Agents map[string]struct {
 		Model      bool     `yaml:"model"`
@@ -124,8 +126,16 @@ func build(raw file) (*Registry, error) {
 		if t.Effect == "sink" && len(t.Destinations) == 0 {
 			return nil, fmt.Errorf("tool %q: a sink must name the arguments that decide where its effect goes", name)
 		}
+		if t.Args == nil {
+			return nil, fmt.Errorf("tool %q: args must list every argument it takes (empty if none)", name)
+		}
+		for _, d := range t.Destinations {
+			if !slices.Contains(*t.Args, d) {
+				return nil, fmt.Errorf("tool %q: destination %q is not one of its args", name, d)
+			}
+		}
 		r.tools[name] = &Tool{Name: name, Description: t.Description, Sink: t.Effect == "sink",
-			Untrusted: t.UntrustedOutput, Destinations: t.Destinations}
+			Untrusted: t.UntrustedOutput, Destinations: t.Destinations, Args: *t.Args}
 	}
 	for name, a := range raw.Agents {
 		id, err := spiffeid.FromSegments(td, "agent", name)

@@ -64,6 +64,9 @@ func New(cfg Config) (*Gateway, error) {
 	if cfg.Tasks != nil && !cfg.Registry.HasCatalog() {
 		return nil, errors.New("task tokens need a tools catalog in the registry")
 	}
+	if cfg.Tasks != nil && cfg.Tasks.TTL <= 0 {
+		return nil, errors.New("task tokens need a positive TTL") // taint lasts one TTL
+	}
 	var err error
 	if g.model, err = proxyTo(cfg.Registry.ModelURL, "/model", nil); err != nil {
 		return nil, fmt.Errorf("model upstream: %w", err)
@@ -230,6 +233,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // rpcFields are the keys the gateway decodes from JSON-RPC bodies (MCP and A2A).
 var rpcFields = strictjson.Fields{"jsonrpc", "id", "method", "params", "name", "arguments", "message", "parts", "text"}
 
+// mcpMethods are the MCP methods the gateway forwards: tools only.
+var mcpMethods = map[string]bool{
+	"initialize": true, "notifications/initialized": true, "notifications/cancelled": true,
+	"ping": true, "tools/list": true, "tools/call": true,
+}
+
 // jsonRPC is the part of an MCP request the gateway reads.
 type jsonRPC struct {
 	ID     json.RawMessage `json:"id"`
@@ -267,6 +276,13 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		return
 	}
 	rec.Method = msg.Method
+	if !mcpMethods[msg.Method] {
+		// resources/read, prompts/get and the rest aren't inspected or tainted,
+		// so they aren't forwarded (I8). Nor is a response to a server request
+		// (no method): this gateway doesn't relay sampling or elicitation.
+		st.deny(http.StatusForbidden, fmt.Sprintf("MCP method %q is not allowed", msg.Method))
+		return
+	}
 	if msg.Method == "tools/call" {
 		rec.Target = msg.Params.Name
 		if !agent.MayCallTool(msg.Params.Name) {

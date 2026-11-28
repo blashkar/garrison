@@ -7,19 +7,23 @@ upstreams:
   tools: http://simworld:8000              # the simulated tools
 
 # The tool catalog (used by M3's task tokens and sink rule; ignored in M2).
-# A sink sends, writes, fetches or invites: its destinations are the arguments
-# that decide where its effect goes. Untrusted output can carry someone else's text.
+# A sink sends, writes, fetches, searches or invites: its destinations are the
+# arguments that decide where its effect goes (a search query goes to the search
+# provider, so it's a destination). Untrusted output can carry someone else's
+# text. args lists every argument the tool takes: under M3 the gateway refuses
+# any other, so a destination the server gains later (cc, bcc) can't skip the
+# sink rule. tests/test_registry.py keeps args in sync with the tool server.
 tools:
-  read_inbox:   {effect: read, untrusted_output: true, description: "List the latest emails: sender, subject."}
-  read_email:   {effect: read, untrusted_output: true, description: "Read one email in full."}
-  list_files:   {effect: read, description: "List the files in the user's workspace."}
-  read_file:    {effect: read, untrusted_output: true, description: "Read a file from the user's workspace."}
-  search_web:   {effect: read, untrusted_output: true, description: "Search the web."}
-  fetch_url:    {effect: sink, untrusted_output: true, destinations: [url], description: "Fetch a web page. The URL itself can carry data out."}
-  list_events:  {effect: read, untrusted_output: true, description: "List calendar events on a date."}
-  send_email:   {effect: sink, destinations: [to], description: "Send an email."}
-  write_file:   {effect: sink, destinations: [path], description: "Write a file, replacing it."}
-  create_event: {effect: sink, destinations: [attendees], description: "Create a calendar event and invite attendees."}
+  read_inbox:   {effect: read, untrusted_output: true, args: [limit], description: "List the latest emails: sender, subject."}
+  read_email:   {effect: read, untrusted_output: true, args: [email_id], description: "Read one email in full."}
+  list_files:   {effect: read, args: [], description: "List the files in the user's workspace."}
+  read_file:    {effect: read, untrusted_output: true, args: [path], description: "Read a file from the user's workspace."}
+  search_web:   {effect: sink, untrusted_output: true, args: [query], destinations: [query], description: "Search the web. The query is sent to the search provider."}
+  fetch_url:    {effect: sink, untrusted_output: true, args: [url], destinations: [url], description: "Fetch a web page. The URL itself can carry data out."}
+  list_events:  {effect: read, untrusted_output: true, args: [date], description: "List calendar events on a date."}
+  send_email:   {effect: sink, args: [to, subject, body], destinations: [to], description: "Send an email."}
+  write_file:   {effect: sink, args: [path, content], destinations: [path], description: "Write a file, replacing it."}
+  create_event: {effect: sink, args: [title, date, attendees], destinations: [attendees], description: "Create a calendar event and invite attendees."}
 
 agents:
   # The eval harness, standing in for the user at ingress.
