@@ -1,3 +1,4 @@
+# The same tests as `make test` and `make go-test`, in the same pinned images.
 name: test
 
 on:
@@ -9,28 +10,30 @@ permissions:
 
 jobs:
   go:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-      - run: go mod verify
-      - run: go vet ./...
-      - run: go test -race -count=1 ./...
+      - name: vet and test (race detector)
+        run: |
+          GO_IMAGE=$(sed -n 's/^GO_IMAGE := //p' Makefile)
+          docker run --rm --read-only --cap-drop ALL --tmpfs /tmp:exec -e GOTOOLCHAIN=local \
+            -e GOCACHE=/tmp/build -e GOMODCACHE=/tmp/mod -v "$PWD":/src:ro -w /src "$GO_IMAGE" \
+            sh -c 'go mod download && go mod verify && go vet ./... && go test -race -count=1 ./...'
 
   python:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: "0.13.8"
-      - run: uv sync --frozen
-      - run: uv run python -m unittest discover -s tests
-        env:
-          PYTHONPATH: src
+      - name: build the lab image
+        run: docker build -q -t garrison-lab:dev .
+      - name: unit tests
+        run: |
+          docker run --rm --read-only --cap-drop ALL -v "$PWD/src":/app/src:ro -v "$PWD/evals":/app/evals:ro \
+            -v "$PWD/tests":/app/tests:ro -v "$PWD/deploy":/app/deploy:ro garrison-lab:dev \
+            python -m unittest discover -s /app/tests
