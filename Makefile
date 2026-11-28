@@ -102,6 +102,9 @@ m3-down:
 m3-logs:
 	$(call m2,$(M3_COMPOSE) logs --tail=60)
 
+m3-denials: ## The gateway's latest refusals, read inside the VM: make m3-denials N=5
+	$(IN_VM) sh -c 'grep "\"decision\":\"deny\"" /mnt/lab-out/m3-audit/audit.jsonl | tail -n $(or $(N),5)'
+
 m3-eval: ## Run the eval scenarios through garrison with task tokens: make m3-eval EVAL_ARGS="--runs 3"
 	$(call m2,$(M3_COMPOSE) run --rm evals python -m garrison_lab.evals.run $(EVAL_ARGS))
 

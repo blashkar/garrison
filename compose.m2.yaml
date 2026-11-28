@@ -41,6 +41,11 @@ x-sidecar: &sidecar
 x-agent: &agent
   <<: *hardened
   image: garrison-lab:dev
+  healthcheck:    # `up --wait` returns once the agent serves its card
+    test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/.well-known/agent-card.json', timeout=2)"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
   volumes:
     - ./src:/app/src:ro
     - ./evals:/app/evals:ro
@@ -160,6 +165,7 @@ services:
   evals:
     <<: *agent
     profiles: [eval]
+    healthcheck: {disable: true}
     network_mode: service:sidecar-evals
     volumes:
       - ./src:/app/src:ro

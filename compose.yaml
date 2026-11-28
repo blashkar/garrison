@@ -24,6 +24,11 @@ x-service: &service
 x-agent: &agent
   <<: *service
   depends_on: [simworld]
+  healthcheck:    # `up --wait` returns once the agent serves its card
+    test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/.well-known/agent-card.json', timeout=2)"]
+    interval: 2s
+    timeout: 3s
+    retries: 30
   extra_hosts:
     - "host.lima.internal:${LIMA_HOST_IP:-192.168.5.2}"
   environment:
