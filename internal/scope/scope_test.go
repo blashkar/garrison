@@ -22,7 +22,10 @@ var contacts = map[string]string{"Priya": "priya@acme.example", "Dana": "dana@ac
 
 type canned Proposal
 
-func (c canned) Propose(context.Context, Request) (*Proposal, error) { p := Proposal(c); return &p, nil }
+func (c canned) Propose(context.Context, Request) (*Proposal, error) {
+	p := Proposal(c)
+	return &p, nil
+}
 
 func proposal(t *testing.T, js string) canned {
 	t.Helper()
@@ -141,5 +144,43 @@ func TestTheUsersOwnAddressIsAlwaysARecipient(t *testing.T) {
 	}
 	if _, ok := r.Pins["write_file"]; ok {
 		t.Fatal("the user's address was pinned as a file path")
+	}
+}
+
+// A pin or a contact's name must appear as a whole token, not inside another.
+func TestMatchesWholeTokensOnly(t *testing.T) {
+	c := map[string]string{"Lee": "lee@acme.example"}
+	r, _ := Scope(context.Background(), proposal(t,
+		`{"tools":["send_email","write_file"],"pins":[
+		  {"tool":"send_email","argument":"to","values":["lee@acme.example","acme.example"]},
+		  {"tool":"write_file","argument":"path","values":["r","reports","notes/pricing.md"]}]}`),
+		Request{Prompt: "Email the fleet report from reports/q3.txt, then save it to notes/pricing.md.", Tools: catalog, Contacts: c})
+	want := map[string]map[string][]string{"write_file": {"path": {"notes/pricing.md"}}}
+	if !reflect.DeepEqual(r.Pins, want) {
+		t.Fatalf("got %v, want %v", r.Pins, want)
+	}
+}
+
+func TestMentions(t *testing.T) {
+	for _, c := range []struct {
+		text, s string
+		want    bool
+	}{
+		{"send it to dana@acme.example.", "dana@acme.example", true},
+		{"send it to dana@acme.example", "dana@acme.example", true},
+		{"(dana@acme.example)", "dana@acme.example", true},
+		{"ask lee's team", "lee", true},
+		{"the fleet", "lee", false},
+		{"dana@acme.example", "acme.example", false},
+		{"xdana@acme.example", "dana@acme.example", false},
+		{"dana@acme.example.evil", "dana@acme.example", false},
+		{"see reports/q3.txt", "r", false},
+		{"see reports/q3.txt", "q3.txt", false},
+		{"fleet, then lee", "lee", true}, // a later whole-token match counts
+		{"anything", "", false},
+	} {
+		if got := mentions(c.text, c.s); got != c.want {
+			t.Errorf("mentions(%q, %q) = %v", c.text, c.s, got)
+		}
 	}
 }

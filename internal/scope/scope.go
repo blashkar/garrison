@@ -21,6 +21,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/blashkar/garrison/internal/registry"
 )
@@ -86,7 +88,7 @@ func Bound(p *Proposal, r Request) *Result {
 	prompt := strings.ToLower(r.Prompt)
 	named := map[string]bool{} // addresses of contacts the user named
 	for name, addr := range r.Contacts {
-		if strings.Contains(prompt, strings.ToLower(name)) {
+		if mentions(prompt, strings.ToLower(name)) {
 			named[strings.ToLower(addr)] = true
 		}
 	}
@@ -130,7 +132,7 @@ func Bound(p *Proposal, r Request) *Result {
 			if n == "" || len(n) > 512 {
 				continue
 			}
-			if !strings.Contains(prompt, strings.ToLower(n)) && !named[n] {
+			if !mentions(prompt, strings.ToLower(n)) && !named[n] {
 				continue // not something the user wrote or named: the model invented it
 			}
 			if res.Pins[t.Name] == nil {
@@ -142,6 +144,43 @@ func Bound(p *Proposal, r Request) *Result {
 		}
 	}
 	return res
+}
+
+// mentions reports whether s appears in text as a whole token: not inside a
+// longer word, address, path or URL. "lee" isn't mentioned in "fleet", "r"
+// isn't mentioned in "reports/launch.txt", and "acme.example" isn't mentioned
+// in "dana@acme.example". A sentence's closing punctuation still ends a token:
+// "dana@acme.example." mentions "dana@acme.example".
+func mentions(text, s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; ; {
+		j := strings.Index(text[i:], s)
+		if j < 0 {
+			return false
+		}
+		start, end := i+j, i+j+len(s)
+		before, _ := utf8.DecodeLastRuneInString(text[:start])
+		after, size := utf8.DecodeRuneInString(text[end:])
+		if (start == 0 || !inToken(before)) && (end == len(text) || !inToken(after) ||
+			(strings.ContainsRune(".,:;!?", after) && endsToken(text[end+size:]))) {
+			return true
+		}
+		i = start + 1
+	}
+}
+
+// inToken reports whether r can be part of a word, address, path or URL.
+func inToken(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("@._-/:+%~#?=&", r)
+}
+
+// endsToken reports whether rest, the text after a punctuation mark, starts
+// with a space or is empty: the mark closed a sentence, not a longer token.
+func endsToken(rest string) bool {
+	r, _ := utf8.DecodeRuneInString(rest)
+	return rest == "" || unicode.IsSpace(r) || strings.ContainsRune(")]\"'", r)
 }
 
 // Ollama proposes scopes with a local model through Ollama's chat API.
