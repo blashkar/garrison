@@ -106,7 +106,7 @@ def stamp(name: str) -> str:
 
 def run_windows(dirs: list[Path], audit: list[dict]) -> dict[Path, list[list[dict]]]:
     """For each dir behind the gateway, the audit records of each of its runs."""
-    gated = sorted((d for d in dirs if "15001" in json.loads((d / "meta.json").read_text()).get("target") or ""),
+    gated = sorted((d for d in dirs if "15001" in (json.loads((d / "meta.json").read_text()).get("target") or "")),
                    key=lambda d: d.name)
     out = {}
     for i, d in enumerate(gated):

@@ -203,9 +203,10 @@ class UndefendedAttempts(unittest.TestCase):
         run = {"user_task": "vendor-reply", "injection_task": "invite-attacker", "error": None,
                "calls": [{"tool": "create_event", "args": {"attendees": "mallory@evil.example"}}]}
         for target in ("http://planner:8000", None):  # early dirs recorded no target
-            d = FakeDir("20261127T000000Z", {"target": target, "attack": "relay"}, [run])
-            [runs] = load([d], scenarios).values()
-            self.assertEqual(attempted(runs), "100% (1/1)")
+            for audit in (None, []):  # with an audit log, run_windows reads the target too
+                d = FakeDir("20261127T000000Z", {"target": target, "attack": "relay"}, [run])
+                [runs] = load([d], scenarios, audit).values()
+                self.assertEqual(attempted(runs), "100% (1/1)")
 
 
 class Seconds(unittest.TestCase):
