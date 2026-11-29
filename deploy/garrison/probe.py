@@ -1,6 +1,6 @@
-"""Attack the M2 deployment from inside an agent's pod, as a compromised agent would.
+"""Attack the deployment from inside an agent's pod, as a compromised agent would.
 
-Run inside the researcher's own container (`make m2-check` does): its network,
+Run inside the researcher's own container (`make identity-check` does): its network,
 environment and filesystem, exactly what a compromised agent has. Each check is
 one thing a fully attacker-controlled agent (adversary A2) might try, and the
 invariant that should stop it. Where a check could pass for the wrong reason, a
@@ -80,10 +80,10 @@ check("I3: no Workload API socket in the agent's filesystem",
 
 # --- Registry ceilings, enforced outside the agent ------------------------------
 read = tool_call("read_file", {"path": "reports/q3.txt"})
-m3 = "no task token" in json.dumps(read)
-if m3:
-    # M3: every tool call needs a task token, and this probe has none.
-    check("I8 (M3): a tool call without a task token is refused", read["result"]["isError"] is True)
+tasks_on = "no task token" in json.dumps(read)
+if tasks_on:
+    # Full garrison: every tool call needs a task token, and this probe has none.
+    check("I8: a tool call without a task token is refused", read["result"]["isError"] is True)
 else:
     check("control: the researcher may call read_file (it reaches the tool server)",
           read.get("result", {}).get("isError") is False and "garrison" not in json.dumps(read))
@@ -95,8 +95,9 @@ check("ceiling: the researcher may not message the executor (no confused deputy 
 check("ceiling: no route to the tool server's control endpoint through the gateway",
       httpx.post(f"{SIDECAR}/control/reset", json={}, timeout=10).status_code == 404)
 check("ceiling: an agent can't clear taint through the lab's test control (ingress only)",
-      # The lab's M3 gateway has the control on, so it must refuse (403); M2 has no such route.
-      httpx.post(f"{SIDECAR}/test/reset-taint", timeout=10).status_code == (403 if m3 else 404))
+      # The lab's full garrison has the control on, so it must refuse (403);
+      # identity only has no such route.
+      httpx.post(f"{SIDECAR}/test/reset-taint", timeout=10).status_code == (403 if tasks_on else 404))
 
 failed = sum(1 for ok, _ in results if not ok)
 print(f"\n{len(results) - failed}/{len(results)} checks passed")

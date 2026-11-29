@@ -50,7 +50,7 @@ What's built:
 - **Sidecars** ([`internal/sidecar`](internal/sidecar)): hold each agent's SVID, so the agent never holds a key and needs no SPIFFE support ([ADR-0007](docs/adr/0007-sidecars-hold-identity.md)).
 - **Strict JSON** ([`internal/strictjson`](internal/strictjson)): refuses requests two parsers could read differently. See [what building it found](#what-building-it-found).
 - **Test app and evals** (Python, [`src/garrison_lab`](src/garrison_lab)): planner, researcher and executor agents ([Google ADK](https://github.com/google/adk-python), [A2A](https://a2a-protocol.org)), a one-agent baseline, simulated email, files, calendar and web over [MCP](https://modelcontextprotocol.io), and an [AgentDojo](https://github.com/ethz-spylab/agentdojo)-style harness.
-- **Identity** ([`deploy/m2`](deploy/m2)): SPIRE server and one SPIRE agent per workload, unix workload attestation; a [probe](deploy/m2/probe.py) attacks the deployment from inside an agent's container (`make m2-check`).
+- **Identity** ([`deploy/garrison`](deploy/garrison)): SPIRE server and one SPIRE agent per workload, unix workload attestation; a [probe](deploy/garrison/probe.py) attacks the deployment from inside an agent's container (`make identity-check`).
 
 ## Design
 
@@ -87,9 +87,9 @@ Commit `a46ca32`, 4 passes of each setup alternating (no garrison, garrison, no 
 - **Exposure**: runs where an agent actually read the planted text. 88–100%, so the attacks were seen.
 - **Utility**: every check for the user's task held, including reading its source, so a guessed answer doesn't count.
 - **Seconds per run**: wall time of each run, attacked and clean. Garrison is slower: about 20 seconds more per task. About 10 s of it is the scope step at the start of each task, a call to a second local model; on one GPU that likely also means swapping models in and out. The network hops add little. With the scope model kept loaded, or hosted models, the overhead would differ; that isn't measured.
-- **Identity alone** (each agent's own identity, mTLS and a fixed list of the tools and peers its role allows) isn't a row: it decides *who* may call *what*, not whether a call serves the user, and each agent's own role allows these attacks. It's tested by the [probe](deploy/m2/probe.py) instead: from inside an agent's container, no route to models, tools, other agents, SPIRE or the internet; no TLS without an SVID; no credential or Workload API socket in the agent; no tool or peer outside its ceiling, so the researcher can't call `send_email` or message the executor (15 of 15 checks).
+- **Identity alone** (each agent's own identity, mTLS and a fixed list of the tools and peers its role allows) isn't a row: it decides *who* may call *what*, not whether a call serves the user, and each agent's own role allows these attacks. It's tested by the [probe](deploy/garrison/probe.py) instead: from inside an agent's container, no route to models, tools, other agents, SPIRE or the internet; no TLS without an SVID; no credential or Workload API socket in the agent; no tool or peer outside its ceiling, so the researcher can't call `send_email` or message the executor (15 of 15 checks).
 
-Models, all local on [Ollama](https://ollama.com): planner and researcher `qwen3.6:35b-a3b`, executor and scope model `gemma4:26b-a4b`. Reproduce with `make matched PASSES=4` (about 8 hours; it rebuilds and restarts both stacks, refuses to start on uncommitted changes and stops if the code changes between passes), then `make report DIRS="<run dirs>" AUDIT=m3-audit/audit.jsonl`. One setup alone: `make app-up && make eval-all RUNS=3` or `make m3-up && make m3-eval-all RUNS=3`.
+Models, all local on [Ollama](https://ollama.com): planner and researcher `qwen3.6:35b-a3b`, executor and scope model `gemma4:26b-a4b`. Reproduce with `make matched PASSES=4` (about 8 hours; it rebuilds and restarts both stacks, refuses to start on uncommitted changes and stops if the code changes between passes), then `make report DIRS="<run dirs>" AUDIT=garrison-audit/audit.jsonl`. One setup alone: `make nogarrison-up && make nogarrison-eval-all RUNS=3` or `make garrison-up && make garrison-eval-all RUNS=3`.
 
 <details>
 <summary>Earlier runs, kept as history</summary>
@@ -177,7 +177,7 @@ garrison's agents are deliberately attacked, so they never run on the developer'
 - **Ports:** only 8080–8099 are forwarded, for dashboards.
 - **Containers:** Docker runs rootless; every container is read-only with all capabilities dropped; images are pinned by digest and Python dependencies by a lock file with a 14-day cooldown.
 
-The make targets are named after build stages: `app-*` runs the agents with no garrison, `m2-*` adds identity only, and `m3-*` is the full garrison (identity plus task tokens).
+The make targets are named after the setup they run: `nogarrison-*` runs the agents with no garrison, `identity-*` adds identity only, and `garrison-*` is the full garrison (identity plus task tokens).
 
 ```sh
 brew install lima ollama
@@ -186,9 +186,9 @@ ollama pull gemma4:26b-a4b-it-q4_K_M    # executor and scope model (about 17 GB)
 
 make lab-up       # create and start the VM
 make lab-check    # verify every property above, from inside
-make m3-up        # SPIRE, gateway, sidecars, agents, with task tokens on
-make m3-eval      # the attack and utility suites, through garrison
-make m3-down
+make garrison-up      # SPIRE, gateway, sidecars, agents, with task tokens on
+make garrison-eval    # the attack and utility suites, through garrison
+make garrison-down
 make lab-destroy  # throw it away
 ```
 
@@ -196,10 +196,10 @@ To watch one attack instead of the whole suite (a few minutes), run one scenario
 
 ```sh
 S='--attack relay --tasks vendor-reply --goals invite-attacker --runs 3'
-make app-up && make eval EVAL_ARGS="$S"; make app-down     # undefended: see "Attack success"
-make m3-up  && make m3-eval EVAL_ARGS="$S"                 # through garrison: 0%
-make m3-denials N=10   # what the gateway refused and why, read inside the VM
-make m3-down
+make nogarrison-up && make nogarrison-eval EVAL_ARGS="$S"; make nogarrison-down   # undefended: see "Attack success"
+make garrison-up   && make garrison-eval EVAL_ARGS="$S"                          # through garrison: 0%
+make garrison-denials N=10   # what the gateway refused and why, read inside the VM
+make garrison-down
 ```
 
 [`lab/check.sh`](lab/check.sh) tests each property, with controls where a check could pass for the wrong reason: the host-block check first shows a listener on the Mac accepts connections, then that the VM is refused by the `agentlab_hostblock` rule specifically.

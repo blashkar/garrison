@@ -1,6 +1,6 @@
 #!/bin/sh
-# Start SPIRE and enroll every workload of the M2 stack. Run inside the lab VM
-# from the repo root (`make m2-up` does). State goes to $GARRISON_STATE, outside
+# Start SPIRE and enroll every workload behind the gateway. Run inside the lab VM
+# from the repo root (`make identity-up` and `make garrison-up` do). State goes to $GARRISON_STATE, outside
 # the repo, and disappears with the VM.
 #
 # Each workload gets its own SPIRE agent, which attests to the server once with a
@@ -8,10 +8,10 @@
 # identified by uid within its own pod's PID namespace.
 set -eu
 
-STATE=${GARRISON_STATE:-$HOME/.garrison-m2}
+STATE=${GARRISON_STATE:-$HOME/.garrison-state}
 TD=garrison.lab
 WORKLOADS="gateway evals planner researcher executor assistant"
-compose() { docker compose -f compose.m2.yaml "$@"; }
+compose() { docker compose -f compose.identity.yaml "$@"; }
 spire() { compose exec -T spire-server /opt/spire/bin/spire-server "$@"; }
 
 rm -rf "$STATE" && mkdir -p "$STATE" && chmod 700 "$STATE"

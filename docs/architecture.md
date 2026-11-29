@@ -149,7 +149,7 @@ flowchart LR
     gw -- "only route out" --> ollama["Ollama on the Mac"]
 ```
 
-Docker Compose ([`compose.m2.yaml`](../compose.m2.yaml)) inside the [lab VM](threat-model.md#lab-safety). Each agent is a pod of three containers: a SPIRE agent, a garrison sidecar that holds the agent's SVID, and the agent itself, which shares the sidecar's network namespace and listens on loopback only ([ADR-0007](adr/0007-sidecars-hold-identity.md)). Four networks:
+Docker Compose ([`compose.identity.yaml`](../compose.identity.yaml)) inside the [lab VM](threat-model.md#lab-safety). Each agent is a pod of three containers: a SPIRE agent, a garrison sidecar that holds the agent's SVID, and the agent itself, which shares the sidecar's network namespace and listens on loopback only ([ADR-0007](adr/0007-sidecars-hold-identity.md)). Four networks:
 
 | Network | Members | Route out |
 |---|---|---|
@@ -158,7 +158,7 @@ Docker Compose ([`compose.m2.yaml`](../compose.m2.yaml)) inside the [lab VM](thr
 | `spire` | SPIRE server and agents | none (internal) |
 | `egress` | gateway only | to Ollama on the Mac |
 
-So no agent has a route to a model, a tool, another agent or the internet except through the gateway (I1), and the only credential that exists for the model is the gateway's (I3). [`deploy/m2/probe.py`](../deploy/m2/probe.py) attacks this from inside the researcher's own container (`make m2-check`).
+So no agent has a route to a model, a tool, another agent or the internet except through the gateway (I1), and the only credential that exists for the model is the gateway's (I3). [`deploy/garrison/probe.py`](../deploy/garrison/probe.py) attacks this from inside the researcher's own container (`make identity-check`).
 
 ## Technology choices
 
@@ -185,11 +185,11 @@ So no agent has a route to a model, a tool, another agent or the internet except
 | **M4** | Model-traffic guards | Injection and leak classifiers on model traffic, egress redaction, Model Armor adapter. Evals re-run. |
 | **M5** | Registry and delegation graph | Signed registry, agent card pinning, who-may-call-whom. Evals re-run. |
 
-Each milestone after M1 adds a row to the results table: attack success rate and utility, per layer.
+Each layer adds a row to the results table: attack success rate and utility, per layer.
 
 ## Open questions
 
-- **Where the scope model runs.** Locally keeps the user's request on the machine; a stronger hosted model proposes better scopes. M3 will measure both on utility.
+- **Where the scope model runs.** Locally keeps the user's request on the machine; a stronger hosted model proposes better scopes. Garrison will measure both on utility.
 - **Taint granularity.** Per-agent, for one task TTL, is simple and closes cross-task token reuse, but taints a busy agent for everything it does in that time. Per-turn or per-message taint is more useful and needs the gateway to know which context a request belongs to, which it can't verify.
 - **Platform attestation.** The lab enrolls SPIRE agents with join tokens ([ADR-0007](adr/0007-sidecars-hold-identity.md)); a Kubernetes deployment would use `k8s_psat` instead.
 - **Streaming.** The guards and the response screening need the whole response; streaming model responses through the gateway either buffers or screens in chunks.

@@ -1,8 +1,8 @@
 package gateway
 
-// Task tokens and taint (M3): stages 3, 4 and 6 of the decision pipeline in
-// docs/architecture.md. Off unless Config.Tasks is set, so M2 can be measured
-// on its own.
+// Task tokens and taint: stages 3, 4 and 6 of the decision pipeline in
+// docs/architecture.md. Off unless Config.Tasks is set, so identity alone can
+// be measured on its own.
 
 import (
 	"context"

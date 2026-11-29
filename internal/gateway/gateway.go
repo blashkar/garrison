@@ -2,8 +2,8 @@
 // agent, to a model, a tool or another agent, comes through here over mutual
 // TLS, and is allowed or denied by who sent it.
 //
-// M2 decides on identity and the registry alone (I2, I3, I8, I9). Task tokens
-// and taint (M3) add further stages to the same pipeline.
+// With identity only, it decides on identity and the registry alone (I2, I3,
+// I8, I9). Task tokens and taint add further stages to the same pipeline.
 package gateway
 
 import (
@@ -42,8 +42,8 @@ type Config struct {
 	// ModelHeaders are added to every model request: the credentials agents
 	// never see (I3). Empty for a local Ollama.
 	ModelHeaders map[string]string
-	// Tasks turns on task tokens and the sink rule (M3). Nil: identity and
-	// registry only (M2).
+	// Tasks turns on task tokens and the sink rule. Nil: identity and
+	// registry only.
 	Tasks *TaskConfig
 	// TestControls serves POST /test/reset-taint, which clears every agent's
 	// taint, to the ingress identity only, so lab evals can start each run

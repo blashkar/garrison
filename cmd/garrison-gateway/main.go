@@ -41,7 +41,7 @@ func run() error {
 	listen := flag.String("listen", ":8443", "mTLS listen address")
 	auditPath := flag.String("audit", "/var/log/garrison/audit.jsonl", "audit log (JSON lines)")
 	socket := flag.String("workload-api", "unix:///run/spire/sockets/agent.sock", "SPIRE Workload API address")
-	tasks := flag.Bool("tasks", false, "task tokens and the sink rule (M3)")
+	tasks := flag.Bool("tasks", false, "task tokens and the sink rule (the full garrison)")
 	scopeModel := flag.String("scope-model", "gemma4:26b-a4b-it-q4_K_M", "Ollama model that scopes tasks at ingress")
 	contactsPath := flag.String("contacts", "", "the user's address book (YAML: name: address), for scoping")
 	self := flag.String("user-address", "", "the user's own address: always an allowed recipient")

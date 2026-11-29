@@ -28,7 +28,7 @@ Two properties matter most:
 - Biscuit's policy language is Datalog, a second language next to CEL ([ADR-0004](0004-cel-for-policy.md)). Tokens express *what the task allows*; CEL expresses *operational policy*. The split is deliberate but has a learning cost.
 - Libraries exist for both sides: `biscuit-go` for the gateway, `biscuit-python` if agents ever need to inspect tokens.
 
-## What implementation changed (M3)
+## What implementation changed
 
 Building it, and a review of it, surfaced six things the design above didn't settle. Each is now part of the decision.
 

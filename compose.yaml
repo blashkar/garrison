@@ -1,14 +1,15 @@
-# The M1 test app, run inside the lab VM: simulated tools, three agents, and the
-# eval harness. No garrison yet: this is the undefended baseline.
+# The test app with no garrison, run inside the lab VM: simulated tools, the
+# agents and the eval harness. This is the undefended baseline.
 #
-#   make app-up     start it
-#   make eval       run the scenarios (results in .lab-out/evals/)
-#   make app-down   stop it
+#   make nogarrison-up     start it
+#   make nogarrison-eval   run the scenarios (results in .lab-out/evals/)
+#   make nogarrison-down   stop it
 #
-# Agents need a route to Ollama on the Mac, so in M1 they share one network with
-# egress. M2 moves them to an internal network whose only exit is the gateway.
+# Agents need a route to Ollama on the Mac, so here they share one network with
+# egress. Behind garrison they're on an internal network whose only exit is the
+# gateway (compose.identity.yaml).
 
-name: garrison
+name: nogarrison
 
 x-service: &service
   image: garrison-lab:dev

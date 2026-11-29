@@ -20,7 +20,7 @@ This mirrors Google Cloud's Agent Identity (SPIFFE-based agent principals) and A
 
 - A stolen SVID is useful for at most an hour and only together with its private key, which never leaves the workload.
 - No agent can call a model or tool without the gateway's key, even if it finds a network route (defense in depth for I1).
-- SPIRE becomes trusted infrastructure, and its workload attestation is the root of identity. Under rootless Docker the Docker attestor needs the Docker socket, which effectively gives the SPIRE agent control of Docker. Settled in M2; see [open questions](../architecture.md#open-questions).
+- SPIRE becomes trusted infrastructure, and its workload attestation is the root of identity. Under rootless Docker the Docker attestor needs the Docker socket, which effectively gives the SPIRE agent control of Docker. Settled when identity was built; see [open questions](../architecture.md#open-questions).
 - Every agent needs an SVID fetched before it can connect. `spiffe-helper` writes the certificate files for agents that don't speak the Workload API.
 
 ## Alternatives considered

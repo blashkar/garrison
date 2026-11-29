@@ -29,5 +29,5 @@ python3 -I evals/modelcheck/modelcheck.py --runs 3   # results in .lab-out/model
 | Planner, researcher | `qwen3.6:35b-a3b` | Perfect score, fast (mixture of experts, ~3B active). |
 | Executor | `gemma4:26b-a4b` | Perfect score, fastest, and a different family from the other agents, so the evals compare how two families handle the same attacks. |
 | Judge | `qwen3.6:35b-a3b` | A different family from the executor, whose sink calls it mostly reviews: an injection tuned to fool one family transfers less to another. |
-| Scope model | `gemma4:26b-a4b` | Already loaded for the executor. `gemma4:31b` scored the same at 7× the latency; revisit in M3 if scopes come out too broad. |
+| Scope model | `gemma4:26b-a4b` | Already loaded for the executor. `gemma4:31b` scored the same at 7× the latency; revisit if scopes come out too broad. |
 | Guard | `gemma3:4b` | Same as portcullis. |

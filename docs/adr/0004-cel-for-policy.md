@@ -24,5 +24,5 @@ Policy runs *after* the token check ([pipeline](../architecture.md#the-decision-
 ## Alternatives considered
 
 - **OPA / Rego.** The common choice for service policy, with a large ecosystem. A second policy runtime next to portcullis's, for no gain at this scope.
-- **Cedar.** Strong for authorization with entities and schema analysis, and attractive for the registry's who-may-call-whom. Worth a look in M5; not for argument-level operational rules.
+- **Cedar.** Strong for authorization with entities and schema analysis, and attractive for the registry's who-may-call-whom. Worth a look for the signed registry (roadmap); not for argument-level operational rules.
 - **Code.** Fast to start, hard to review, and every change is a deploy.

@@ -10,7 +10,8 @@ or lose it, and losing it only loses its own authority.
     McpToolset(..., header_provider=mcp_headers)  # outgoing tool calls
     httpx.AsyncClient(event_hooks=A2A_HOOKS)      # outgoing A2A messages
 
-Without garrison (M1, M2) no token arrives and nothing is added.
+Without task tokens (no garrison, or identity only) no token arrives and
+nothing is added.
 """
 
 from __future__ import annotations

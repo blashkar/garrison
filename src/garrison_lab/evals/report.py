@@ -1,6 +1,7 @@
 """Pool eval runs into one results table, with 95% confidence intervals.
 
-Runs are grouped by stage (M1 undefended, M2 identity, M3 task tokens),
+Runs are grouped by setup (no garrison, identity only, garrison; each run's
+metadata records it as the roadmap stage M1, M2 or M3),
 design (three agents or one) and attack, and rescored with the current
 scenarios. With a few dozen attacks per cell, the interval matters as much as
 the rate.

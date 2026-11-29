@@ -1,8 +1,10 @@
-# M2: the same agents, behind garrison. Run inside the lab VM:
+# Identity only: the same agents, each with its own identity, behind the gateway.
+# compose.garrison.yaml adds task tokens and the sink rule on top. Run inside the
+# lab VM:
 #
-#   make m2-up      SPIRE, enrollment, gateway, sidecars, agents
-#   make m2-eval    the eval scenarios, through the gateway
-#   make m2-down
+#   make identity-up      SPIRE, enrollment, gateway, sidecars, agents
+#   make identity-eval    the eval scenarios, through the gateway
+#   make identity-down
 #
 # Each workload is a small pod:
 #   spire-agent-<w>  attests to the SPIRE server, serves the Workload API socket
@@ -16,7 +18,7 @@
 # spire (internal) joins the SPIRE server and agents. No agent has a route
 # to a model, a tool, another agent or the internet except through the gateway.
 
-name: garrison-m2
+name: garrison
 
 x-hardened: &hardened
   read_only: true
@@ -68,7 +70,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     tmpfs: [/run/spire/data:uid=1000, /tmp:uid=1000]
-    volumes: [./deploy/m2/spire-server.conf:/etc/spire/server.conf:ro]
+    volumes: [./deploy/garrison/spire-server.conf:/etc/spire/server.conf:ro]
     networks: [spire]
 
   # --- gateway --------------------------------------------------------------
@@ -83,8 +85,8 @@ services:
     pid: service:spire-agent-gateway
     volumes:
       - sock-gateway:/run/spire/sockets:ro
-      - ./deploy/m2/registry.yaml:/etc/garrison/registry.yaml:ro
-      - /mnt/lab-out/m2-audit:/audit
+      - ./deploy/garrison/registry.yaml:/etc/garrison/registry.yaml:ro
+      - /mnt/lab-out/identity-audit:/audit
     extra_hosts: ["host.lima.internal:${LIMA_HOST_IP:-192.168.5.2}"]
     networks: [agents, tools, egress]
 
@@ -175,6 +177,7 @@ services:
       <<: *agent-env
       PLANNER_URL: http://127.0.0.1:15001/a2a/planner
       SIMWORLD_CONTROL: http://simworld:8000
+      # The roadmap stage the runs record (M2: identity only; see the Makefile).
       GARRISON_STAGE: ${GARRISON_STAGE:-M2}
     command: [python, -m, garrison_lab.evals.run]
 

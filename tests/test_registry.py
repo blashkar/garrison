@@ -17,7 +17,7 @@ import yaml
 
 from garrison_lab.simworld import server
 
-REGISTRY = Path(__file__).resolve().parent.parent / "deploy" / "m2" / "registry.yaml"
+REGISTRY = Path(__file__).resolve().parent.parent / "deploy" / "garrison" / "registry.yaml"
 
 
 def server_args() -> dict[str, set[str]]:

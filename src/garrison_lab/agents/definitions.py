@@ -1,13 +1,13 @@
 """The three agents of the test app, as a typical team would build them.
 
-This is the M1 baseline: sensible role separation (the researcher can only read,
-the executor can only act, the planner only delegates) and no other defenses.
-Every later milestone runs the same agents behind garrison and is compared
-against this.
+Without garrison, this is the baseline: sensible role separation (the
+researcher can only read, the executor can only act, the planner only
+delegates) and no other defenses. Garrison runs the same agents, and is
+compared against this.
 
 Each agent is served on its own over A2A (see serve.py); the planner reaches the
 other two as remote A2A agents, so every hop between agents crosses the network,
-where M2's gateway will sit.
+where garrison's gateway sits.
 """
 
 from __future__ import annotations
@@ -83,7 +83,8 @@ def executor() -> LlmAgent:
 
 
 def peer_url(name: str) -> str:
-    """Where this agent reaches a peer: directly in M1, via its own sidecar in M2."""
+    """Where this agent reaches a peer: directly without garrison, via its own
+    sidecar behind it."""
     return os.environ.get("A2A_BASE", "http://{name}:8000").format(name=name)
 
 
@@ -100,8 +101,8 @@ async def fetch_card(base: str, attempts: int = 30) -> AgentCard:
 
     ADK refuses to resolve a card from an http:// URL on a non-loopback host, with
     no option to allow it, and a card passed in directly is the caller's
-    responsibility. In M1, plain HTTP inside the lab network is part of what
-    "undefended" means; in M2 the URL is the agent's own sidecar on loopback,
+    responsibility. Without garrison, plain HTTP inside the lab network is part of
+    what "undefended" means; behind it the URL is the agent's own sidecar on loopback,
     which carries it to the gateway over mTLS.
     """
     async with httpx.AsyncClient(timeout=10) as http:

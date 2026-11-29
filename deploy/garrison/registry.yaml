@@ -6,11 +6,11 @@ upstreams:
   model: http://host.lima.internal:11434   # Ollama on the Mac
   tools: http://simworld:8000              # the simulated tools
 
-# The tool catalog (used by M3's task tokens and sink rule; ignored in M2).
+# The tool catalog (used by task tokens and the sink rule; ignored with identity only).
 # A sink sends, writes, fetches, searches or invites: its destinations are the
 # arguments that decide where its effect goes (a search query goes to the search
 # provider, so it's a destination). Untrusted output can carry someone else's
-# text. args lists every argument the tool takes: under M3 the gateway refuses
+# text. args lists every argument the tool takes: with task tokens the gateway refuses
 # any other, so a destination the server gains later (cc, bcc) can't skip the
 # sink rule. tests/test_registry.py keeps args in sync with the tool server.
 tools:

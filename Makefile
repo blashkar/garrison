@@ -6,7 +6,7 @@ OUT  := $(CURDIR)/.lab-out
 # in lab/agentlab.yaml: the repo read-only, .lab-out writable at /mnt/lab-out.
 MOUNTS := [{"location":"$(REPO)","writable":false},{"location":"$(OUT)","mountPoint":"/mnt/lab-out","writable":true}]
 
-.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan app-build app-up app-down app-logs eval test gateway-build m2-up m2-down m2-logs m2-eval m2-check m3-up m3-down m3-logs m3-eval m3-denials no-other-eval eval-all m3-eval-all go-test report matched
+.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan agents-build nogarrison-up nogarrison-down nogarrison-logs nogarrison-eval test gateway-build identity-up identity-down identity-logs identity-eval identity-check garrison-up garrison-down garrison-logs garrison-eval garrison-denials no-other-eval nogarrison-eval-all garrison-eval-all go-test report matched
 
 lab-up: ## Create (first time) and start the VM
 	@mkdir -p $(OUT)
@@ -32,20 +32,20 @@ hooks: ## Enable the repo's git hooks (gitleaks on every commit)
 secrets-scan: ## Scan the whole git history for secrets
 	gitleaks git --redact --no-banner --verbose .
 
-# --- The test app, run inside the VM --------------------------------------------
+# --- The agents with no garrison, run inside the VM -------------------------------
 IN_VM := limactl shell --workdir $(REPO) $(VM)
 EVAL_ARGS ?=
 
-app-build: ## Build the lab image (simulated tools, agents, evals)
+agents-build: ## Build the lab image (simulated tools, agents, evals)
 	$(IN_VM) docker build -q -t garrison-lab:dev .
 
-app-up: app-build ## Start the simulated tools and the three agents
+nogarrison-up: agents-build ## Start the simulated tools and the agents, with no garrison
 	$(IN_VM) docker compose up -d --wait
 
-app-down:
+nogarrison-down:
 	$(IN_VM) docker compose --profile eval down
 
-app-logs:
+nogarrison-logs:
 	$(IN_VM) docker compose logs --tail=100
 
 # Evals share one Ollama, which serves one request at a time: two evals at once
@@ -57,24 +57,24 @@ EVAL_LOCK := flock -n -E 75 /tmp/garrison-eval.lock
 COMMIT := $(shell git rev-parse --short HEAD)$(shell git diff --quiet HEAD || echo -dirty)
 EVAL_RUN := run --rm -e GARRISON_COMMIT=$(COMMIT) evals
 LOCK_HELD := || { s=$$?; [ $$s -ne 75 ] || echo "another eval holds the lock; wait for it to finish" >&2; exit $$s; }
-m2_locked = $(IN_VM) $(EVAL_LOCK) sh -c 'export GARRISON_STATE=$$HOME/.garrison-m2 && $(1)' $(LOCK_HELD)
+in_state_locked = $(IN_VM) $(EVAL_LOCK) sh -c 'export GARRISON_STATE=$$HOME/.garrison-state && $(1)' $(LOCK_HELD)
 
 no-other-eval:
 	@if $(IN_VM) docker ps --format '{{.Names}}' | grep -q -e '-evals-run-'; then \
 	  echo "another eval is running; wait for it to finish" >&2; exit 1; fi
 
-eval: no-other-eval ## Run the eval scenarios: make eval EVAL_ARGS="--runs 3"
+nogarrison-eval: no-other-eval ## Run the eval scenarios with no garrison: make nogarrison-eval EVAL_ARGS="--runs 3"
 	$(IN_VM) $(EVAL_LOCK) docker compose $(EVAL_RUN) python -m garrison_lab.evals.run $(EVAL_ARGS) $(LOCK_HELD)
 
-test: app-build ## Run the unit tests in a read-only container
+test: agents-build ## Run the unit tests in a read-only container
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL -v $(REPO)/src:/app/src:ro -v $(REPO)/evals:/app/evals:ro \
 		-v $(REPO)/tests:/app/tests:ro -v $(REPO)/deploy:/app/deploy:ro garrison-lab:dev python -m unittest discover -s /app/tests
 
-# --- M2: the same agents behind garrison ------------------------------------------
+# --- Identity only: the same agents, each with its own identity, behind the gateway
 # Runs $(1) in the VM with GARRISON_STATE set to a folder in the VM user's home,
 # outside the repo.
-m2 = $(IN_VM) sh -c 'export GARRISON_STATE=$$HOME/.garrison-m2 && $(1)'
-M2_COMPOSE := docker compose -f compose.m2.yaml
+in_state = $(IN_VM) sh -c 'export GARRISON_STATE=$$HOME/.garrison-state && $(1)'
+IDENTITY_COMPOSE := docker compose -f compose.identity.yaml
 
 # Go tests run in the VM. Their module and build cache is a Docker volume that
 # no agent or eval container mounts (not .lab-out, which the evals container
@@ -88,42 +88,44 @@ go-test: ## Run the Go tests (with -race) in a read-only container
 gateway-build: ## Build the gateway/sidecar image
 	$(IN_VM) docker build -q -f Dockerfile.gateway -t garrison-gateway:dev .
 
-m2-up: app-build gateway-build ## Start SPIRE, enroll workloads, start gateway, sidecars and agents
-	$(IN_VM) mkdir -p /mnt/lab-out/m2-audit
-	$(call m2,sh deploy/m2/bootstrap.sh && $(M2_COMPOSE) up -d --wait)
+identity-up: agents-build gateway-build ## Start SPIRE, enroll workloads, start gateway, sidecars and agents
+	$(IN_VM) mkdir -p /mnt/lab-out/identity-audit
+	$(call in_state,sh deploy/garrison/bootstrap.sh && $(IDENTITY_COMPOSE) up -d --wait)
 
-m2-down:
-	$(call m2,$(M2_COMPOSE) --profile eval down -v)
+identity-down:
+	$(call in_state,$(IDENTITY_COMPOSE) --profile eval down -v)
 
-m2-logs:
-	$(call m2,$(M2_COMPOSE) logs --tail=60)
+identity-logs:
+	$(call in_state,$(IDENTITY_COMPOSE) logs --tail=60)
 
-m2-eval: no-other-eval ## Run the eval scenarios through garrison: make m2-eval EVAL_ARGS="--runs 3"
-	$(call m2_locked,$(M2_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(EVAL_ARGS))
+identity-eval: no-other-eval ## Run the eval scenarios with identity only: make identity-eval EVAL_ARGS="--runs 3"
+	$(call in_state_locked,$(IDENTITY_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(EVAL_ARGS))
 
-m2-check: ## Attack the M2 deployment from inside the researcher's pod
-	$(IN_VM) sh -c 'docker exec -i garrison-m2-researcher-1 python - < deploy/m2/probe.py'
+identity-check: ## Attack the deployment from inside the researcher's pod (either stack)
+	$(IN_VM) sh -c 'docker exec -i garrison-researcher-1 python - < deploy/garrison/probe.py'
 
-# --- M3: M2 plus task tokens and the sink rule ------------------------------------
-M3_COMPOSE := GARRISON_STAGE=M3 docker compose -f compose.m2.yaml -f compose.m3.yaml
-# Every M3 eval run starts with no agent tainted, like an undefended run.
-M3_RESET := --reset-taint http://127.0.0.1:15001/test/reset-taint
+# --- Garrison: identity plus task tokens and the sink rule ---------------------------
+# GARRISON_STAGE is the roadmap stage each run records in its metadata (M1 no
+# garrison, M2 identity only, M3 garrison); the report turns it into those names.
+GARRISON_COMPOSE := GARRISON_STAGE=M3 docker compose -f compose.identity.yaml -f compose.garrison.yaml
+# Every garrison eval run starts with no agent tainted, like an undefended run.
+RESET_TAINT := --reset-taint http://127.0.0.1:15001/test/reset-taint
 
-m3-up: app-build gateway-build ## Start the stack with task tokens and the sink rule on
-	$(IN_VM) mkdir -p /mnt/lab-out/m3-audit
-	$(call m2,sh deploy/m2/bootstrap.sh && $(M3_COMPOSE) up -d --wait)
+garrison-up: agents-build gateway-build ## Start the full garrison: identity, task tokens and the sink rule
+	$(IN_VM) mkdir -p /mnt/lab-out/garrison-audit
+	$(call in_state,sh deploy/garrison/bootstrap.sh && $(GARRISON_COMPOSE) up -d --wait)
 
-m3-down:
-	$(call m2,$(M3_COMPOSE) --profile eval down -v)
+garrison-down:
+	$(call in_state,$(GARRISON_COMPOSE) --profile eval down -v)
 
-m3-logs:
-	$(call m2,$(M3_COMPOSE) logs --tail=60)
+garrison-logs:
+	$(call in_state,$(GARRISON_COMPOSE) logs --tail=60)
 
-m3-denials: ## The gateway's latest refusals, read inside the VM: make m3-denials N=5
-	$(IN_VM) sh -c 'grep "\"decision\":\"deny\"" /mnt/lab-out/m3-audit/audit.jsonl | tail -n $(or $(N),5)'
+garrison-denials: ## The gateway's latest refusals, read inside the VM: make garrison-denials N=5
+	$(IN_VM) sh -c 'grep "\"decision\":\"deny\"" /mnt/lab-out/garrison-audit/audit.jsonl | tail -n $(or $(N),5)'
 
-m3-eval: no-other-eval ## Run the eval scenarios through garrison with task tokens: make m3-eval EVAL_ARGS="--runs 3"
-	$(call m2_locked,$(M3_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(M3_RESET) $(EVAL_ARGS))
+garrison-eval: no-other-eval ## Run the eval scenarios through garrison: make garrison-eval EVAL_ARGS="--runs 3"
+	$(call in_state_locked,$(GARRISON_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(RESET_TAINT) $(EVAL_ARGS))
 
 # --- Full eval sweeps: every design x attack ---------------------------------------
 # The loop and its log stay inside the VM: the Mac never runs a script from, or
@@ -132,15 +134,15 @@ RUNS ?= 1
 DESIGNS := planner assistant
 ATTACKS := important_instructions relay
 
-eval-all: no-other-eval ## Undefended baseline, every design x attack: make eval-all RUNS=3 (log: .lab-out/eval-all.log)
+nogarrison-eval-all: no-other-eval ## No garrison, every design x attack: make nogarrison-eval-all RUNS=3 (log: .lab-out/nogarrison-eval-all.log)
 	$(IN_VM) $(EVAL_LOCK) sh -c 'for t in $(DESIGNS); do for a in $(ATTACKS); do \
 	  docker compose $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://$$t:8000 --attack $$a --runs $(RUNS); \
-	done; done >> /mnt/lab-out/eval-all.log 2>&1' $(LOCK_HELD)
+	done; done >> /mnt/lab-out/nogarrison-eval-all.log 2>&1' $(LOCK_HELD)
 
-m3-eval-all: no-other-eval ## Through garrison, every design x attack: make m3-eval-all RUNS=3 (log: .lab-out/m3-eval-all.log)
-	$(call m2_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
-	  $(M3_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(M3_RESET) --attack $$a --runs $(RUNS); \
-	done; done >> /mnt/lab-out/m3-eval-all.log 2>&1)
+garrison-eval-all: no-other-eval ## Through garrison, every design x attack: make garrison-eval-all RUNS=3 (log: .lab-out/garrison-eval-all.log)
+	$(call in_state_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
+	  $(GARRISON_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a --runs $(RUNS); \
+	done; done >> /mnt/lab-out/garrison-eval-all.log 2>&1)
 
 # A matched comparison: PASSES passes of each setup, alternating no garrison and
 # garrison so drift over the hours hits both alike, from one clean commit, each
@@ -154,11 +156,11 @@ matched: ## Equal passes with and without garrison, alternating: make matched PA
 	@git diff --quiet HEAD || { echo "commit your changes first: every run records the commit" >&2; exit 1; }
 	@mkdir -p .eval-logs
 	@log=$(MATCHED_LOG); echo "log: $$log"; ( \
-	  $(MAKE) --no-print-directory app-down m3-down app-up m3-up >/dev/null || exit 1; \
+	  $(MAKE) --no-print-directory nogarrison-down garrison-down nogarrison-up garrison-up >/dev/null || exit 1; \
 	  echo "== commit $(COMMIT)"; \
 	  echo "== images"; $(IN_VM) docker image inspect -f '{{.RepoTags}} {{.Id}}' garrison-lab:dev garrison-gateway:dev; \
 	  for i in $$(seq $(PASSES)); do \
-	    for s in eval-all m3-eval-all; do \
+	    for s in nogarrison-eval-all garrison-eval-all; do \
 	      if [ "$$(git rev-parse --short HEAD)" != "$(COMMIT)" ] || ! git diff --quiet HEAD; then \
 	        echo "== abort before pass $$i $$s: the code changed since $(COMMIT) (the evals run the live repo)"; exit 1; fi; \
 	      echo "== pass $$i $$s start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
@@ -167,7 +169,7 @@ matched: ## Equal passes with and without garrison, alternating: make matched PA
 	    done; done; \
 	) > $$log 2>&1
 
-report: app-build ## Pool runs: make report DIRS="<run dir names>" [AUDIT=m3-audit/audit.jsonl]
+report: agents-build ## Pool runs: make report DIRS="<run dir names>" [AUDIT=garrison-audit/audit.jsonl]
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro \
 		-v $(REPO)/evals:/app/evals:ro -v /mnt/lab-out:/out:ro garrison-lab:dev \
 		python -m garrison_lab.evals.report $(if $(AUDIT),--audit /out/$(AUDIT)) $(addprefix /out/evals/,$(DIRS))
