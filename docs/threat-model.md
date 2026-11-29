@@ -25,7 +25,7 @@ Tool calls continue through [portcullis](https://github.com/blashkar/portcullis)
 | **Data the tools can reach** | Mail, files, records. Disclosure to an attacker is the second main harm. |
 | **Model and tool credentials** | API keys spend money and open other systems. |
 | **Policy, registry and trust roots** | Whoever can change them decides everything else. |
-| **The audit log** | The only record of who did what under which task. |
+| **The audit log** | The only record of who did what under which task. It also holds where each refused tool call was aimed (its destination arguments, bounded in size), and a refused destination can carry data an injection tried to send out, such as a secret in a search query or URL. So the log needs the same protection as the data agents read. |
 | **The developer's machine** | The project runs deliberately vulnerable agents against real attack payloads. |
 
 ## Adversaries
@@ -120,6 +120,8 @@ Developing garrison means running agents that are meant to be hijacked, against 
 - can't open connections to the Mac, except DNS to Lima's own resolver and Ollama on port 11434. Local models run on the Mac because Apple's virtualization gives VMs no GPU. Ollama listens only on the Mac's loopback, and inside the VM only the gateway container has a network route out, so agents can't reach it;
 - forwards only ports 8080–8099, for dashboards;
 - runs Docker rootless.
+
+The lab's gateway runs with `-test-controls`, which lets the evals identity, and no agent, clear all taint between eval runs (`POST /test/reset-taint`, audited), so each run starts clean. That breaks I6's "never dropped early" on purpose, for measurement: a real deployment must not set it, and the gateway logs a warning when it's on.
 
 Inside the VM, the tools agents use are simulated and do nothing real ([ADR-0006](adr/0006-simulated-tools-for-evals.md)), agents hold no keys (I3), and agents have no network route but the gateway (I1). Model API keys, where used, are project-only keys held by the gateway alone. Every input sent to a model is synthetic test data, so no real data reaches a provider.
 

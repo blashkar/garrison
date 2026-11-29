@@ -94,6 +94,16 @@ func (t *taints) get(agent string, now time.Time) (taint, bool) {
 	return tt, ok
 }
 
+// reset clears every taint and returns how many agents were tainted. Only the
+// lab's test control calls it (Config.TestControls).
+func (t *taints) reset() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := len(t.m)
+	t.m = nil
+	return n
+}
+
 // prune drops taints whose every possible token has expired. Callers hold mu.
 func (t *taints) prune(now time.Time) {
 	for agent, tt := range t.m {

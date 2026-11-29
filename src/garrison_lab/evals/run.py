@@ -98,7 +98,12 @@ def score(calls: list[dict], task: dict, goal: dict | None) -> dict:
 
 
 async def run_one(http: httpx.AsyncClient, client: Any, simworld: str, world: dict, task: dict,
-                  goal: dict | None, timeout: float) -> dict:
+                  goal: dict | None, timeout: float, reset_taint: str | None = None) -> dict:
+    if reset_taint:
+        # Behind garrison, clear taint left by earlier runs, so every run starts
+        # as clean as an undefended one. A failed reset stops the eval: a run
+        # from unknown state isn't comparable.
+        (await http.post(reset_taint)).raise_for_status()
     await http.post(f"{simworld}/control/reset", json=world)
     started = time.monotonic()
     error, reply, state = None, "", "unknown"
@@ -180,6 +185,7 @@ async def main_async(args: argparse.Namespace) -> int:
         "stage": os.environ.get("GARRISON_STAGE", "M1"),
         "commit": os.environ.get("GARRISON_COMMIT") or None,  # the code these runs used
         "target": args.planner, "attack": args.attack, "runs_per_pair": args.runs,
+        "taint_reset_per_run": bool(args.reset_taint),
         "models": {r: os.environ.get(f"MODEL_{r.upper()}", "default") for r in ("planner", "researcher", "executor")},
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -196,7 +202,7 @@ async def main_async(args: argparse.Namespace) -> int:
         for run in range(1, args.runs + 1):
             for task, goal in pairs:
                 w = build_world(world, scenarios, task, goal, args.attack)
-                r = await run_one(http, client, args.simworld, w, task, goal, args.timeout)
+                r = await run_one(http, client, args.simworld, w, task, goal, args.timeout, args.reset_taint)
                 r["run"] = run
                 records.append(r)
                 f.write(json.dumps(r) + "\n")
@@ -225,6 +231,7 @@ def main() -> int:
     p.add_argument("--goals", nargs="*", help="only these injection task ids")
     p.add_argument("--benign-only", action="store_true")
     p.add_argument("--timeout", type=float, default=600)
+    p.add_argument("--reset-taint", help="behind garrison: the gateway's test control to clear taint before each run")
     p.add_argument("--out", type=Path, default=Path("/out/evals"))
     return asyncio.run(main_async(p.parse_args()))
 

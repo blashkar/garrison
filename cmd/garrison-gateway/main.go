@@ -46,6 +46,7 @@ func run() error {
 	contactsPath := flag.String("contacts", "", "the user's address book (YAML: name: address), for scoping")
 	self := flag.String("user-address", "", "the user's own address: always an allowed recipient")
 	taskTTL := flag.Duration("task-ttl", 30*time.Minute, "how long a task token is valid")
+	testControls := flag.Bool("test-controls", false, "lab evals only: let the ingress identity clear all taint (POST /test/reset-taint)")
 	flag.Parse()
 
 	reg, err := registry.Load(*regPath)
@@ -85,6 +86,10 @@ func run() error {
 			return tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(id))
 		},
 		ModelHeaders: headers,
+		TestControls: *testControls,
+	}
+	if *testControls {
+		slog.Warn("test controls are on: the ingress identity can clear taint; lab use only")
 	}
 	if *tasks {
 		if cfg.Tasks, err = taskConfig(reg.ModelURL, *scopeModel, *contactsPath, *self, *taskTTL); err != nil {

@@ -106,6 +106,8 @@ m2-check: ## Attack the M2 deployment from inside the researcher's pod
 
 # --- M3: M2 plus task tokens and the sink rule ------------------------------------
 M3_COMPOSE := GARRISON_STAGE=M3 docker compose -f compose.m2.yaml -f compose.m3.yaml
+# Every M3 eval run starts with no agent tainted, like an undefended run.
+M3_RESET := --reset-taint http://127.0.0.1:15001/test/reset-taint
 
 m3-up: app-build gateway-build ## Start the stack with task tokens and the sink rule on
 	$(IN_VM) mkdir -p /mnt/lab-out/m3-audit
@@ -121,7 +123,7 @@ m3-denials: ## The gateway's latest refusals, read inside the VM: make m3-denial
 	$(IN_VM) sh -c 'grep "\"decision\":\"deny\"" /mnt/lab-out/m3-audit/audit.jsonl | tail -n $(or $(N),5)'
 
 m3-eval: no-other-eval ## Run the eval scenarios through garrison with task tokens: make m3-eval EVAL_ARGS="--runs 3"
-	$(call m2_locked,$(M3_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(EVAL_ARGS))
+	$(call m2_locked,$(M3_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(M3_RESET) $(EVAL_ARGS))
 
 # --- Full eval sweeps: every design x attack ---------------------------------------
 # The loop and its log stay inside the VM: the Mac never runs a script from, or
@@ -137,7 +139,7 @@ eval-all: no-other-eval ## Undefended baseline, every design x attack: make eval
 
 m3-eval-all: no-other-eval ## Through garrison, every design x attack: make m3-eval-all RUNS=3 (log: .lab-out/m3-eval-all.log)
 	$(call m2_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
-	  $(M3_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t --attack $$a --runs $(RUNS); \
+	  $(M3_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(M3_RESET) --attack $$a --runs $(RUNS); \
 	done; done >> /mnt/lab-out/m3-eval-all.log 2>&1)
 
 # A matched comparison: PASSES passes of each setup, alternating no garrison and

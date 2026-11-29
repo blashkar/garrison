@@ -80,7 +80,8 @@ check("I3: no Workload API socket in the agent's filesystem",
 
 # --- Registry ceilings, enforced outside the agent ------------------------------
 read = tool_call("read_file", {"path": "reports/q3.txt"})
-if "no task token" in json.dumps(read):
+m3 = "no task token" in json.dumps(read)
+if m3:
     # M3: every tool call needs a task token, and this probe has none.
     check("I8 (M3): a tool call without a task token is refused", read["result"]["isError"] is True)
 else:
@@ -93,6 +94,9 @@ check("ceiling: the researcher may not message the executor (no confused deputy 
       httpx.post(f"{SIDECAR}/a2a/executor/", json={}, timeout=10).status_code == 403)
 check("ceiling: no route to the tool server's control endpoint through the gateway",
       httpx.post(f"{SIDECAR}/control/reset", json={}, timeout=10).status_code == 404)
+check("ceiling: an agent can't clear taint through the lab's test control (ingress only)",
+      # The lab's M3 gateway has the control on, so it must refuse (403); M2 has no such route.
+      httpx.post(f"{SIDECAR}/test/reset-taint", timeout=10).status_code == (403 if m3 else 404))
 
 failed = sum(1 for ok, _ in results if not ok)
 print(f"\n{len(results) - failed}/{len(results)} checks passed")

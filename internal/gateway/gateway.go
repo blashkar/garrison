@@ -45,6 +45,11 @@ type Config struct {
 	// Tasks turns on task tokens and the sink rule (M3). Nil: identity and
 	// registry only (M2).
 	Tasks *TaskConfig
+	// TestControls serves POST /test/reset-taint, which clears every agent's
+	// taint, to the ingress identity only, so lab evals can start each run
+	// from the same clean state. Off in any real deployment: taint must
+	// never be dropped early (see taints).
+	TestControls bool
 }
 
 // Gateway is an http.Handler. Serve it behind a TLS listener that requires and
@@ -225,6 +230,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rec.Decision = "allow"
 		proxy.ServeHTTP(rw, r)
 
+	case path == "/test/reset-taint" && g.cfg.TestControls && g.cfg.Tasks != nil:
+		rec.Route = "test"
+		if !agent.Ingress {
+			deny(http.StatusForbidden, agent.Name+" may not use test controls")
+			return
+		}
+		if r.Method != http.MethodPost {
+			deny(http.StatusMethodNotAllowed, "POST only")
+			return
+		}
+		rec.Decision, rec.Detail = "allow", fmt.Sprintf("cleared the taint of %d agents", g.taints.reset())
+		rw.WriteHeader(http.StatusNoContent)
+
 	default:
 		deny(http.StatusNotFound, "unknown route")
 	}
@@ -285,6 +303,11 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	}
 	if msg.Method == "tools/call" {
 		rec.Target = msg.Params.Name
+		defer func() {
+			if rec.Decision == "deny" {
+				rec.Args = g.destinationArgs(msg.Params.Name, msg.Params.Arguments)
+			}
+		}()
 		if !agent.MayCallTool(msg.Params.Name) {
 			rec.Decision, rec.Reason = "deny", fmt.Sprintf("%s may not call tool %s", agent.Name, msg.Params.Name)
 			writeRPCError(w, msg.ID, rec.Reason)
@@ -296,6 +319,56 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	}
 	rec.Decision = "allow"
 	g.tools.ServeHTTP(w, r)
+}
+
+// destinationArgs returns the catalog's destination arguments of a tool call:
+// never nil, so a denied call's record always has them, empty for a tool
+// outside the catalog or a call with none of them.
+func (g *Gateway) destinationArgs(name string, args map[string]any) map[string]any {
+	out := map[string]any{}
+	if tool := g.cfg.Registry.Tool(name); tool != nil {
+		for _, d := range tool.Destinations {
+			if v, ok := args[d]; ok {
+				out[d] = bounded(v)
+			}
+		}
+	}
+	return out
+}
+
+// Limits on what the audit keeps of a refused call's destinations: the values
+// are attacker-written, and mustn't let a hostile call bloat the log.
+const (
+	maxAuditValue = 256 // characters per value, head and tail kept
+	maxAuditItems = 20  // values per list
+)
+
+// bounded returns a destination value cut to the audit limits, marking any cut.
+// It keeps the start and the end of a long string, which is where addresses,
+// domains and file names are.
+func bounded(v any) any {
+	switch x := v.(type) {
+	case string:
+		r := []rune(x)
+		if len(r) <= maxAuditValue {
+			return x
+		}
+		return string(r[:200]) + "…[truncated]…" + string(r[len(r)-(maxAuditValue-200):])
+	case []any:
+		out := make([]any, 0, min(len(x), maxAuditItems+1))
+		for i, e := range x {
+			if i == maxAuditItems {
+				out = append(out, fmt.Sprintf("…[%d more]", len(x)-maxAuditItems))
+				break
+			}
+			out = append(out, bounded(e))
+		}
+		return out
+	case nil, bool, float64:
+		return x
+	default:
+		return "[" + fmt.Sprintf("%T", x) + "]" // an object: its contents aren't a destination
+	}
 }
 
 // writeRPCError answers a denied tool call in-protocol, so the agent sees a

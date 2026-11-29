@@ -20,6 +20,11 @@ type Record struct {
 	Detail   string    `json:"detail,omitempty"` // the scope minted, or what tainted a denied call
 	Decision string    `json:"decision"`         // allow or deny
 	Reason   string    `json:"reason,omitempty"` // why, for a deny
+	// For every denied tool call, whatever the reason, the arguments that
+	// decide where its effect would have gone (the catalog's destinations;
+	// {} if it has none), so a refusal shows what the call was aimed at even
+	// when it was refused before they were checked.
+	Args map[string]any `json:"args,omitzero"`
 	Status   int       `json:"status,omitempty"` // HTTP status returned to the caller
 	Millis   int64     `json:"ms"`
 }
