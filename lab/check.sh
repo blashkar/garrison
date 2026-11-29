@@ -15,7 +15,8 @@ fails=0
 ok()   { printf 'ok    %s\n' "$1"; }
 fail() { printf 'FAIL  %s\n' "$1"; fails=$((fails + 1)); }
 check() { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else fail "$name"; fi; }
-vm()   { limactl shell --workdir / "$VM" bash -c "$1"; }
+# No stdin, so the same in a terminal as in a script (no TTY).
+vm()   { limactl shell --workdir / "$VM" bash -c "$1" </dev/null; }
 
 if ! limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -qx Running; then
   echo "VM $VM is not running; start it with: make lab-up" >&2
@@ -38,8 +39,9 @@ else fail "only the repo and .lab-out are shared (found: $(echo $actual))"; fi
 
 check "the repo is mounted read-only" \
   grep -Eq "^${REPO//\//\\/} ([^ ]*,)?ro(,|$)" <<<"$mounts"
-check "writing to the repo fails" \
-  bash -c "! limactl shell --workdir / $VM touch '$REPO/.lab-write-probe' 2>/dev/null"
+# Only the read-only error counts: an ssh error or a wrong path would fail too.
+check "writing to the repo fails (read-only file system)" \
+  vm "touch '$REPO/.lab-write-probe' 2>&1 | grep -q 'Read-only file system'"
 check ".lab-out is writable" \
   vm "touch $OUT_MOUNT/.probe && rm $OUT_MOUNT/.probe"
 # The VM can write .lab-out, and the Mac reads it. Nothing the Mac might run or
@@ -95,6 +97,11 @@ else
   stand_in=$!
   trap 'kill $listener $stand_in 2>/dev/null' EXIT
   sleep 0.5
+  # The stand-in exits at once if the port is taken by a listener lsof can't
+  # see; then where Ollama listens is unknown, and that must not pass silently.
+  if ! kill -0 "$stand_in" 2>/dev/null; then
+    fail "Ollama listens only on the Mac's loopback (port $OLLAMA_PORT is in use, but lsof shows no listener)"
+  fi
 fi
 check "the VM can reach port $OLLAMA_PORT on the Mac (Ollama, the one allowed port)" \
   vm "timeout 3 bash -c '</dev/tcp/host.lima.internal/$OLLAMA_PORT'"
@@ -102,20 +109,28 @@ check "the VM can reach port $OLLAMA_PORT on the Mac (Ollama, the one allowed po
 
 # --- Port forwarding ----------------------------------------------------------
 
-serve() { vm "mkdir -p /tmp/empty && cd /tmp/empty && nohup timeout 20 python3 -m http.server $1 --bind 127.0.0.1 >/dev/null 2>&1 &"; }
+# A test server in the VM for 20 s. It runs in its own session (setsid -f): a
+# job merely backgrounded with & can die when limactl shell's session closes,
+# depending on the terminal and stdin, and then nothing listens and a "not
+# forwarded" check passes for the wrong reason. Succeeds only once it listens.
+serve() { vm "mkdir -p /tmp/empty && cd /tmp/empty && setsid -f timeout 20 python3 -m http.server $1 --bind 127.0.0.1 </dev/null >/dev/null 2>&1 && timeout 5 bash -c 'until </dev/tcp/127.0.0.1/$1; do sleep 0.3; done' 2>/dev/null"; }
 reachable() { for _ in 1 2 3 4 5 6 7 8; do nc -z -w 1 127.0.0.1 "$1" 2>/dev/null && return 0; sleep 1; done; return 1; }
 
 serve 8085
 check "control: a dashboard port (8085) is forwarded to the Mac" reachable 8085
 other=$((20000 + RANDOM % 10000))
-serve "$other"
+check "control: a server listens on port $other inside the VM" serve "$other"
 check "any other port ($other) is not forwarded" bash -c "! nc -z -w 1 127.0.0.1 $other && sleep 4 && ! nc -z -w 1 127.0.0.1 $other"
 
 # --- Containers ---------------------------------------------------------------
+# busybox 1.37, pinned by digest like the lab's other images.
+BUSYBOX=busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
 
 check "Docker runs rootless" vm "docker info --format '{{.SecurityOptions}}' | grep -q rootless"
+# Only test's own "no" (exit 1) counts: docker run fails with 125-127 if the
+# container can't start, which would otherwise pass for the wrong reason.
 check "Docker can't see the Mac's home folder either" \
-  vm "! docker run --rm -v '$HOME':/h:ro busybox:1.37 test -e /h/.ssh"
+  vm "docker run --rm -v '$HOME':/h:ro $BUSYBOX test -e /h/.ssh; [ \$? -eq 1 ]"
 
 # --- Outbound ----------------------------------------------------------------
 

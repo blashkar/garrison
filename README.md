@@ -207,7 +207,7 @@ make m3-down
 ```text
 ok    only the repo and .lab-out are shared
 ok    the repo is mounted read-only
-ok    writing to the repo fails
+ok    writing to the repo fails (read-only file system)
 ok    .lab-out is writable
 ok    nothing in .lab-out is executable or a symlink
 ok    the Mac's home folder is not visible
@@ -219,6 +219,7 @@ ok    control: it was the agentlab_hostblock rule that rejected it
 ok    Ollama listens only on the Mac's loopback, not the network
 ok    the VM can reach port 11434 on the Mac (Ollama, the one allowed port)
 ok    control: a dashboard port (8085) is forwarded to the Mac
+ok    control: a server listens on port 28938 inside the VM
 ok    any other port (28938) is not forwarded
 ok    Docker runs rootless
 ok    Docker can't see the Mac's home folder either
