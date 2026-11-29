@@ -17,3 +17,7 @@ package = false
 # this date. Malicious releases are usually caught and pulled within days.
 # Move it forward deliberately when upgrading.
 exclude-newer = "2026-11-13T00:00:00Z"
+# litellm (through google-adk) at a release with the fix for GHSA-7hp6-4w63-5g45.
+# Capped below 1.101: later releases cap filelock below 4 and huggingface-hub
+# below 2, which would downgrade both.
+constraint-dependencies = ["litellm>=1.100.4,<1.101"]
