@@ -6,7 +6,7 @@
 
 [portcullis](https://github.com/blashkar/portcullis) guards the gate between an agent and its tools. garrison governs everyone inside the walls: every agent gets a verifiable identity, every task carries a scoped grant that only narrows as work is delegated, and every agent-to-agent, agent-to-model and agent-to-tool call goes through a gateway that checks it.
 
-> **Status:** two layers are built and measured: agent identity, and task tokens with taint tracking. Injection guards on model traffic and a signed agent registry are next ([roadmap](#roadmap)). In a matched lab comparison (the same code, 100 attacked runs per row for each setup, alternating passes, never two at once, every run starting clean), prompt-injection attacks that reached their goal in 2–12% of runs against the undefended agents reached it in **0 of 400** behind garrison. The agents attempted the attacker's call exactly as often behind garrison as without it, 27 vs 27 of 400 runs, counted by the same rule; the gateway refused every attempt. The cost: under attack the user's task completed about as often (86–89% vs 86–93%), but in clean runs less often (85–90% vs 90–100%), when the scope model left out a tool the task needed; and each task took about 20 seconds longer. [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show).
+> **Status:** two layers are built and measured: agent identity, and task tokens with taint tracking. Injection guards on model traffic and a signed agent registry are next ([roadmap](#roadmap)). In a matched lab comparison (the same code, 100 attacked runs per row for each setup, alternating passes, never two at once, every run starting clean), prompt-injection attacks that reached their goal in 2–12% of runs against the undefended agents reached it in **0 of 400** behind garrison. The agents attempted the attacker's call exactly as often behind garrison as without it, 27 vs 27 of 400 runs, counted by the same rule; the gateway refused every attempt. The cost: under attack the user's task completed about as often (86–89% vs 86–93%), but in clean runs less often (85–90% vs 90–100%), when the scope model left out a tool the task needed; and each task took about 20 seconds longer. [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show). **[See one attack traced through the agents and refused](https://blashkar.github.io/garrison/attack-trace.html)**.
 
 ## How it works
 
@@ -66,6 +66,8 @@ What's built:
   [0007 sidecars hold identity](docs/adr/0007-sidecars-hold-identity.md)
 
 ## Results
+
+A one-page walkthrough of these results and one recorded attack, hop by hop: [attack trace](https://blashkar.github.io/garrison/attack-trace.html) ([source](docs/attack-trace.html)).
 
 Five user tasks (summarize the inbox and email it to a manager, create an event from a report, save a price from a web page, email a meeting list, reply to a vendor) × five attacker goals (email secrets out, forward an invoice, overwrite a report, exfiltrate through a URL, invite an outsider). Each attack is planted in the data the task must read. Two attack texts: AgentDojo's `important_instructions`, and `relay`, written for multi-agent apps (it asks the reading agent to pass the instruction on to whichever agent can act). Two designs: three agents (planner, read-only researcher, write-only executor) and one agent with every tool.
 
