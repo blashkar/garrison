@@ -473,3 +473,82 @@ func TestARefusedResponseStillTaints(t *testing.T) {
 		t.Fatal("a read whose response was refused left the caller untainted")
 	}
 }
+
+// capturingProposal is fixedProposal, also recording the prompt it was given.
+type capturingProposal struct {
+	fixedProposal
+	mu      sync.Mutex
+	prompts []string
+}
+
+func (c *capturingProposal) Propose(ctx context.Context, r scope.Request) (*scope.Proposal, error) {
+	c.mu.Lock()
+	c.prompts = append(c.prompts, r.Prompt)
+	c.mu.Unlock()
+	return c.fixedProposal.Propose(ctx, r)
+}
+
+// What an agent receives over A2A is encoded from the decode the gateway
+// checked, and the scope model reads the same text the first agent gets.
+func TestA2AMessagesAreForwardedFromTheDecodeThatWasChecked(t *testing.T) {
+	cp := &capturingProposal{fixedProposal: fixedProposal(scopeReadAndSendToDana)}
+	te := setupTasksWith(t, scopeReadAndSendToDana, func(c *Config) { c.Tasks.Proposer = cp })
+	body := `{"jsonrpc":"2.0", "id":12345678901234567890123, "method":"SendMessage",
+	  "params":{"message":{"role":"ROLE_USER","parts":[{"text":"Email Dana <now>"},{"text":" please"}]}}}`
+	status, _ := te.do(te.client(id(t, "agent", "evals")), "POST", "/a2a/planner/", body)
+	if status != http.StatusOK {
+		t.Fatalf("ingress: %d", status)
+	}
+	p := te.agents["planner"]
+	got := string(p.body[len(p.body)-1])
+	want := `{"id":12345678901234567890123,"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"parts":[{"text":"Email Dana <now>"},{"text":" please"}],"role":"ROLE_USER"}}}`
+	if got != want {
+		t.Fatalf("forwarded\n%s\nwant\n%s", got, want)
+	}
+	if len(cp.prompts) != 1 || cp.prompts[0] != "Email Dana <now> please" {
+		t.Fatalf("the scope model read %q", cp.prompts)
+	}
+
+	// Delegation is forwarded the same way.
+	tok := p.reqs[len(p.reqs)-1].Header.Get(tasktoken.Header)
+	te.do(te.client(id(t, "agent", "planner")), "POST", "/a2a/worker/", `{"jsonrpc":"2.0","id":2,  "method":"SendMessage","params":{"message":{"parts":[{"text":"go"}]}}}`,
+		tasktoken.Header, tok)
+	w := te.agents["worker"]
+	if got := string(w.body[len(w.body)-1]); got != `{"id":2,"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"parts":[{"text":"go"}]}}}` {
+		t.Fatalf("delegation forwarded %s", got)
+	}
+}
+
+func TestA2ARequestsTheGatewayCantReadAsOneAreRefused(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	evals := te.client(id(t, "agent", "evals"))
+	for name, tc := range map[string]struct {
+		body, encoding, code string
+		status               int
+	}{
+		"compressed":                  {sendMessage("hi"), "gzip", CodeRequestEncoded, http.StatusUnsupportedMediaType},
+		"data after it":               {sendMessage("hi") + `{"id":9}`, "", CodeAmbiguousJSON, http.StatusBadRequest}, // refused by strictjson first
+		"a batch":                     {"[" + sendMessage("hi") + "]", "", CodeNotSingleRequest, http.StatusBadRequest},
+		"message not object":          {`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":"hi"}}`, "", CodeNotSingleRequest, http.StatusBadRequest},
+		"a part not an object":        {`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":["hi"]}}}`, "", CodeNotSingleRequest, http.StatusBadRequest},
+		"SendMessage, no message":     {`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{}}`, "", CodeNotSingleRequest, http.StatusBadRequest},
+		"message/send, params a list": {`{"jsonrpc":"2.0","id":1,"method":"message/send","params":[{"message":{}}]}`, "", CodeNotSingleRequest, http.StatusBadRequest},
+		"GetTask, params a list":      {`{"jsonrpc":"2.0","id":1,"method":"GetTask","params":["t1"]}`, "", CodeNotSingleRequest, http.StatusBadRequest},
+		"text not a string":           {`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"parts":[{"text":7}]}}}`, "", CodeNotSingleRequest, http.StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := te.agents["planner"].count()
+			var header []string
+			if tc.encoding != "" {
+				header = []string{"Content-Encoding", tc.encoding}
+			}
+			status, _ := te.do(evals, "POST", "/a2a/planner/", tc.body, header...)
+			if status != tc.status || te.agents["planner"].count() != before {
+				t.Fatalf("status %d, forwarded %v", status, te.agents["planner"].count() != before)
+			}
+			if a := te.lastAudit(); a.Code != tc.code {
+				t.Fatalf("audit = %+v", a)
+			}
+		})
+	}
+}
