@@ -20,10 +20,18 @@ import (
 
 // Check returns an error if data is not exactly one JSON value whose objects
 // all have keys that are distinct even under case folding.
-func Check(data []byte) error {
+func Check(data []byte) error { return check(data, true) }
+
+// CheckDuplicates is Check without the folding rule: keys need only be
+// distinct exactly. It's for JSON read only into generic maps, never into
+// structs, where "ID" and "id" stay two keys for every reader; exact
+// duplicates, trailing data and deep nesting are still refused.
+func CheckDuplicates(data []byte) error { return check(data, false) }
+
+func check(data []byte, fold bool) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	if err := walk(dec, 0); err != nil {
+	if err := walk(dec, 0, fold); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -34,7 +42,7 @@ func Check(data []byte) error {
 
 const maxDepth = 64
 
-func walk(dec *json.Decoder, depth int) error {
+func walk(dec *json.Decoder, depth int, fold bool) error {
 	if depth > maxDepth {
 		return errors.New("strictjson: nested too deeply")
 	}
@@ -52,12 +60,12 @@ func walk(dec *json.Decoder, depth int) error {
 			}
 			key := k.(string)
 			for _, prev := range keys {
-				if strings.EqualFold(prev, key) { // the folding encoding/json uses for field names
+				if prev == key || fold && strings.EqualFold(prev, key) { // the folding encoding/json uses for field names
 					return fmt.Errorf("strictjson: keys %q and %q are ambiguous", prev, key)
 				}
 			}
 			keys = append(keys, key)
-			if err := walk(dec, depth+1); err != nil {
+			if err := walk(dec, depth+1, fold); err != nil {
 				return err
 			}
 		}
@@ -65,7 +73,7 @@ func walk(dec *json.Decoder, depth int) error {
 		return err
 	case json.Delim('['):
 		for dec.More() {
-			if err := walk(dec, depth+1); err != nil {
+			if err := walk(dec, depth+1, fold); err != nil {
 				return err
 			}
 		}

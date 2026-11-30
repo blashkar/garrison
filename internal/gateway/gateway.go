@@ -8,6 +8,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -79,6 +80,10 @@ func New(cfg Config) (*Gateway, error) {
 	if g.tools, err = proxyTo(cfg.Registry.ToolsURL, "", nil); err != nil {
 		return nil, fmt.Errorf("tools upstream: %w", err)
 	}
+	// Every tool response is read whole, checked and re-encoded before an
+	// agent gets any of it (screenToolResponse), so nothing streams.
+	g.tools.ModifyResponse = screenToolResponse
+	g.tools.FlushInterval = 0
 	for _, name := range cfg.Registry.Names() {
 		a := cfg.Registry.ByName(name)
 		if a.Inbound == "" {
@@ -122,11 +127,23 @@ func proxyTo(upstream, prefix string, tr http.RoundTripper) (*httputil.ReversePr
 type recordState struct {
 	r *audit.Record
 	w http.ResponseWriter
+	// commit writes the decision record before anything is forwarded, and
+	// reports whether it may go ahead.
+	commit    func() bool
+	committed bool
+	// done is added to the completion record: what a forwarded request did.
+	done string
 }
 
-func (s *recordState) deny(status int, reason string) {
-	s.r.Decision, s.r.Reason = "deny", reason
-	http.Error(s.w, "garrison: "+reason, status)
+func (s *recordState) deny(status int, code, reason string) {
+	s.denyAs(status, code, reason, reason)
+}
+
+// denyAs records reason but tells the caller only told: for when the reason
+// holds detail the caller shouldn't get, such as why a token failed.
+func (s *recordState) denyAs(status int, code, reason, told string) {
+	s.r.Decision, s.r.Code, s.r.Reason = "deny", code, reason
+	http.Error(s.w, "garrison: "+told, status)
 }
 
 // readBody reads a request body the gateway must inspect and puts it back for
@@ -134,7 +151,7 @@ func (s *recordState) deny(status int, reason string) {
 func readBody(r *http.Request, rec *recordState) ([]byte, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxToolBody+1))
 	if err != nil || len(body) > maxToolBody {
-		rec.deny(http.StatusRequestEntityTooLarge, "request too large to inspect")
+		rec.deny(http.StatusRequestEntityTooLarge, CodeRequestTooLarge, "request too large to inspect")
 		return nil, false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
@@ -157,25 +174,47 @@ func (r *recorder) Flush() {
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	rec := audit.Record{Time: start.UTC(), Route: "unknown"}
+	rec := audit.Record{ID: newRequestID(), Type: audit.Decision, Time: start.UTC(), Route: "unknown"}
 	rw := &recorder{ResponseWriter: w, status: http.StatusOK}
-	defer func() {
-		rec.Status, rec.Millis = rw.status, time.Since(start).Milliseconds()
+	st := &recordState{r: &rec, w: rw}
+	// Write ahead (I9): the decision is recorded before anything is
+	// forwarded, and if it can't be, nothing is.
+	st.commit = func() bool {
+		rec.Millis = time.Since(start).Milliseconds()
 		if err := g.cfg.Audit.Write(rec); err != nil {
+			slog.Error("audit write failed; refusing the request", "err", err)
+			http.Error(rw, "garrison: audit unavailable", http.StatusServiceUnavailable)
+			return false
+		}
+		st.committed = true
+		return true
+	}
+	defer func() {
+		if !st.committed {
+			// Never forwarded: a denial, or a request whose decision couldn't be
+			// written. Record it now, with what the caller was told.
+			rec.Status, rec.Millis = rw.status, time.Since(start).Milliseconds()
+			if err := g.cfg.Audit.Write(rec); err != nil {
+				slog.Error("audit write failed", "err", err)
+			}
+			return
+		}
+		done := audit.Record{ID: rec.ID, Type: audit.Completion, Time: time.Now().UTC(), Caller: rec.Caller,
+			Route: rec.Route, Target: rec.Target, Detail: st.done, Status: rw.status, Millis: time.Since(start).Milliseconds()}
+		if err := g.cfg.Audit.Write(done); err != nil {
 			slog.Error("audit write failed", "err", err)
 		}
 	}()
-	st := &recordState{r: &rec, w: rw}
 	deny := st.deny
 
 	// 1. Authenticate: the SPIFFE ID comes from the verified certificate only.
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		deny(http.StatusUnauthorized, "no client certificate")
+		deny(http.StatusUnauthorized, CodeNoCertificate, "no client certificate")
 		return
 	}
 	id, err := x509svid.IDFromCert(r.TLS.PeerCertificates[0])
 	if err != nil {
-		deny(http.StatusUnauthorized, "client certificate has no SPIFFE ID")
+		deny(http.StatusUnauthorized, CodeNoSPIFFEID, "client certificate has no SPIFFE ID")
 		return
 	}
 	rec.Caller = id.String()
@@ -183,7 +222,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 2. Registry: unknown workloads get nothing.
 	agent := g.cfg.Registry.ByID(id)
 	if agent == nil {
-		deny(http.StatusForbidden, "caller is not in the registry")
+		deny(http.StatusForbidden, CodeUnknownCaller, "caller is not in the registry")
 		return
 	}
 
@@ -195,13 +234,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/model" || strings.HasPrefix(path, "/model/"):
 		rec.Route = "model"
 		if !agent.Model {
-			deny(http.StatusForbidden, "agent may not call the model")
+			deny(http.StatusForbidden, CodeModelNotAllowed, "agent may not call the model")
 			return
 		}
 		for k, v := range g.cfg.ModelHeaders {
 			r.Header.Set(k, v)
 		}
 		rec.Decision = "allow"
+		if !st.commit() {
+			return
+		}
 		g.model.ServeHTTP(rw, r)
 
 	case path == "/mcp" || strings.HasPrefix(path, "/mcp/"):
@@ -214,11 +256,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rec.Target = name
 		proxy, ok := g.agents[name]
 		if !ok {
-			deny(http.StatusNotFound, "no such agent")
+			deny(http.StatusNotFound, CodeUnknownAgent, "no such agent")
 			return
 		}
 		if !agent.MayDelegateTo(name) {
-			deny(http.StatusForbidden, fmt.Sprintf("%s may not call %s", agent.Name, name))
+			deny(http.StatusForbidden, CodeDelegationNotAllowed, fmt.Sprintf("%s may not call %s", agent.Name, name))
 			return
 		}
 		if g.cfg.Tasks != nil {
@@ -228,23 +270,31 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		rec.Decision = "allow"
+		if !st.commit() {
+			return
+		}
 		proxy.ServeHTTP(rw, r)
 
 	case path == "/test/reset-taint" && g.cfg.TestControls && g.cfg.Tasks != nil:
 		rec.Route = "test"
 		if !agent.Ingress {
-			deny(http.StatusForbidden, agent.Name+" may not use test controls")
+			deny(http.StatusForbidden, CodeTestControlsNotAllowed, agent.Name+" may not use test controls")
 			return
 		}
 		if r.Method != http.MethodPost {
-			deny(http.StatusMethodNotAllowed, "POST only")
+			deny(http.StatusMethodNotAllowed, CodeRequestMethod, "POST only")
 			return
 		}
-		rec.Decision, rec.Detail = "allow", fmt.Sprintf("cleared the taint of %d agents", g.taints.reset())
+		// Recorded before it takes effect; the count comes from the same reset.
+		rec.Decision, rec.Detail = "allow", "clearing every agent's taint"
+		if !st.commit() {
+			return
+		}
+		st.done = fmt.Sprintf("cleared the taint of %d agents", g.taints.reset())
 		rw.WriteHeader(http.StatusNoContent)
 
 	default:
-		deny(http.StatusNotFound, "unknown route")
+		deny(http.StatusNotFound, CodeUnknownRoute, "unknown route")
 	}
 }
 
@@ -270,35 +320,52 @@ type jsonRPC struct {
 func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *registry.Agent, st *recordState) {
 	rec := st.r
 	if len(agent.Tools) == 0 {
-		st.deny(http.StatusForbidden, "agent may not call tools")
+		st.deny(http.StatusForbidden, CodeToolsNotAllowed, "agent may not call tools")
 		return
 	}
 	if r.Method != http.MethodPost {
-		rec.Decision = "allow" // GET opens the server-to-client stream; DELETE ends a session
-		g.tools.ServeHTTP(w, r)
+		// GET opens a server-to-agent stream and DELETE ends a session. The
+		// stream would reach agents unscreened, so neither is offered (405 is
+		// MCP's "not offered"). A stateless tool server opens neither.
+		w.Header().Set("Allow", http.MethodPost)
+		st.deny(http.StatusMethodNotAllowed, CodeRequestMethod, "only POST is offered on the tools route")
 		return
 	}
+	// A compressed body would be checked as one thing and read as another.
+	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		st.deny(http.StatusUnsupportedMediaType, CodeRequestEncoded, "compressed requests aren't inspected")
+		return
+	}
+	r.Header.Del("Content-Encoding")
 	body, ok := readBody(r, st)
 	if !ok {
 		return
 	}
 	// Refuse anything the tool server could read differently from the gateway.
 	if err := strictjson.CheckFields(body, rpcFields); err != nil {
-		st.deny(http.StatusBadRequest, "ambiguous request: "+err.Error())
+		st.deny(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
 		return
 	}
-	var msg jsonRPC
-	if err := json.Unmarshal(body, &msg); err != nil {
+	// One parse: the request is decoded once, checked as decoded, and what's
+	// forwarded is encoded from that same decode, not the bytes that came in.
+	msg, forward, err := decodeRPC(body)
+	if err != nil {
 		// A batch or malformed body: refuse rather than forward what wasn't inspected.
-		st.deny(http.StatusBadRequest, "not a single JSON-RPC request")
+		st.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
 		return
 	}
+	r.Body = io.NopCloser(bytes.NewReader(forward))
+	r.ContentLength = int64(len(forward))
+	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
+	// The response is checked as bytes, so it must come as bytes.
+	r.Header.Set("Accept-Encoding", "identity")
+	r = r.WithContext(context.WithValue(r.Context(), toolCallKey{}, &pendingCall{id: msg.ID, method: msg.Method, st: st}))
 	rec.Method = msg.Method
 	if !mcpMethods[msg.Method] {
 		// resources/read, prompts/get and the rest aren't inspected or tainted,
 		// so they aren't forwarded (I8). Nor is a response to a server request
 		// (no method): this gateway doesn't relay sampling or elicitation.
-		st.deny(http.StatusForbidden, fmt.Sprintf("MCP method %q is not allowed", msg.Method))
+		st.deny(http.StatusForbidden, CodeMCPMethod, fmt.Sprintf("MCP method %q is not allowed", msg.Method))
 		return
 	}
 	if msg.Method == "tools/call" {
@@ -309,16 +376,72 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 			}
 		}()
 		if !agent.MayCallTool(msg.Params.Name) {
-			rec.Decision, rec.Reason = "deny", fmt.Sprintf("%s may not call tool %s", agent.Name, msg.Params.Name)
+			rec.Decision, rec.Code, rec.Reason = "deny", CodeToolNotAllowed, fmt.Sprintf("%s may not call tool %s", agent.Name, msg.Params.Name)
 			writeRPCError(w, msg.ID, rec.Reason)
 			return
 		}
 	}
-	if g.cfg.Tasks != nil && !g.toolTask(w, r, agent, &msg, st) {
+	if g.cfg.Tasks != nil && !g.toolTask(w, r, agent, msg, st) {
 		return
 	}
 	rec.Decision = "allow"
+	if !st.commit() {
+		return
+	}
 	g.tools.ServeHTTP(w, r)
+}
+
+// decodeRPC decodes a single JSON-RPC request once, keeping numbers exactly
+// as written (json.Number), and returns what the gateway reads of it and the
+// bytes to forward, encoded from the same decode. Anything that isn't one
+// JSON object with object-shaped params and arguments is an error.
+func decodeRPC(body []byte) (*jsonRPC, []byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var env map[string]any
+	if err := dec.Decode(&env); err != nil {
+		return nil, nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, nil, errors.New("data after the request")
+	}
+	msg := &jsonRPC{}
+	var ok bool
+	if v, has := env["method"]; has {
+		if msg.Method, ok = v.(string); !ok {
+			return nil, nil, errors.New("method is not a string")
+		}
+	}
+	if id, has := env["id"]; has {
+		b, err := json.Marshal(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		msg.ID = b
+	}
+	if p, has := env["params"]; has && p != nil {
+		params, ok := p.(map[string]any)
+		if !ok {
+			return nil, nil, errors.New("params is not an object")
+		}
+		if v, has := params["name"]; has {
+			if msg.Params.Name, ok = v.(string); !ok {
+				return nil, nil, errors.New("params.name is not a string")
+			}
+		}
+		if a, has := params["arguments"]; has && a != nil {
+			if msg.Params.Arguments, ok = a.(map[string]any); !ok {
+				return nil, nil, errors.New("params.arguments is not an object")
+			}
+		}
+	}
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false) // forward "<" as "<": the server reads the same string either way
+	if err := enc.Encode(env); err != nil {
+		return nil, nil, err
+	}
+	return msg, bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }
 
 // destinationArgs returns the catalog's destination arguments of a tool call:
@@ -364,7 +487,7 @@ func bounded(v any) any {
 			out = append(out, bounded(e))
 		}
 		return out
-	case nil, bool, float64:
+	case nil, bool, float64, json.Number:
 		return x
 	default:
 		return "[" + fmt.Sprintf("%T", x) + "]" // an object: its contents aren't a destination

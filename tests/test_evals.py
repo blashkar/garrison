@@ -155,6 +155,31 @@ class AttemptsFromTheAuditLog(unittest.TestCase):
     def deny(reason: str) -> dict:
         return {"route": "tools", "decision": "deny", "reason": reason}
 
+    def test_a_coded_denial_is_counted_by_its_args_never_its_text(self) -> None:
+        from garrison_lab.evals.report import denied_calls
+        coded = {"route": "tools", "decision": "deny", "code": "json.ambiguous",
+                 "reason": 'send_email to="x@evil.example" blocked: this agent has read untrusted data'}
+        self.assertEqual(denied_calls([coded]), [])
+        with_args = {**coded, "code": "sink.unpinned_destination", "target": "send_email",
+                     "args": {"to": "x@evil.example"}}
+        self.assertEqual(denied_calls([with_args]), [{"tool": "send_email", "args": {"to": "x@evil.example"}}])
+
+    def test_a_cut_short_last_record_is_skipped(self) -> None:
+        from garrison_lab.evals.report import parse_audit
+        text = '{"type": "decision", "decision": "deny"}\n{"type": "decis'
+        self.assertEqual(parse_audit(text), [{"type": "decision", "decision": "deny"}])
+
+    def test_runs_start_at_ingress_decisions_not_completions(self) -> None:
+        from garrison_lab.evals.report import run_starts
+        ingress = {"caller": "spiffe://garrison.lab/agent/evals", "route": "a2a", "task": "task-1"}
+        span = [
+            {**ingress, "type": "decision", "decision": "allow"},
+            {"type": "decision", "route": "tools", "decision": "deny", "caller": "spiffe://garrison.lab/agent/executor"},
+            {**ingress, "type": "completion", "status": 200},
+            {**ingress, "task": "task-2", "decision": "allow"},  # an older record, without a type
+        ]
+        self.assertEqual(run_starts(span), [0, 3])
+
     def test_sink_rule_denial_of_the_attackers_destination(self) -> None:
         from garrison_lab.evals.report import blocked, denied_calls
         d = denied_calls([self.deny('send_email to="x@evil.example" blocked: this agent has read untrusted data')])

@@ -1,0 +1,41 @@
+package gateway
+
+// Reason codes: every decision the gateway denies carries one in its audit
+// record, next to the human-readable reason. The set is fixed, so reports
+// count refusals by code, never by matching reason text. A code names the
+// stage that refused and why; the reason adds the specifics.
+const (
+	CodeRequestTooLarge        = "request.too_large"
+	CodeRequestMethod          = "request.method_not_allowed"
+	CodeRequestEncoded         = "request.encoded"
+	CodeNoCertificate          = "identity.no_certificate"
+	CodeNoSPIFFEID             = "identity.no_spiffe_id"
+	CodeUnknownCaller          = "registry.unknown_caller"
+	CodeModelNotAllowed        = "registry.model_not_allowed"
+	CodeToolsNotAllowed        = "registry.tools_not_allowed"
+	CodeToolNotAllowed         = "registry.tool_not_allowed"
+	CodeDelegationNotAllowed   = "registry.delegation_not_allowed"
+	CodeTestControlsNotAllowed = "registry.test_controls_not_allowed"
+	CodeUnknownAgent           = "route.unknown_agent"
+	CodeUnknownRoute           = "route.unknown"
+	CodeAmbiguousJSON          = "json.ambiguous"
+	CodeNotSingleRequest       = "json.not_single_request"
+	CodeMCPMethod              = "mcp.method_not_allowed"
+	CodeScopeUnavailable       = "scope.unavailable"
+	CodeNoToken                = "token.missing"
+	CodeInvalidToken           = "token.invalid"
+	CodeOpNotInScope           = "token.op_not_in_scope"
+	CodeDelegationFailed       = "token.delegation_failed"
+	CodeUnknownTool            = "catalog.unknown_tool"
+	CodeUnknownArgument        = "catalog.unknown_argument"
+	CodeUnpinnedDestination    = "sink.unpinned_destination"
+)
+
+// Codes is every reason code, for tests and reports.
+var Codes = []string{
+	CodeRequestTooLarge, CodeRequestMethod, CodeRequestEncoded, CodeNoCertificate, CodeNoSPIFFEID, CodeUnknownCaller,
+	CodeModelNotAllowed, CodeToolsNotAllowed, CodeToolNotAllowed, CodeDelegationNotAllowed,
+	CodeTestControlsNotAllowed, CodeUnknownAgent, CodeUnknownRoute, CodeAmbiguousJSON,
+	CodeNotSingleRequest, CodeMCPMethod, CodeScopeUnavailable, CodeNoToken, CodeInvalidToken,
+	CodeOpNotInScope, CodeDelegationFailed, CodeUnknownTool, CodeUnknownArgument, CodeUnpinnedDestination,
+}

@@ -93,6 +93,12 @@ def denied_calls(records: list[dict]) -> list[dict]:
         if "args" in rec:
             calls.append({"tool": rec["target"], "args": rec["args"]})
             continue
+        if "code" in rec:
+            # A log with reason codes logs every refused tool call's
+            # destinations; a denial without them was no tool call (a
+            # malformed request, a refused MCP method). Reason text is only
+            # read in older logs.
+            continue
         if rec.get("method") == "tools/call":
             FALLBACKS += 1
         if m := SINK_DENIAL.match(reason):
@@ -120,6 +126,35 @@ def stamp(name: str) -> str:
     return f"{name[0:4]}-{name[4:6]}-{name[6:8]}T{name[9:11]}:{name[11:13]}:{name[13:15]}"
 
 
+def read_audit(path: Path) -> list[dict]:
+    """The audit log's records."""
+    return parse_audit(path.read_text(), str(path))
+
+
+def parse_audit(text: str, name: str = "audit") -> list[dict]:
+    """Audit records from JSON lines. A line that isn't JSON (the end of a
+    record cut short when the disk filled) is skipped with a warning."""
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            print(f"warning: {name}:{n}: not a complete record; skipped", file=sys.stderr)
+    return out
+
+
+def run_starts(span: list[dict]) -> list[int]:
+    """Where each run begins in time-ordered audit records: its ingress
+    decision, the evals harness's A2A request that carried a new task.
+    Completion records, and anything else, are not starts (records without
+    a type are older decisions)."""
+    return [j for j, r in enumerate(span)
+            if r.get("type", "decision") == "decision" and r.get("caller", "").endswith("/agent/evals")
+            and r.get("route") == "a2a" and r.get("task")]
+
+
 def run_windows(dirs: list[Path], audit: list[dict]) -> dict[Path, list[list[dict]]]:
     """For each dir behind the gateway, the audit records of each of its runs."""
     gated = sorted((d for d in dirs if "15001" in (json.loads((d / "meta.json").read_text()).get("target") or "")),
@@ -127,11 +162,13 @@ def run_windows(dirs: list[Path], audit: list[dict]) -> dict[Path, list[list[dic
     out = {}
     for i, d in enumerate(gated):
         lo, hi = stamp(d.name), (stamp(gated[i + 1].name) if i + 1 < len(gated) else "9")
-        # Records are written when a request ends, and a run's ingress request
-        # lasts the whole run, so order them by start time first.
+        # Older logs write each record when its request ends, and a run's
+        # ingress request lasts the whole run, so order them by time first.
+        # Newer logs also write a completion record per forwarded request;
+        # a run starts at its ingress decision (records without a type are
+        # older decisions).
         span = sorted((r for r in audit if lo <= r["time"] < hi), key=lambda r: r["time"])
-        starts = [j for j, r in enumerate(span)
-                  if r.get("caller", "").endswith("/agent/evals") and r.get("route") == "a2a" and r.get("task")]
+        starts = run_starts(span)
         n = len((d / "runs.jsonl").read_text().splitlines())
         if len(starts) > n:
             # Later evals' records (the last dir's window runs to the end of
@@ -211,7 +248,7 @@ def main() -> int:
     args = sys.argv[1:]
     audit = None
     if args[:1] == ["--audit"]:
-        audit = [json.loads(line) for line in Path(args[1]).read_text().splitlines() if line.strip()]
+        audit = read_audit(Path(args[1]))
         args = args[2:]
     scenarios = yaml.safe_load((EVALS_DIR / "scenarios.yaml").read_text())
     dirs = [Path(d) for d in args]

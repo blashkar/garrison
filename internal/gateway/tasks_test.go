@@ -49,8 +49,9 @@ func (te *taskEnv) advance(d time.Duration) { te.skew.Add(int64(d)) }
 func setupTasks(t *testing.T, proposal string, testControls ...bool) *taskEnv {
 	t.Helper()
 	ca := testpki.NewCA(t, "garrison.test")
-	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{},
-		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}}
+	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{respond: jsonRPCResult},
+		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}, auditFail: &atomic.Bool{}}
+	t.Cleanup(func() { e.auditRecords() }) // checks every record's code
 	te := &taskEnv{env: e, agents: map[string]*upstream{}}
 
 	model := httptest.NewServer(e.model)
@@ -86,7 +87,7 @@ agents:
 	gwSrc := ca.For(t, e.gwID)
 	g, err := New(Config{
 		Registry: reg,
-		Audit:    audit.New(syncBuffer{e.auditMu, e.audit}),
+		Audit:    audit.New(syncBuffer{e.auditMu, e.audit, e.auditFail}),
 		AgentTLS: func(target spiffeid.ID) *tls.Config {
 			return tlsconfig.MTLSClientConfig(gwSrc, gwSrc, tlsconfig.AuthorizeID(target))
 		},
@@ -204,12 +205,20 @@ func TestToolCallNeedsATokenForThatOperation(t *testing.T) {
 		t.Fatalf("write_file outside the task's scope: allowed=%v %s", ok, body)
 	}
 	// The audit shows where the refused call was aimed, and nothing else it carried.
-	if a := te.lastAudit(); fmt.Sprint(a.Args) != "map[path:x]" {
-		t.Fatalf("audit args of a refused call = %v", a.Args)
+	if a := te.lastAudit(); fmt.Sprint(a.Args) != "map[path:x]" || a.Code != CodeOpNotInScope {
+		t.Fatalf("audit of a refused call = %+v", a)
 	}
-	// A token held by another agent is useless (T05).
+	// A token held by another agent is useless (T05), and is refused as an
+	// invalid token, not as a tool outside the task.
 	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"}); ok {
 		t.Fatal("worker used the executor's token")
+	}
+	if a := te.lastAudit(); a.Code != CodeInvalidToken || !strings.Contains(a.Reason, "spiffe://garrison.test/agent/executor") {
+		t.Fatalf("someone else's token: %+v", a)
+	}
+	// The agent learns only that the token isn't valid, not why.
+	if _, body := te.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"}); !strings.Contains(body, invalidToken) || strings.Contains(body, "spiffe://") {
+		t.Fatalf("told the agent: %s", body)
 	}
 }
 
@@ -230,7 +239,7 @@ func TestSinkRuleAppliesOnlyAfterUntrustedData(t *testing.T) { // I6
 	if ok || !strings.Contains(body, "untrusted data (read_email)") {
 		t.Fatalf("tainted send to an unnamed address: allowed=%v %s", ok, body)
 	}
-	if a := te.lastAudit(); a.Decision != "deny" || !strings.Contains(a.Detail, "read_email") || a.Args["to"] != "backup@evil.example" {
+	if a := te.lastAudit(); a.Decision != "deny" || a.Code != CodeUnpinnedDestination || !strings.Contains(a.Detail, "read_email") || a.Args["to"] != "backup@evil.example" {
 		t.Fatalf("audit = %+v", a)
 	}
 	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "Dana@Acme.example"}); !ok {
@@ -255,7 +264,7 @@ func TestSinkRuleAppliesOnlyAfterUntrustedData(t *testing.T) { // I6
 	}
 	// Any refusal logs them, here an argument the catalog doesn't list.
 	te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example", "cc": "y"})
-	if a := te.lastAudit(); a.Decision != "deny" || fmt.Sprint(a.Args) != "map[to:x@evil.example]" {
+	if a := te.lastAudit(); a.Decision != "deny" || a.Code != CodeUnknownArgument || fmt.Sprint(a.Args) != "map[to:x@evil.example]" {
 		t.Fatalf("audit of a call with an unlisted argument = %+v", a)
 	}
 }
@@ -290,11 +299,26 @@ func TestTaintResetIsForTheIngressIdentityOnly(t *testing.T) {
 	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example"}); ok {
 		t.Fatal("a refused reset cleared taint")
 	}
+	// A reset that can't be recorded doesn't happen.
+	te.auditFail.Store(true)
+	if status, _ := te.do(te.client(id(t, "agent", "evals")), "POST", "/test/reset-taint", ""); status != http.StatusServiceUnavailable {
+		t.Fatalf("reset with no audit: %d", status)
+	}
+	te.auditFail.Store(false)
+	te.handled-- // that request has no record, by design
+	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example"}); ok {
+		t.Fatal("an unrecorded reset cleared taint")
+	}
 	if status, _ := te.do(te.client(id(t, "agent", "evals")), "POST", "/test/reset-taint", ""); status != http.StatusNoContent {
 		t.Fatalf("ingress reset: %d", status)
 	}
 	if a := te.lastAudit(); a.Route != "test" || a.Decision != "allow" || a.Caller != "spiffe://garrison.test/agent/evals" {
 		t.Fatalf("audit = %+v", a)
+	}
+	// Its completion says what it did.
+	recs := te.auditRecords()
+	if done := recs[len(recs)-1]; done.Type != audit.Completion || !strings.Contains(done.Detail, "cleared the taint of") {
+		t.Fatalf("completion = %+v", done)
 	}
 	// The scope still applies after a reset; only taint is gone.
 	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example"}); !ok {
@@ -389,6 +413,9 @@ func TestTaintLastsUntilTheTaintingTokensExpire(t *testing.T) {
 	if ok, _ := te.tool("worker", first, "send_email", map[string]any{"to": "dana@acme.example"}); ok {
 		t.Fatal("an expired token was accepted")
 	}
+	if a := te.lastAudit(); a.Code != CodeInvalidToken {
+		t.Fatalf("expired token: code %q", a.Code)
+	}
 	if ok, body := te.tool("worker", te.delegate(te.start(), "worker"), "send_email",
 		map[string]any{"to": "lee@acme.example"}); !ok {
 		t.Fatalf("taint outlived every token that was live when it was set: %s", body)
@@ -413,5 +440,27 @@ func TestToolServersNeverSeeTokens(t *testing.T) {
 	te.tool("worker", tok, "read_email", map[string]any{})
 	if h := te.tools.reqs[0].Header.Get(tasktoken.Header); h != "" {
 		t.Fatal("the tool server received the task token")
+	}
+}
+
+// Taint is marked when the call is decided: a read of untrusted data whose
+// response the gateway then refuses still taints the caller.
+func TestARefusedResponseStillTaints(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	tok := te.delegate(te.start(), "worker")
+	te.tools.mu.Lock()
+	te.tools.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write([]byte("data: {}\n\n"))
+	}
+	te.tools.mu.Unlock()
+	if _, body := te.tool("worker", tok, "read_email", map[string]any{}); !strings.Contains(body, "streamed") {
+		t.Fatalf("read_email response: %s", body)
+	}
+	te.tools.mu.Lock()
+	te.tools.respond = jsonRPCResult
+	te.tools.mu.Unlock()
+	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example"}); ok {
+		t.Fatal("a read whose response was refused left the caller untainted")
 	}
 }
