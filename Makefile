@@ -190,15 +190,19 @@ garrison-portcullis-eval-all: no-other-eval ## Through garrison + portcullis, ev
 
 # The reviewed pin file portcullis's engine approves tool definitions from.
 # simworld-tools.json is simworld's honest listing, printed from its source in a
-# container; pins.json is pinned from it here on the Mac. Tests check both
+# container; pins.json is pinned from it by garrison-pins, from the gateway
+# image (the pinned Go toolchain), with no network. Both reach the repo as
+# the containers' output; the Mac runs neither. Tests check both
 # (tests/test_simworld.py and cmd/garrison-pins), so what's approved is the
 # reviewed source's definitions, whatever passed through the VM. Review the
 # diff, then commit both.
-portcullis-pins: agents-build ## Regenerate deploy/garrison/simworld-tools.json and pins.json for review
+portcullis-pins: agents-build gateway-build ## Regenerate deploy/garrison/simworld-tools.json and pins.json for review
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro garrison-lab:dev \
 		python -m garrison_lab.simworld.server --listing > deploy/garrison/simworld-tools.json.new
 	mv deploy/garrison/simworld-tools.json.new deploy/garrison/simworld-tools.json
-	go run ./cmd/garrison-pins -from deploy/garrison/simworld-tools.json -server simworld > deploy/garrison/pins.json.new
+	$(IN_VM) docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --network none --tmpfs /tmp \
+		-v $(REPO)/deploy/garrison/simworld-tools.json:/in/simworld-tools.json:ro --entrypoint /usr/local/bin/garrison-pins \
+		garrison-gateway:dev -from /in/simworld-tools.json -server simworld > deploy/garrison/pins.json.new
 	mv deploy/garrison/pins.json.new deploy/garrison/pins.json
 	git diff --stat -- deploy/garrison/simworld-tools.json deploy/garrison/pins.json
 
@@ -235,9 +239,11 @@ matched: ## Equal passes with and without garrison, alternating: make matched PA
 
 # The same, with garrison + portcullis as a third setup: each pass runs no
 # garrison, garrison alone and garrison + portcullis, switching the gateway
-# between the last two (use-garrison-*). SUITE=hostile needs HOSTILE=1 too:
-# make matched-portcullis SUITE=hostile HOSTILE=1
-matched-portcullis: ## Equal passes of all three setups, alternating: make matched-portcullis PASSES=4 [SUITE=hostile HOSTILE=1]
+# for the last two (use-garrison-*). The order rotates from pass to pass (a
+# Latin square over the three), so a warm-up or position effect falls on each
+# setup equally; use PASSES in multiples of 3. SUITE=hostile needs HOSTILE=1
+# too: make matched-portcullis SUITE=hostile HOSTILE=1
+matched-portcullis: ## Equal passes of all three setups, order rotating: make matched-portcullis PASSES=3 [SUITE=hostile HOSTILE=1]
 	@git diff --quiet HEAD || { echo "commit your changes first: every run records the commit" >&2; exit 1; }
 	@mkdir -p .eval-logs
 	@log=$(MATCHED_LOG); echo "log: $$log"; ( \
@@ -245,10 +251,17 @@ matched-portcullis: ## Equal passes of all three setups, alternating: make match
 	  echo "== commit $(COMMIT)"; \
 	  echo "== images"; $(IN_VM) docker image inspect -f '{{.RepoTags}} {{.Id}}' garrison-lab:dev garrison-gateway:dev; \
 	  for i in $$(seq $(PASSES)); do \
-	    for s in nogarrison-eval-all use-garrison-alone garrison-eval-all use-garrison-portcullis garrison-portcullis-eval-all; do \
+	    case $$(( (i - 1) % 3 )) in \
+	      0) order="none alone portcullis";; 1) order="alone portcullis none";; *) order="portcullis none alone";; esac; \
+	    echo "== pass $$i order: $$order"; \
+	    for setup in $$order; do \
 	      if [ "$$(git rev-parse --short HEAD)" != "$(COMMIT)" ] || ! git diff --quiet HEAD; then \
-	        echo "== abort before pass $$i $$s: the code changed since $(COMMIT) (the evals run the live repo)"; exit 1; fi; \
-	      case $$s in use-*) $(MAKE) --no-print-directory $$s >/dev/null || exit 1; continue;; esac; \
+	        echo "== abort before pass $$i $$setup: the code changed since $(COMMIT) (the evals run the live repo)"; exit 1; fi; \
+	      case $$setup in \
+	        none) s=nogarrison-eval-all;; \
+	        alone) s=garrison-eval-all; $(MAKE) --no-print-directory use-garrison-alone >/dev/null || exit 1;; \
+	        portcullis) s=garrison-portcullis-eval-all; $(MAKE) --no-print-directory use-garrison-portcullis >/dev/null || exit 1;; \
+	      esac; \
 	      echo "== pass $$i $$s start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
 	      $(MAKE) --no-print-directory $$s RUNS=1 || exit 1; \
 	      echo "== pass $$i $$s end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
