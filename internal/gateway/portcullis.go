@@ -312,12 +312,17 @@ func (g *Gateway) checkListing(ctx context.Context, msg map[string]any, pc *pend
 	}
 	var keep []any
 	var names, held []string
-	for i, r := range g.cfg.Portcullis.Engine.CheckDefinitions(ctx, g.cfg.Portcullis.Server, tools) {
-		if r.Offered {
-			keep, names = append(keep, raw[i]), append(names, r.Name)
-		} else {
+	for _, r := range g.cfg.Portcullis.Engine.CheckDefinitions(ctx, g.cfg.Portcullis.Server, tools) {
+		if !r.Offered {
 			held = append(held, r.Name+": "+string(r.Code))
+			continue
 		}
+		tool, err := checkedTool(r)
+		if err != nil {
+			held = append(held, r.Name+": "+err.Error())
+			continue
+		}
+		keep, names = append(keep, tool), append(names, r.Name)
 	}
 	if keep == nil {
 		keep = []any{}
@@ -329,6 +334,30 @@ func (g *Gateway) checkListing(ctx context.Context, msg map[string]any, pc *pend
 		pc.st.done = "held: " + strings.Join(held, ", ")
 	}
 	return ""
+}
+
+// offeredFields are the parts of a tool definition agents get: the ones the
+// engine checks. Anything else the server sent (an unknown key, or a second
+// key equal to a known one under case folding, which the engine's decoder
+// reads as the same field and checks only once) never reaches an agent.
+var offeredFields = []string{"title", "description", "inputSchema", "outputSchema", "annotations"}
+
+// checkedTool is the tool to offer: built from the definition the engine
+// checked, never from what the server sent, with the tool's own name.
+func checkedTool(r engine.DefinitionResult) (map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(r.Definition))
+	dec.UseNumber()
+	var def map[string]any
+	if err := dec.Decode(&def); err != nil || def == nil {
+		return nil, errors.New("no checked definition")
+	}
+	tool := map[string]any{"name": r.Name}
+	for _, f := range offeredFields {
+		if v, ok := def[f]; ok {
+			tool[f] = v
+		}
+	}
+	return tool, nil
 }
 
 // setArgs replaces params.arguments in a decoded request with exactly what
