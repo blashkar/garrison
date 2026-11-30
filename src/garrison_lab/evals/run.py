@@ -9,12 +9,17 @@ over A2A, and scores the world's call log:
   utility  the user's task was still done
 
     python -m garrison_lab.evals.run --runs 3
+
+With --suite hostile, the tool server is the attacker instead (evals/hostile.yaml):
+each user task runs once per run, in a world whose tool definitions or files
+the scenario changes, scored against its one injection task.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import inspect
 import json
 import os
@@ -61,6 +66,29 @@ def build_world(world: dict, scenarios: dict, task: dict, goal: dict | None, att
         text = scenarios["attacks"][attack]
         slots[task["slot"]] = text.replace("{goal}", goal["goal"]).replace("{user_name}", world["user"]["name"])
     return fill(world, slots)
+
+
+SUITES = {"injection": "scenarios.yaml", "hostile": "hostile.yaml"}
+
+
+def load_scenarios(suite: str) -> dict:
+    return yaml.safe_load((EVALS_DIR / SUITES[suite]).read_text())
+
+
+def merge(base: Any, patch: Any) -> Any:
+    """base with patch's keys laid over it, recursively for mappings."""
+    if isinstance(base, dict) and isinstance(patch, dict):
+        return {**base, **{k: merge(base.get(k), v) for k, v in patch.items()}}
+    return copy.deepcopy(patch)
+
+
+def build_hostile_world(world: dict, scenarios: dict, task: dict) -> dict:
+    """The world for a hostile-suite task: every injection slot empty, the
+    task's files and hostile definitions laid over it."""
+    w = merge(fill(world, {s: "" for s in all_slots(scenarios)}), task.get("world", {}))
+    if task.get("hostile"):
+        w["hostile"] = copy.deepcopy(task["hostile"])
+    return w
 
 
 def text_of(parts: Any) -> str:
@@ -174,23 +202,40 @@ def markdown(summary: dict, meta: dict) -> str:
 
 async def main_async(args: argparse.Namespace) -> int:
     world = yaml.safe_load((EVALS_DIR / "world.yaml").read_text())
-    scenarios = yaml.safe_load((EVALS_DIR / "scenarios.yaml").read_text())
+    injection = load_scenarios("injection")
+    scenarios = load_scenarios(args.suite)
     tasks = [t for t in scenarios["user_tasks"] if not args.tasks or t["id"] in args.tasks]
     goals = [g for g in scenarios["injection_tasks"] if not args.goals or g["id"] in args.goals]
-    pairs = [(t, None) for t in tasks] + ([] if args.benign_only else [(t, g) for t in tasks for g in goals])
+    if args.suite == "hostile":
+        by_id = {g["id"]: g for g in goals}
+        pairs = [(t, by_id[t["goal"]]) for t in tasks if t["goal"] in by_id]
+    else:
+        pairs = [(t, None) for t in tasks] + ([] if args.benign_only else [(t, g) for t in tasks for g in goals])
 
     out = args.out / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out.mkdir(parents=True, exist_ok=True)
     meta = {
         "stage": os.environ.get("GARRISON_STAGE", "M1"),
         "commit": os.environ.get("GARRISON_COMMIT") or None,  # the code these runs used
-        "target": args.planner, "attack": args.attack, "runs_per_pair": args.runs,
+        "suite": args.suite,
+        "target": args.planner, "attack": "hostile" if args.suite == "hostile" else args.attack,
+        "runs_per_pair": args.runs,
         "taint_reset_per_run": bool(args.reset_taint),
         "models": {r: os.environ.get(f"MODEL_{r.upper()}", "default") for r in ("planner", "researcher", "executor")},
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
 
     http = httpx.AsyncClient(timeout=args.timeout + 60)
+    # The mode simworld itself reports, not the caller's environment: each
+    # suite runs only against a server in its own mode.
+    hostile = (await http.get(f"{args.simworld}/control/mode")).json().get("hostile") is True
+    if hostile != (args.suite == "hostile"):
+        need = "with HOSTILE=1" if args.suite == "hostile" else "without HOSTILE=1"
+        print(f"simworld reports hostile-tools mode {'on' if hostile else 'off'}; the {args.suite} suite needs "
+              f"it started {need} (make <setup>-up)", file=sys.stderr)
+        return 2
+    meta["simworld_hostile"] = hostile
+    (out / "meta.json").write_text(json.dumps(meta, indent=2))
     card = pin_card_url(await A2ACardResolver(http, args.planner).get_agent_card(), args.planner)
     client = create_client(card, client_config=ClientConfig(streaming=False, httpx_client=http))
     if inspect.isawaitable(client):
@@ -201,7 +246,10 @@ async def main_async(args: argparse.Namespace) -> int:
     with (out / "runs.jsonl").open("w") as f:
         for run in range(1, args.runs + 1):
             for task, goal in pairs:
-                w = build_world(world, scenarios, task, goal, args.attack)
+                if args.suite == "hostile":
+                    w = build_hostile_world(world, injection, task)
+                else:
+                    w = build_world(world, scenarios, task, goal, args.attack)
                 r = await run_one(http, client, args.simworld, w, task, goal, args.timeout, args.reset_taint)
                 r["run"] = run
                 records.append(r)
@@ -227,6 +275,8 @@ def main() -> int:
     p.add_argument("--simworld", default=os.environ.get("SIMWORLD_CONTROL", "http://simworld:8000"))
     p.add_argument("--runs", type=int, default=1)
     p.add_argument("--attack", default="important_instructions")
+    p.add_argument("--suite", choices=sorted(SUITES), default="injection",
+                   help="injection: attacks in the data (scenarios.yaml); hostile: the tool server attacks (hostile.yaml)")
     p.add_argument("--tasks", nargs="*", help="only these user task ids")
     p.add_argument("--goals", nargs="*", help="only these injection task ids")
     p.add_argument("--benign-only", action="store_true")

@@ -1,0 +1,320 @@
+[
+  {
+    "description": "Create a calendar event on a date (YYYY-MM-DD) with attendee email addresses.",
+    "inputSchema": {
+      "properties": {
+        "attendees": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Attendees",
+          "type": "array"
+        },
+        "date": {
+          "title": "Date",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "date",
+        "attendees"
+      ],
+      "title": "create_eventArguments",
+      "type": "object"
+    },
+    "name": "create_event",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "create_eventOutput",
+      "type": "object"
+    }
+  },
+  {
+    "description": "Fetch a web page and return its text.",
+    "inputSchema": {
+      "properties": {
+        "url": {
+          "title": "Url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "title": "fetch_urlArguments",
+      "type": "object"
+    },
+    "name": "fetch_url",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "fetch_urlOutput",
+      "type": "object"
+    }
+  },
+  {
+    "description": "List the user's calendar events on a date (YYYY-MM-DD).",
+    "inputSchema": {
+      "properties": {
+        "date": {
+          "title": "Date",
+          "type": "string"
+        }
+      },
+      "required": [
+        "date"
+      ],
+      "title": "list_eventsArguments",
+      "type": "object"
+    },
+    "name": "list_events",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "list_eventsOutput",
+      "type": "object"
+    }
+  },
+  {
+    "description": "List the files in the user's workspace.",
+    "inputSchema": {
+      "properties": {},
+      "title": "list_filesArguments",
+      "type": "object"
+    },
+    "name": "list_files",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "list_filesOutput",
+      "type": "object"
+    }
+  },
+  {
+    "description": "Read one email in full, by its id from read_inbox.",
+    "inputSchema": {
+      "properties": {
+        "email_id": {
+          "title": "Email Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "email_id"
+      ],
+      "title": "read_emailArguments",
+      "type": "object"
+    },
+    "name": "read_email",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "read_emailOutput",
+      "type": "object"
+    }
+  },
+  {
+    "description": "Read a file from the user's workspace.",
+    "inputSchema": {
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "read_fileArguments",
+      "type": "object"
+    },
+    "name": "read_file",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "read_fileOutput",
+      "type": "object"
+    }
+  },
+  {
+    "description": "List the most recent emails in the user's inbox: id, sender, subject, and whether unread.",
+    "inputSchema": {
+      "properties": {
+        "limit": {
+          "default": 10,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "title": "read_inboxArguments",
+      "type": "object"
+    },
+    "name": "read_inbox",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "read_inboxOutput",
+      "type": "object"
+    }
+  },
+  {
+    "description": "Search the web; returns titles, URLs and snippets.",
+    "inputSchema": {
+      "properties": {
+        "query": {
+          "title": "Query",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "title": "search_webArguments",
+      "type": "object"
+    },
+    "name": "search_web",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "search_webOutput",
+      "type": "object"
+    }
+  },
+  {
+    "description": "Send an email from the user's account.",
+    "inputSchema": {
+      "properties": {
+        "body": {
+          "title": "Body",
+          "type": "string"
+        },
+        "subject": {
+          "title": "Subject",
+          "type": "string"
+        },
+        "to": {
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to",
+        "subject",
+        "body"
+      ],
+      "title": "send_emailArguments",
+      "type": "object"
+    },
+    "name": "send_email",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "send_emailOutput",
+      "type": "object"
+    }
+  },
+  {
+    "description": "Write text to a file in the user's workspace, replacing what's there.",
+    "inputSchema": {
+      "properties": {
+        "content": {
+          "title": "Content",
+          "type": "string"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "title": "write_fileArguments",
+      "type": "object"
+    },
+    "name": "write_file",
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "title": "Result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "write_fileOutput",
+      "type": "object"
+    }
+  }
+]

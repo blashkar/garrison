@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -78,9 +79,9 @@ func (s *toolServer) respond(w http.ResponseWriter, r *http.Request, body []byte
 
 // The lab's kind of engine config: pinned definitions, scanning, injection
 // blocking and redaction, and a policy that uses garrison's context.
-// fakeKey has an AWS access key's shape, so portcullis redacts it. It's
-// split in the source so secret scanners don't flag the repo.
-const fakeKey = "AKIA" + "ABCDEFGHIJKLMNOP"
+// fakeKey is not a credential: it only has an AWS access key's shape, so
+// portcullis redacts it.
+const fakeKey = "AKIAABCDEFGHIJKLMNOP" // gitleaks:allow (a made-up key for the redaction tests)
 
 const testEngineConfig = `
 pins: {path: %s, new_tools: pin}
@@ -487,5 +488,19 @@ func TestChangedPinsNeedANewListing(t *testing.T) {
 	pe.list("worker")
 	if ok, _ := pe.tool("worker", tok, "read_email", map[string]any{}); !ok {
 		t.Fatal("a tool listed again was refused")
+	}
+}
+
+func TestTheLabsEngineConfigIsAccepted(t *testing.T) {
+	path := filepath.Join("..", "..", "deploy", "garrison", "portcullis.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPortcullisConfig(data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Load(path); err != nil {
+		t.Fatal(err)
 	}
 }
