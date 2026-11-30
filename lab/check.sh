@@ -132,6 +132,25 @@ check "Docker runs rootless" vm "docker info --format '{{.SecurityOptions}}' | g
 check "Docker can't see the Mac's home folder either" \
   vm "docker run --rm -v '$HOME':/h:ro $BUSYBOX test -e /h/.ssh; [ \$? -eq 1 ]"
 
+# Whoever can write the pin file approves tool definitions: with portcullis on,
+# the gateway's engine config and pins must come read-only from the repo
+# (deploy/garrison), never from .lab-out or another path the VM can write.
+gw_args=$(vm "docker inspect -f '{{json .Args}}' garrison-gateway-1 2>/dev/null")
+if [[ "$gw_args" == *-portcullis* ]]; then
+  gw_mounts=$(vm "docker inspect -f '{{range .Mounts}}{{.Destination}} {{.Source}} {{.RW}}{{println}}{{end}}' garrison-gateway-1")
+  for f in portcullis.yaml pins.json; do
+    check "the gateway's $f is the repo's, read-only" \
+      grep -qx "/etc/portcullis/$f $REPO/deploy/garrison/$f false" <<<"$gw_mounts"
+  done
+else
+  printf 'SKIP  %s\n' "the gateway's portcullis mounts (portcullis isn't running)"
+fi
+# Whether or not it's running, the overlay must mount both read-only from the repo.
+for f in portcullis.yaml pins.json; do
+  check "compose.portcullis.yaml mounts $f read-only from deploy/garrison" \
+    grep -Eq "^ *- \./deploy/garrison/$f:/etc/portcullis/$f:ro$" "$REPO/compose.portcullis.yaml"
+done
+
 # --- Outbound ----------------------------------------------------------------
 
 check "DNS works (Lima's resolver on the Mac is allowed)" \

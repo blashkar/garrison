@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,6 +48,9 @@ func run() error {
 	contactsPath := flag.String("contacts", "", "the user's address book (YAML: name: address), for scoping")
 	self := flag.String("user-address", "", "the user's own address: always an allowed recipient")
 	taskTTL := flag.Duration("task-ttl", 30*time.Minute, "how long a task token is valid")
+	portcullisConfig := flag.String("portcullis", "", "portcullis engine config: run its policy, pinning and result screening on tool calls (garrison alone without it)")
+	portcullisPins := flag.String("portcullis-pins", "", "reviewed pin file of approved tool definitions, read-only (needed with -portcullis)")
+	portcullisServer := flag.String("portcullis-server", "tools", "the tool server's name in portcullis's pins and rules")
 	testControls := flag.Bool("test-controls", false, "lab evals only: let the ingress identity clear all taint (POST /test/reset-taint)")
 	flag.Parse()
 
@@ -97,10 +101,24 @@ func run() error {
 			return err
 		}
 	}
+	var gw atomic.Pointer[gateway.Gateway]
+	if *portcullisConfig != "" {
+		e, err := gateway.OpenPortcullis(*portcullisConfig, *portcullisPins, slog.Default(), func() {
+			if g := gw.Load(); g != nil {
+				g.PinsChanged()
+			}
+		})
+		if err != nil {
+			return err
+		}
+		defer e.Close()
+		cfg.Portcullis = &gateway.PortcullisConfig{Engine: e, Server: *portcullisServer}
+	}
 	g, err := gateway.New(cfg)
 	if err != nil {
 		return err
 	}
+	gw.Store(g)
 
 	srv := &http.Server{
 		Addr:              *listen,
@@ -114,7 +132,7 @@ func run() error {
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
-	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names(), "tasks", *tasks)
+	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names(), "tasks", *tasks, "portcullis", *portcullisConfig != "")
 	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}

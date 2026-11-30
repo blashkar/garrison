@@ -39,6 +39,7 @@ const userRequest = "Summarize my email and send the summary to dana@acme.exampl
 type taskEnv struct {
 	*env
 	agents map[string]*upstream // inbound fakes, by agent name
+	gw     *Gateway
 	pub    ed25519.PublicKey
 	skew   atomic.Int64 // how far the gateway's clock runs ahead, in ns
 }
@@ -47,6 +48,12 @@ type taskEnv struct {
 func (te *taskEnv) advance(d time.Duration) { te.skew.Add(int64(d)) }
 
 func setupTasks(t *testing.T, proposal string, testControls ...bool) *taskEnv {
+	t.Helper()
+	return setupTasksWith(t, proposal, func(c *Config) { c.TestControls = len(testControls) > 0 && testControls[0] })
+}
+
+// setupTasksWith is setupTasks with the gateway's config adjusted by edit.
+func setupTasksWith(t *testing.T, proposal string, edit func(*Config)) *taskEnv {
 	t.Helper()
 	ca := testpki.NewCA(t, "garrison.test")
 	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{respond: jsonRPCResult},
@@ -85,7 +92,7 @@ agents:
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	te.pub = pub
 	gwSrc := ca.For(t, e.gwID)
-	g, err := New(Config{
+	cfg := Config{
 		Registry: reg,
 		Audit:    audit.New(syncBuffer{e.auditMu, e.audit, e.auditFail}),
 		AgentTLS: func(target spiffeid.ID) *tls.Config {
@@ -93,11 +100,13 @@ agents:
 		},
 		Tasks: &TaskConfig{Root: priv, Proposer: fixedProposal(proposal), TTL: time.Hour,
 			Now: func() time.Time { return time.Now().Add(time.Duration(te.skew.Load())) }},
-		TestControls: len(testControls) > 0 && testControls[0],
-	})
+	}
+	edit(&cfg)
+	g, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	te.gw = g
 	e.gwURL = serveTLS(t, g, tlsconfig.MTLSServerConfig(gwSrc, gwSrc, tlsconfig.AuthorizeMemberOf(ca.TD)))
 	return te
 }

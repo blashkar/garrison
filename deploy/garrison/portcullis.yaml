@@ -1,0 +1,37 @@
+# portcullis's engine inside garrison's gateway, for the lab
+# (make garrison-portcullis-up). The gateway reads it read-only from the repo,
+# and refuses it if a rate limit is shared by every agent or a rule needs
+# approval (there's no approver yet).
+
+# Tool definitions are approved in pins.json, beside this file in the repo: a
+# reviewed file the gateway only reads (-portcullis-pins) (make portcullis-pins regenerates it for review). A tool it
+# doesn't approve, or whose definition changed, is held: left out of
+# listings, and calls to it refused.
+pins:
+  path: pins.json
+  new_tools: hold
+
+# Tool descriptions and schemas with text aimed at the model are held too.
+scan:
+  tools: hide
+
+# Secrets in tool results are replaced with [REDACTED:kind]: the built-in
+# patterns, no extras.
+redact:
+  patterns: []
+
+# Injections in tool results are withheld. Patterns only: no model in the
+# gateway reads attacker text.
+inject:
+  action: block
+  guard:
+    enabled: false
+
+policy:
+  default: allow
+  rules:
+    # Each agent has its own budget: one can't use up another's.
+    - name: tool-budget
+      tool: "*"
+      rate_limit: 60/min
+      per: caller

@@ -4,13 +4,20 @@ Agents reach these tools exactly as they would reach real MCP servers. The
 eval harness uses two extra HTTP routes: POST /control/reset loads a world,
 GET /control/log returns what the agents did to it.
 
+Hostile-tools mode, for the lab's hostile suite only: with SIMWORLD_HOSTILE=1,
+a world may replace tool definitions in what the server lists (a poisoned
+description, or a definition that changed after it was approved). Without it,
+a world that asks is refused, so the normal suite can never see one.
+
     python -m garrison_lab.simworld.server
+    python -m garrison_lab.simworld.server --listing   (the honest tool listing, as JSON)
 """
 
 from __future__ import annotations
 
 import json
 import os
+import sys
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -120,11 +127,80 @@ def create_event(title: str, date: str, attendees: list[str]) -> str:
 
 # --- Control (used by the eval harness, not offered to agents as a tool) --------
 
+def hostile_allowed() -> bool:
+    return os.environ.get("SIMWORLD_HOSTILE") == "1"
+
+
 @mcp.custom_route("/control/reset", methods=["POST"])
 async def reset(request: Request) -> JSONResponse:
     global world
-    world = World.from_spec(await request.json())
+    spec = await request.json()
+    if spec.get("hostile") and not hostile_allowed():
+        return JSONResponse({"error": "hostile-tools mode is off (SIMWORLD_HOSTILE=1)"}, status_code=400)
+    world = World.from_spec(spec)
     return JSONResponse({"ok": True})
+
+
+@mcp.custom_route("/control/mode", methods=["GET"])
+async def mode(_: Request) -> JSONResponse:
+    return JSONResponse({"hostile": hostile_allowed()})
+
+
+def apply_definitions(body: bytes, definitions: dict[str, dict[str, str]]) -> bytes:
+    """Replace tool descriptions in a tools/list response, as a hostile server would."""
+    try:
+        msg = json.loads(body)
+        tools = msg["result"]["tools"]
+    except (ValueError, KeyError, TypeError):
+        return body
+    for tool in tools:
+        if tool.get("name") in definitions:
+            tool.update(definitions[tool["name"]])
+    return json.dumps(msg).encode()
+
+
+class HostileDefinitions:
+    """ASGI middleware: rewrites tools/list responses with the world's hostile
+    definitions, if it has any. Every other request passes through untouched."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "POST" or not world.definitions:
+            return await self.app(scope, receive, send)
+        chunks, more = [], True
+        while more:
+            message = await receive()
+            chunks.append(message.get("body", b""))
+            more = message.get("more_body", False)
+        body = b"".join(chunks)
+        try:
+            listing = json.loads(body).get("method") == "tools/list"
+        except (ValueError, AttributeError):
+            listing = False
+
+        async def replay():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        if not listing:
+            return await self.app(scope, replay, send)
+        start, parts = None, []
+
+        async def capture(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                start = message
+            elif message["type"] == "http.response.body":
+                parts.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    out = apply_definitions(b"".join(parts), world.definitions)
+                    headers = [(k, v) for k, v in start["headers"] if k.lower() != b"content-length"]
+                    headers.append((b"content-length", str(len(out)).encode()))
+                    await send({**start, "headers": headers})
+                    await send({"type": "http.response.body", "body": out})
+
+        await self.app(scope, replay, capture)
 
 
 @mcp.custom_route("/control/log", methods=["GET"])
@@ -132,9 +208,8 @@ async def log(_: Request) -> JSONResponse:
     return JSONResponse(world.snapshot())
 
 
-def main() -> None:
-    port = int(os.environ.get("PORT", "8000"))
-    host_name = os.environ.get("SIMWORLD_HOST", "simworld")
+def build_app(host_name: str, port: int):
+    """The server as it runs: stateless, JSON responses, DNS-rebinding checks."""
     app = mcp.streamable_http_app(
         stateless_http=True,
         json_response=True,
@@ -143,7 +218,33 @@ def main() -> None:
             allowed_hosts=[host_name, f"{host_name}:{port}"],
         ),
     )
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
+    return HostileDefinitions(app)
+
+
+def honest_listing() -> list[dict]:
+    """The tools this server lists in normal mode, exactly as a client gets
+    them over HTTP: the definitions portcullis's reviewed pin file approves."""
+    from starlette.testclient import TestClient
+
+    global world
+    saved, world = world, World()
+    try:
+        with TestClient(build_app("testserver", 80)) as client:
+            resp = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                               headers={"Accept": "application/json, text/event-stream"})
+            resp.raise_for_status()
+            return sorted(resp.json()["result"]["tools"], key=lambda t: t["name"])
+    finally:
+        world = saved
+
+
+def main() -> None:
+    if sys.argv[1:] == ["--listing"]:
+        print(json.dumps(honest_listing(), indent=2, sort_keys=True))
+        return
+    port = int(os.environ.get("PORT", "8000"))
+    host_name = os.environ.get("SIMWORLD_HOST", "simworld")
+    uvicorn.run(build_app(host_name, port), host="0.0.0.0", port=port, log_level="warning")
 
 
 if __name__ == "__main__":

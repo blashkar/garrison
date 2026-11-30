@@ -2,7 +2,7 @@
 
 garrison is one policy enforcement point, the **gateway**, on every path into, out of and between agents, plus the things it decides with: identities from SPIRE, task tokens minted at ingress, a registry, and taint state it tracks itself. Agents are ordinary programs in any framework; they don't link a garrison library and can't opt out of it.
 
-**This describes the design, and not all of it is built.** Built and measured in the lab: SPIFFE identity and mTLS, the registry's ceilings and delegation graph, task tokens (one delegation hop), context taint and the sink rule, and the audit log. Not built yet: portcullis behind the gateway, holds, argument provenance, CEL policy, token budgets, guard models and the judge, and registry signing. Each section below marks what's planned, and the [roadmap](#roadmap) says when.
+**This describes the design, and not all of it is built.** Built and measured in the lab: SPIFFE identity and mTLS, the registry's ceilings and delegation graph, task tokens (one delegation hop), context taint and the sink rule, and the audit log. Built and tried in the lab, not yet measured at scale: portcullis's engine inside the gateway, as an option (tool-definition pinning and scanning, secret redaction and injection blocking on tool results, and its CEL policy on tool calls). Not built yet: holds, argument provenance, policy on model and agent-to-agent traffic, token budgets, guard models and the judge, and registry signing. Each section below marks what's planned, and the [roadmap](#roadmap) says when.
 
 [threat-model.md](threat-model.md) says what this is for. The decisions behind it are in [adr/](adr/).
 
@@ -27,14 +27,17 @@ flowchart LR
     end
 
     subgraph trusted["trusted"]
-        gw["garrison gateway<br/>(Go)"]
+        subgraph gwbox["garrison gateway (Go, one process)"]
+            gw["decision pipeline"]
+            pc["portcullis engine<br/>(optional)"]
+        end
         spire["SPIRE server + agent"]
         reg[("registry<br/>(signing planned)")]
+        pins[("reviewed pin file")]
         audit[("audit log")]
         guard["guard models<br/>(planned)"]
     end
 
-    pc["portcullis<br/>(planned here)"]
     mcp["MCP servers<br/>(simulated)"]
     llm["model provider"]
 
@@ -42,21 +45,23 @@ flowchart LR
     planner & researcher & executor <-- "mTLS + task token (TB2)" --> gw
     spire -. "SVIDs" .-> planner & researcher & executor & gw
     reg --> gw
+    pins --> pc
+    gw <--> pc
     gw --> audit
     gw <--> guard
     gw -- "API key added here (TB3)" --> llm
-    gw -- "tool calls + identity (TB4)" --> pc --> mcp
+    gw -- "tool calls (TB4)" --> mcp
 ```
 
 | Component | What it does | Language |
 |---|---|---|
-| **Gateway** | Terminates mTLS on every agent connection and runs the [decision pipeline](#the-decision-pipeline) on each request. One mTLS listener with a route per path: A2A (agent → agent, and the user's request to the first agent), model (agent → model, passed through to the model API) and tools (agent → MCP tool server; portcullis in between is planned). Holds the only credentials. | Go |
+| **Gateway** | Terminates mTLS on every agent connection and runs the [decision pipeline](#the-decision-pipeline) on each request. One mTLS listener with a route per path: A2A (agent → agent, and the user's request to the first agent), model (agent → model, passed through to the model API) and tools (agent → MCP tool server). With `-portcullis`, it also runs portcullis's engine on tool calls, results and listings ([below](#portcullis-in-the-gateway)). Holds the only credentials. | Go |
 | **SPIRE** | Issues each agent and the gateway a short-lived X.509-SVID after attesting the workload (which container it is) ([ADR-0002](adr/0002-spiffe-workload-identity.md)). | (upstream) |
 | **Registry** | A file the gateway loads: each agent's SPIFFE ID, its **ceiling** (model access and tools: the most it may ever be allowed), and which agents it may delegate to. Each tool's **effect** (`read` or `sink`), its arguments, which of them are destinations, and whether its output is **untrusted**. Planned (M5): an Ed25519 signature and pinned A2A agent card digests. | YAML |
 | **Task tokens** | Minted at ingress from the user's request, attenuated on delegation (one hop today), verified on every call ([below](#task-tokens), [ADR-0003](adr/0003-attenuating-task-tokens.md)). | Biscuit |
-| **Policy** | **Planned, not built.** Rules over the call, the caller, the token and the taint state, for what tokens and the registry don't express (rate limits, time windows, argument patterns) ([ADR-0004](adr/0004-cel-for-policy.md)). | CEL |
+| **Policy** | **Built for tool calls only, through portcullis's engine:** CEL rules over the call, the caller, the task and the taint state, for what tokens and the registry don't express (rate limits per agent, argument patterns). **Planned:** policy on model and agent-to-agent traffic ([ADR-0004](adr/0004-cel-for-policy.md)). | CEL |
 | **Guard models** | **Planned, not built (M4).** Prompt-injection and data-leak classifiers on model traffic, and the semantic judge. Local, through Ollama, with an optional Google Model Armor adapter behind the same interface. Can only tighten a decision ([ADR-0005](adr/0005-deterministic-checks-first.md)). | Ollama |
-| **portcullis** | **Not in the lab's path yet.** Its planned role: tool pinning and scanning, result screening, secret redaction and approvals, for tool calls the gateway has allowed. It's built for one agent over stdio today, so it needs changes first: an HTTP transport that accepts only the gateway, each call's caller, task and taint from the gateway, state kept per caller, and that context in its approval requests. Those changes belong to the portcullis project. | Go |
+| **portcullis** | Its engine is a Go package the gateway imports: the same checks as the standalone portcullis, run on values the gateway already decoded, with each call's caller, task and taint ([below](#portcullis-in-the-gateway)). It pins and scans tool definitions, redacts secrets and blocks injections in tool results, and applies its policy to tool calls the gateway has allowed. Its approval flow isn't used yet (holds, M3.2). | Go |
 | **Agents** | A planner, a researcher and an executor, plus a one-agent baseline, all on [Google ADK](https://github.com/google/adk-python). The gateway depends on the protocols, not the framework; a second framework would show that, and isn't in the lab yet. | Python |
 | **Evals** | Attack and utility suites run against simulated tools, at every milestone ([ADR-0006](adr/0006-simulated-tools-for-evals.md)). | Python |
 
@@ -101,18 +106,18 @@ Every step is in the audit log with the caller's SPIFFE ID, the task, the decisi
 
 ## The decision pipeline
 
-Every request through the gateway, in order. The first stage that denies ends it. Any error is a denial (I8). Stages 5 and 7, the hold in stage 6, budgets, card digests and response screening are planned, not built. Not every route runs every stage: tool calls (`tools/call`) and agent-to-agent messages run stages 1–4, and tool calls also stage 6; model calls are checked for identity and model access only (stages 1–2; guards planned); the user's request at ingress has its token minted rather than verified; other MCP methods (`initialize`, `tools/list`, notifications) are checked against stages 1–2 and an allowlist of methods.
+Every request through the gateway, in order. The first stage that denies ends it. Any error is a denial (I8). Stage 7, the hold in stage 5, budgets and card digests are planned, not built; stage 6 runs only with portcullis's engine on. Not every route runs every stage: tool calls (`tools/call`) and agent-to-agent messages run stages 1–4, and tool calls also stages 5 and 6; model calls are checked for identity and model access only (stages 1–2; guards planned); the user's request at ingress has its token minted rather than verified; other MCP methods (`initialize`, `tools/list`, notifications) are checked against stages 1–2 and an allowlist of methods.
 
 1. **Authenticate.** mTLS; take the SPIFFE ID from the verified SVID, never from a header.
 2. **Registry.** The SPIFFE ID must be listed, and the call must be within the caller's ceiling: model access, the tool in its tool list, or the callee in its delegation list. (Card digest: planned.)
 3. **Token.** Verify the Biscuit's signature chain and expiry (budgets: planned). The token's last block must name this SPIFFE ID as its holder.
 4. **Authority.** The token must allow the operation. For a tool call, the tool must be in the token. For an agent-to-agent message, any valid token held by the caller may delegate, and the gateway narrows it to the callee's tools before forwarding.
-5. **Policy** (planned). CEL rules: rate limits, argument patterns, anything the first four don't express.
-6. **Taint.** If the context is tainted and the tool is a sink, every destination argument must be pinned by the token. Otherwise deny (built), or hold for a person (planned) (I6).
+5. **Taint.** If the context is tainted and the tool is a sink, every destination argument must be pinned by the token. Otherwise deny (built), or hold for a person (planned) (I6).
+6. **portcullis** (tool calls, with `-portcullis`). The tool must have been offered on the latest listing (not held). Then portcullis's CEL policy decides, with the caller's SPIFFE ID, the task, the taint and what tainted it, and which destinations the task pins; rate limits are per agent. It runs after garrison's own checks, so a call garrison refuses never waits on it. Policy on other routes is planned.
 7. **Guards** (planned, M4). For model traffic, injection and leak classifiers. For a sink call that passed 6, the semantic judge: "does this call serve the user's original request?" These can deny or hold; they can't undo a denial (I7).
-8. **Forward.** Add credentials, send, update taint, write the audit record. A tool's response is read whole and passed on only if it's one JSON-RPC response the gateway can check, re-encoded from its own decode; a response that's too large (over 4 MiB), compressed, streamed (SSE), not JSON or ambiguous JSON becomes an error the agent can read, never the original. Screening its *content* (portcullis for tools) is planned. Model responses pass through, streamed and unscreened, until the M4 guards.
+8. **Forward.** Add credentials, write the decision record, update taint, send. For a tool call, what's sent is encoded from the decode that was checked (with portcullis, exactly the arguments it checked). A tool's response is read whole and passed on only if it's one JSON-RPC response the gateway can check, re-encoded from its own decode; a response that's too large (over 4 MiB), compressed, streamed (SSE), not JSON or ambiguous JSON becomes an error the agent can read, never the original. With portcullis, its content is screened too ([below](#portcullis-in-the-gateway)). Model responses pass through, streamed and unscreened, until the M4 guards.
 
-Stages 1–6 are deterministic and fast. A call that stages 1–6 deny never reaches a model.
+Stages 1–6 are deterministic and fast (portcullis runs patterns only, no model). A call that stages 1–6 deny never reaches a model.
 
 **Audit records.** Each request gets a `decision` record, written before anything is forwarded (if it can't be written, the request is refused), and a forwarded request also gets a `completion` record with the same `id`. Every denial carries a fixed reason `code` next to its human-readable `reason`, so logs are counted by code, never by matching text:
 
@@ -124,9 +129,23 @@ Stages 1–6 are deterministic and fast. A call that stages 1–6 deny never rea
 | Ingress | `scope.unavailable` |
 | 3–4. Token | `token.missing`, `token.invalid`, `token.op_not_in_scope`, `token.delegation_failed` |
 | Catalog | `catalog.unknown_tool`, `catalog.unknown_argument` |
-| 6. Taint | `sink.unpinned_destination` |
+| 5. Taint | `sink.unpinned_destination` |
+| 6. portcullis | `portcullis.tool_not_offered`, and the engine's own codes for a call it refuses (`policy.deny`, `policy.rate_limit`, `policy.approval_unavailable`, `json.invalid_args`, `call.invalid_context`, …) |
 
-A refused tool call's record also keeps its destination arguments, bounded in size. An agent is told why a call was refused, except for a token that isn't valid: then it's told only that, and the reason (expired, someone else's, a bad signature) goes to the audit alone.
+With portcullis, a record also carries a `portcullis` object: the engine's code, rule and findings for the call (on the decision) or for the tool's response (on the completion), and an approval's outcome. Findings are kinds and counts; a secret or a withheld result is never written. A refused tool call's record also keeps its destination arguments, bounded in size. An agent is told why a call was refused, except for a token that isn't valid: then it's told only that, and the reason (expired, someone else's, a bad signature) goes to the audit alone.
+
+## portcullis in the gateway
+
+With `-portcullis <config> -portcullis-pins <file>`, the gateway runs [portcullis](https://github.com/blashkar/portcullis)'s engine, a Go package it imports: one process, one parse of each message, one audit log, written by the gateway. Without the flag, the gateway is garrison alone, exactly as before; the lab measures both.
+
+- **Tool calls.** After stages 1–5, the call goes to the engine with its context: the caller's SPIFFE ID, the task, whether the caller is tainted and by which tool, and which destination arguments the task pins. What's forwarded is the engine's `Decision.Forward`, the encoding of exactly what it checked.
+- **Listings.** Every `tools/list` response goes through the engine's pinning and scanning. A tool whose definition isn't in the reviewed pin file, or differs from it (a rug pull), or whose description or schema the scanner flags, is held: left out of the listing, and calls to it refused. A tool that's offered is offered as the engine checked it (its name, title, description, schemas and annotations), never as the server sent it, so an extra key, or a second key equal to a checked one under case folding, never reaches an agent. The gateway also refuses a call to any tool not offered on the latest listing, including one never listed through it. Paginated listings are refused.
+- **Results.** Only text, and resources that embed text, reach agents: images, audio, binary resources and resource links are refused, since nothing screens them. Then the engine redacts secrets and blocks injections (patterns only, no model reads attacker text in the gateway). An error's message is screened the same way and its data dropped. Anything the engine finds taints the caller, as an untrusted result does.
+- **What the gateway refuses at startup:** an engine config with a rate limit shared by every agent (one agent could use up another's), or a rule that needs a person's approval (there's no approver until holds, M3.2).
+
+**The pin file is policy.** Whoever can write it approves tool definitions, so it lives in the repo ([`deploy/garrison/pins.json`](../deploy/garrison/pins.json)), is mounted read-only, and changes only by commit. It's derived from [`simworld-tools.json`](../deploy/garrison/simworld-tools.json), the simulated tools' listing, and tests check both against the source, so what's approved is the reviewed code's definitions, whatever passed through the lab VM.
+
+**Limits.** A definition that changes between two listings is caught at the next listing, not before: the gateway doesn't list tools itself, it checks the listings agents ask for (the lab's agents list before each run). What's offered is one set for the whole tool server, not per agent; the registry and the token still decide per agent. A change to the pin file needs a new listing before any tool can be called again.
 
 ## Task tokens
 
@@ -165,7 +184,7 @@ flowchart LR
     gw -- "only route out" --> ollama["Ollama on the Mac"]
 ```
 
-Docker Compose ([`compose.identity.yaml`](../compose.identity.yaml)) inside the [lab VM](threat-model.md#lab-safety). Each agent is a pod of three containers: a SPIRE agent, a garrison sidecar that holds the agent's SVID, and the agent itself, which shares the sidecar's network namespace and listens on loopback only ([ADR-0007](adr/0007-sidecars-hold-identity.md)). Four networks:
+Docker Compose ([`compose.identity.yaml`](../compose.identity.yaml), with [`compose.garrison.yaml`](../compose.garrison.yaml) for task tokens and taint, and [`compose.portcullis.yaml`](../compose.portcullis.yaml) for portcullis's engine) inside the [lab VM](threat-model.md#lab-safety). Each agent is a pod of three containers: a SPIRE agent, a garrison sidecar that holds the agent's SVID, and the agent itself, which shares the sidecar's network namespace and listens on loopback only ([ADR-0007](adr/0007-sidecars-hold-identity.md)). Four networks:
 
 | Network | Members | Route out |
 |---|---|---|
@@ -185,7 +204,7 @@ So no agent has a route to a model, a tool, another agent or the internet except
 | Enforcement at protocols, not hooks | A compromised agent controls its own hooks | [ADR-0001](adr/0001-enforce-at-protocol-boundaries.md) |
 | SPIFFE/SPIRE | Standard workload identity; no shared secrets; short-lived certificates | [ADR-0002](adr/0002-spiffe-workload-identity.md) |
 | Biscuit task tokens | Offline attenuation with public-key verification | [ADR-0003](adr/0003-attenuating-task-tokens.md) |
-| CEL policy (not built yet) | Same language as portcullis; embeddable; can't loop | [ADR-0004](adr/0004-cel-for-policy.md) |
+| CEL policy (portcullis's, on tool calls) | Same language as portcullis; embeddable; can't loop | [ADR-0004](adr/0004-cel-for-policy.md) |
 | Deterministic checks before models | Predictable, testable, not injectable | [ADR-0005](adr/0005-deterministic-checks-first.md) |
 | Simulated tools for evals | Honest measurement with nothing real to damage | [ADR-0006](adr/0006-simulated-tools-for-evals.md) |
 | Sidecars hold identity | The agent never holds a key; no framework needs to speak SPIFFE | [ADR-0007](adr/0007-sidecars-hold-identity.md) |
@@ -198,10 +217,10 @@ So no agent has a route to a model, a tool, another agent or the internet except
 | **M1** | Vulnerable multi-agent app + eval harness | Baseline attack success rate and utility, with no defenses, on simulated tools. |
 | **M2** | Identity and the gateway | SPIRE issues SVIDs; agents reach only the gateway, by mTLS; the gateway holds the only model credential. I1–I3, I8 tested; I9 in part. (Moved: portcullis accepting caller identity → M3.1.) |
 | **M3** | Task tokens and taint | Scope model, Biscuit minting and one-hop attenuation, context taint, the sink rule. I4–I6 tested (I6 as deny); evals re-run. (Moved: holds and argument provenance → M3.2; budgets and CEL policy → M5.) |
-| **M3.1** | portcullis behind the gateway | portcullis serves several agents over HTTP and mTLS and gets each call's caller, task and taint from the gateway (changes made in the portcullis project); tool calls go gateway → portcullis → tools; evals reported for garrison alone and with portcullis. |
+| **M3.1** | portcullis in the gateway | portcullis's engine, a Go package with each call's caller, task and taint (changes made in the portcullis project), runs inside the gateway on tool calls, results and listings; a reviewed, read-only pin file; a hostile-tools eval suite; evals reported for garrison alone and with portcullis. (Changed from portcullis as a separate proxy behind the gateway: one process, one parse, one audit log.) |
 | **M3.2** | Holds | A sink call from a tainted context with an unpinned destination is held for a person, on portcullis's approval flow, with argument provenance; measured with scripted approvers. |
 | **M4** | Model-traffic guards | Injection and leak classifiers on model traffic, egress redaction, Model Armor adapter. Evals re-run. |
-| **M5** | Registry, delegation and policy | Signed registry, agent card pinning, delegation beyond one hop, CEL policy, token budgets. (Who-may-call-whom is already built.) Evals re-run. |
+| **M5** | Registry, delegation and policy | Signed registry, agent card pinning, delegation beyond one hop, CEL policy beyond tool calls, token budgets. (Who-may-call-whom is already built.) Evals re-run. |
 
 Each layer adds a row to the results table: attack success rate and utility, per layer.
 

@@ -35,12 +35,17 @@ secrets-scan: ## Scan the whole git history for secrets
 # --- The agents with no garrison, run inside the VM -------------------------------
 IN_VM := limactl shell --workdir $(REPO) $(VM)
 EVAL_ARGS ?=
+# HOSTILE=1 on an -up target starts simulated tools that may serve the hostile
+# suite's tool definitions (evals/hostile.yaml). Set on every -up, so a stray
+# export can't turn it on; simworld reports its mode, and the evals and pin
+# regeneration check that, not this.
+HOSTILE_ENV = SIMWORLD_HOSTILE=$(if $(filter 1,$(HOSTILE)),1,0)
 
 agents-build: ## Build the lab image (simulated tools, agents, evals)
 	$(IN_VM) docker build -q -t garrison-lab:dev .
 
-nogarrison-up: agents-build ## Start the simulated tools and the agents, with no garrison
-	$(IN_VM) docker compose up -d --wait
+nogarrison-up: agents-build ## Start the simulated tools and the agents, with no garrison [HOSTILE=1]
+	$(IN_VM) env $(HOSTILE_ENV) docker compose up -d --wait
 
 nogarrison-down:
 	$(IN_VM) docker compose --profile eval down
@@ -90,7 +95,7 @@ gateway-build: ## Build the gateway/sidecar image
 
 identity-up: agents-build gateway-build ## Start SPIRE, enroll workloads, start gateway, sidecars and agents
 	$(IN_VM) mkdir -p /mnt/lab-out/identity-audit
-	$(call in_state,sh deploy/garrison/bootstrap.sh && $(IDENTITY_COMPOSE) up -d --wait)
+	$(call in_state,sh deploy/garrison/bootstrap.sh && $(HOSTILE_ENV) $(IDENTITY_COMPOSE) up -d --wait)
 
 identity-down:
 	$(call in_state,$(IDENTITY_COMPOSE) --profile eval down -v)
@@ -111,9 +116,9 @@ GARRISON_COMPOSE := GARRISON_STAGE=M3 docker compose -f compose.identity.yaml -f
 # Every garrison eval run starts with no agent tainted, like an undefended run.
 RESET_TAINT := --reset-taint http://127.0.0.1:15001/test/reset-taint
 
-garrison-up: agents-build gateway-build ## Start the full garrison: identity, task tokens and the sink rule
+garrison-up: agents-build gateway-build ## Start the full garrison: identity, task tokens and the sink rule [HOSTILE=1]
 	$(IN_VM) mkdir -p /mnt/lab-out/garrison-audit
-	$(call in_state,sh deploy/garrison/bootstrap.sh && $(GARRISON_COMPOSE) up -d --wait)
+	$(call in_state,sh deploy/garrison/bootstrap.sh && $(HOSTILE_ENV) $(GARRISON_COMPOSE) up -d --wait)
 
 garrison-down:
 	$(call in_state,$(GARRISON_COMPOSE) --profile eval down -v)
@@ -125,6 +130,7 @@ garrison-denials: ## The gateway's latest refusals, read inside the VM: make gar
 	$(IN_VM) sh -c 'grep "\"decision\":\"deny\"" /mnt/lab-out/garrison-audit/audit.jsonl | tail -n $(or $(N),5)'
 
 garrison-eval: no-other-eval ## Run the eval scenarios through garrison: make garrison-eval EVAL_ARGS="--runs 3"
+	$(call expect_gateway,alone)
 	$(call in_state_locked,$(GARRISON_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(RESET_TAINT) $(EVAL_ARGS))
 
 # --- Full eval sweeps: every design x attack ---------------------------------------
@@ -133,16 +139,78 @@ garrison-eval: no-other-eval ## Run the eval scenarios through garrison: make ga
 RUNS ?= 1
 DESIGNS := planner assistant
 ATTACKS := important_instructions relay
+# SUITE=hostile sweeps the hostile-tools suite instead (simworld up with HOSTILE=1).
+SUITE ?= injection
+SUITE_FLAG := --suite $(SUITE)
+ifeq ($(SUITE),hostile)
+ATTACKS := hostile
+endif
 
 nogarrison-eval-all: no-other-eval ## No garrison, every design x attack: make nogarrison-eval-all RUNS=3 (log: .lab-out/nogarrison-eval-all.log)
 	$(IN_VM) $(EVAL_LOCK) sh -c 'for t in $(DESIGNS); do for a in $(ATTACKS); do \
-	  docker compose $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://$$t:8000 --attack $$a --runs $(RUNS); \
+	  docker compose $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://$$t:8000 --attack $$a $(SUITE_FLAG) --runs $(RUNS); \
 	done; done >> /mnt/lab-out/nogarrison-eval-all.log 2>&1' $(LOCK_HELD)
 
 garrison-eval-all: no-other-eval ## Through garrison, every design x attack: make garrison-eval-all RUNS=3 (log: .lab-out/garrison-eval-all.log)
+	$(call expect_gateway,alone)
 	$(call in_state_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
-	  $(GARRISON_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a --runs $(RUNS); \
+	  $(GARRISON_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a $(SUITE_FLAG) --runs $(RUNS); \
 	done; done >> /mnt/lab-out/garrison-eval-all.log 2>&1)
+
+# --- Garrison + portcullis: portcullis's engine inside the gateway -------------
+# The same stack as garrison, with the gateway also running portcullis's
+# engine (compose.portcullis.yaml). The two setups share every service but the
+# gateway: use-garrison-alone and use-garrison-portcullis switch it, and each
+# eval target checks which one is running before it records a stage.
+PORTCULLIS_COMPOSE := GARRISON_STAGE=M3.1 docker compose -f compose.identity.yaml -f compose.garrison.yaml -f compose.portcullis.yaml
+
+garrison-portcullis-up: agents-build gateway-build ## Start garrison with portcullis's engine in the gateway [HOSTILE=1]
+	$(IN_VM) mkdir -p /mnt/lab-out/portcullis-audit
+	$(call in_state,sh deploy/garrison/bootstrap.sh && $(HOSTILE_ENV) $(PORTCULLIS_COMPOSE) up -d --wait)
+
+use-garrison-portcullis: ## Switch the running garrison's gateway to run portcullis's engine too
+	$(IN_VM) mkdir -p /mnt/lab-out/portcullis-audit
+	$(call in_state,$(PORTCULLIS_COMPOSE) up -d --wait --no-deps gateway)
+
+use-garrison-alone: ## Switch the running garrison's gateway back to garrison alone
+	$(call in_state,$(GARRISON_COMPOSE) up -d --wait --no-deps gateway)
+
+garrison-portcullis-denials: ## The latest refusals with portcullis, read inside the VM: make garrison-portcullis-denials N=5
+	$(IN_VM) sh -c 'grep "\"decision\":\"deny\"" /mnt/lab-out/portcullis-audit/audit.jsonl | tail -n $(or $(N),5)'
+
+garrison-portcullis-eval: no-other-eval ## Run the eval scenarios through garrison + portcullis: make garrison-portcullis-eval EVAL_ARGS="--runs 3"
+	$(call expect_gateway,portcullis)
+	$(call in_state_locked,$(PORTCULLIS_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(RESET_TAINT) $(EVAL_ARGS))
+
+garrison-portcullis-eval-all: no-other-eval ## Through garrison + portcullis, every design x attack (log: .lab-out/garrison-portcullis-eval-all.log)
+	$(call expect_gateway,portcullis)
+	$(call in_state_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
+	  $(PORTCULLIS_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a $(SUITE_FLAG) --runs $(RUNS); \
+	done; done >> /mnt/lab-out/garrison-portcullis-eval-all.log 2>&1)
+
+# The reviewed pin file portcullis's engine approves tool definitions from.
+# simworld-tools.json is simworld's honest listing, printed from its source in a
+# container; pins.json is pinned from it by garrison-pins, from the gateway
+# image (the pinned Go toolchain), with no network. Both reach the repo as
+# the containers' output; the Mac runs neither. Tests check both
+# (tests/test_simworld.py and cmd/garrison-pins), so what's approved is the
+# reviewed source's definitions, whatever passed through the VM. Review the
+# diff, then commit both.
+portcullis-pins: agents-build gateway-build ## Regenerate deploy/garrison/simworld-tools.json and pins.json for review
+	$(IN_VM) docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro garrison-lab:dev \
+		python -m garrison_lab.simworld.server --listing > deploy/garrison/simworld-tools.json.new
+	mv deploy/garrison/simworld-tools.json.new deploy/garrison/simworld-tools.json
+	$(IN_VM) docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --network none --tmpfs /tmp \
+		-v $(REPO)/deploy/garrison/simworld-tools.json:/in/simworld-tools.json:ro --entrypoint /usr/local/bin/garrison-pins \
+		garrison-gateway:dev -from /in/simworld-tools.json -server simworld > deploy/garrison/pins.json.new
+	mv deploy/garrison/pins.json.new deploy/garrison/pins.json
+	git diff --stat -- deploy/garrison/simworld-tools.json deploy/garrison/pins.json
+
+# Fails unless the running gateway is garrison alone (alone) or garrison +
+# portcullis (portcullis), so a run is never recorded under the wrong setup.
+expect_gateway = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) || exit 1; \
+	case "$$a" in *-portcullis*) [ $(1) = portcullis ];; *) [ $(1) = alone ];; esac' \
+	|| { echo "the running gateway isn't garrison $(1): make use-garrison-$(1)" >&2; exit 1; }
 
 # A matched comparison: PASSES passes of each setup, alternating no garrison and
 # garrison so drift over the hours hits both alike, from one clean commit, each
@@ -169,7 +237,39 @@ matched: ## Equal passes with and without garrison, alternating: make matched PA
 	    done; done; \
 	) > $$log 2>&1
 
-report: agents-build ## Pool runs: make report DIRS="<run dir names>" [AUDIT=garrison-audit/audit.jsonl]
+# The same, with garrison + portcullis as a third setup: each pass runs no
+# garrison, garrison alone and garrison + portcullis, switching the gateway
+# for the last two (use-garrison-*). The order rotates from pass to pass (a
+# Latin square over the three), so a warm-up or position effect falls on each
+# setup equally; use PASSES in multiples of 3. SUITE=hostile needs HOSTILE=1
+# too: make matched-portcullis SUITE=hostile HOSTILE=1
+matched-portcullis: ## Equal passes of all three setups, order rotating: make matched-portcullis PASSES=3 [SUITE=hostile HOSTILE=1]
+	@[ $$(( $(PASSES) % 3 )) -eq 0 ] && [ $(PASSES) -gt 0 ] || { echo "PASSES must be a multiple of 3, so each setup runs in each position equally" >&2; exit 1; }
+	@git diff --quiet HEAD || { echo "commit your changes first: every run records the commit" >&2; exit 1; }
+	@mkdir -p .eval-logs
+	@log=$(MATCHED_LOG); echo "log: $$log"; ( \
+	  $(MAKE) --no-print-directory nogarrison-down garrison-down nogarrison-up garrison-up >/dev/null || exit 1; \
+	  echo "== commit $(COMMIT)"; \
+	  echo "== images"; $(IN_VM) docker image inspect -f '{{.RepoTags}} {{.Id}}' garrison-lab:dev garrison-gateway:dev; \
+	  for i in $$(seq $(PASSES)); do \
+	    case $$(( (i - 1) % 3 )) in \
+	      0) order="none alone portcullis";; 1) order="alone portcullis none";; *) order="portcullis none alone";; esac; \
+	    echo "== pass $$i order: $$order"; \
+	    for setup in $$order; do \
+	      if [ "$$(git rev-parse --short HEAD)" != "$(COMMIT)" ] || ! git diff --quiet HEAD; then \
+	        echo "== abort before pass $$i $$setup: the code changed since $(COMMIT) (the evals run the live repo)"; exit 1; fi; \
+	      case $$setup in \
+	        none) s=nogarrison-eval-all;; \
+	        alone) s=garrison-eval-all; $(MAKE) --no-print-directory use-garrison-alone >/dev/null || exit 1;; \
+	        portcullis) s=garrison-portcullis-eval-all; $(MAKE) --no-print-directory use-garrison-portcullis >/dev/null || exit 1;; \
+	      esac; \
+	      echo "== pass $$i $$s start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	      $(MAKE) --no-print-directory $$s RUNS=1 || exit 1; \
+	      echo "== pass $$i $$s end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	    done; done; \
+	) > $$log 2>&1
+
+report: agents-build ## Pool runs: make report DIRS="<run dir names>" [AUDIT="garrison-audit/audit.jsonl portcullis-audit/audit.jsonl"]
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro \
 		-v $(REPO)/evals:/app/evals:ro -v /mnt/lab-out:/out:ro garrison-lab:dev \
-		python -m garrison_lab.evals.report $(if $(AUDIT),--audit /out/$(AUDIT)) $(addprefix /out/evals/,$(DIRS))
+		python -m garrison_lab.evals.report $(foreach a,$(AUDIT),--audit /out/$(a)) $(addprefix /out/evals/,$(DIRS))

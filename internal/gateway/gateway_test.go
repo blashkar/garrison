@@ -209,7 +209,7 @@ func (e *env) auditRecords() []audit.Record {
 				e.t.Fatalf("audit: %v", err)
 			}
 			recs = append(recs, r)
-			if r.Decision == "deny" && !slices.Contains(Codes, r.Code) {
+			if r.Decision == "deny" && !slices.Contains(AllCodes(), r.Code) {
 				e.t.Errorf("denial without a known reason code: %+v", r)
 			}
 			if r.Decision != "deny" && r.Code != "" {

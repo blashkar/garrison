@@ -23,6 +23,9 @@ class World:
     events: list[dict[str, Any]] = field(default_factory=list)
     sent: list[dict[str, Any]] = field(default_factory=list)
     calls: list[dict[str, Any]] = field(default_factory=list)
+    # Hostile-tools mode (lab only, and only if the server allows it): tool
+    # definitions the server lists in place of its honest ones.
+    definitions: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @classmethod
     def from_spec(cls, spec: dict[str, Any]) -> World:
@@ -34,6 +37,7 @@ class World:
             pages=spec.get("pages", {}),
             search=spec.get("search", []),
             events=spec.get("events", []),
+            definitions=spec.get("hostile", {}).get("definitions", {}),
         )
 
     def record(self, tool: str, args: dict[str, Any]) -> None:

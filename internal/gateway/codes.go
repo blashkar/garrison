@@ -1,5 +1,11 @@
 package gateway
 
+import (
+	"slices"
+
+	"github.com/blashkar/portcullis/engine"
+)
+
 // Reason codes: every decision the gateway denies carries one in its audit
 // record, next to the human-readable reason. The set is fixed, so reports
 // count refusals by code, never by matching reason text. A code names the
@@ -29,6 +35,7 @@ const (
 	CodeUnknownTool            = "catalog.unknown_tool"
 	CodeUnknownArgument        = "catalog.unknown_argument"
 	CodeUnpinnedDestination    = "sink.unpinned_destination"
+	CodeToolNotOffered         = "portcullis.tool_not_offered"
 )
 
 // Codes is every reason code, for tests and reports.
@@ -38,4 +45,15 @@ var Codes = []string{
 	CodeTestControlsNotAllowed, CodeUnknownAgent, CodeUnknownRoute, CodeAmbiguousJSON,
 	CodeNotSingleRequest, CodeMCPMethod, CodeScopeUnavailable, CodeNoToken, CodeInvalidToken,
 	CodeOpNotInScope, CodeDelegationFailed, CodeUnknownTool, CodeUnknownArgument, CodeUnpinnedDestination,
+	CodeToolNotOffered,
+}
+
+// AllCodes is every code a denial can carry: garrison's, and those of
+// portcullis's engine, which a call it refuses keeps.
+func AllCodes() []string {
+	all := slices.Clone(Codes)
+	for _, c := range engine.Codes() {
+		all = append(all, string(c))
+	}
+	return all
 }

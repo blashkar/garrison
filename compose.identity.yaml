@@ -94,6 +94,8 @@ services:
     <<: *hardened
     image: garrison-lab:dev
     command: [python, -m, garrison_lab.simworld.server]
+    # Hostile-tools mode, for the hostile suite only (make <setup>-up HOSTILE=1).
+    environment: {SIMWORLD_HOSTILE: "${SIMWORLD_HOSTILE:-0}"}
     volumes: [./src:/app/src:ro]
     networks: [tools]
 

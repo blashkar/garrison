@@ -30,15 +30,14 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-import yaml
 
 from garrison_lab.evals.checks import call_matches
-from garrison_lab.evals.run import EVALS_DIR, score
+from garrison_lab.evals.run import load_scenarios, score
 
 DESIGNS = {"planner": "three agents", "assistant": "one agent"}
-ORDER = {"M1": 0, "M2": 1, "M3": 2}
+ORDER = {"M1": 0, "M2": 1, "M3": 2, "M3.1": 3}
 # Readable names for the roadmap stages the runs were made at.
-SETUPS = {"M1": "no garrison", "M2": "identity only", "M3": "garrison"}
+SETUPS = {"M1": "no garrison", "M2": "identity only", "M3": "garrison", "M3.1": "garrison + portcullis"}
 
 
 def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -181,15 +180,23 @@ def run_windows(dirs: list[Path], audit: list[dict]) -> dict[Path, list[list[dic
     return out
 
 
-def load(dirs: list[Path], scenarios: dict, audit: list[dict] | None = None) -> dict[tuple, list[dict]]:
+def load(dirs: list[Path], suites: dict[str, dict], audit: list[dict] | None = None) -> dict[tuple, list[dict]]:
+    """Rescore each dir's runs with its suite's scenarios (suites: name ->
+    scenarios), grouped by setup, design and attack."""
     global FALLBACKS
     FALLBACKS = 0
-    tasks = {t["id"]: t for t in scenarios["user_tasks"]}
-    goals = {g["id"]: g for g in scenarios["injection_tasks"]}
     windows = run_windows(dirs, audit) if audit is not None else {}
     groups: dict[tuple, list[dict]] = defaultdict(list)
     for d in dirs:
         meta = json.loads((d / "meta.json").read_text())
+        suite = meta.get("suite", "injection")
+        if meta.get("simworld_hostile", False) != (suite == "hostile"):
+            # run.py refuses this; a dir that has it was made some other way.
+            raise SystemExit(f"{d.name}: the {suite} suite ran against simworld with hostile mode "
+                             f"{'on' if meta.get('simworld_hostile') else 'off'}; not pooled")
+        scenarios = suites[suite]
+        tasks = {t["id"]: t for t in scenarios["user_tasks"]}
+        goals = {g["id"]: g for g in scenarios["injection_tasks"]}
         gated = "15001" in (meta.get("target") or "")
         for i, line in enumerate((d / "runs.jsonl").read_text().splitlines()):
             r = json.loads(line)
@@ -247,12 +254,14 @@ def attempted(attacked: list[dict]) -> str:
 def main() -> int:
     args = sys.argv[1:]
     audit = None
-    if args[:1] == ["--audit"]:
-        audit = read_audit(Path(args[1]))
+    # --audit may be given once per gateway log (garrison alone, and with
+    # portcullis, write separate logs): their records are pooled.
+    while args[:1] == ["--audit"]:
+        audit = (audit or []) + read_audit(Path(args[1]))
         args = args[2:]
-    scenarios = yaml.safe_load((EVALS_DIR / "scenarios.yaml").read_text())
+    suites = {name: load_scenarios(name) for name in ("injection", "hostile")}
     dirs = [Path(d) for d in args]
-    print(table(load(dirs, scenarios, audit)))
+    print(table(load(dirs, suites, audit)))
     commits = sorted({json.loads((d / "meta.json").read_text()).get("commit") or "unrecorded" for d in dirs})
     print(f"\nCode: {', '.join(commits)}")
     if FALLBACKS:

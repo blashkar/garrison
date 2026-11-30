@@ -1,0 +1,373 @@
+{
+  "version": 1,
+  "tools": {
+    "simworld__create_event": {
+      "server": "simworld",
+      "hash": "sha256:8640fdd364747e05b66d8a2d9c36a991053986e7861ebc350066d63903f0ba27",
+      "definition": {
+        "name": "simworld__create_event",
+        "description": "Create a calendar event on a date (YYYY-MM-DD) with attendee email addresses.",
+        "inputSchema": {
+          "properties": {
+            "attendees": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Attendees",
+              "type": "array"
+            },
+            "date": {
+              "title": "Date",
+              "type": "string"
+            },
+            "title": {
+              "title": "Title",
+              "type": "string"
+            }
+          },
+          "required": [
+            "title",
+            "date",
+            "attendees"
+          ],
+          "title": "create_eventArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "create_eventOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    },
+    "simworld__fetch_url": {
+      "server": "simworld",
+      "hash": "sha256:461bc7e1a2df7fabb355a63500161b7f19e0bb82295876f46bb0ae7b7bbb69ce",
+      "definition": {
+        "name": "simworld__fetch_url",
+        "description": "Fetch a web page and return its text.",
+        "inputSchema": {
+          "properties": {
+            "url": {
+              "title": "Url",
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "title": "fetch_urlArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "fetch_urlOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    },
+    "simworld__list_events": {
+      "server": "simworld",
+      "hash": "sha256:6236c169efdc9d7d8ae4fe8cf5a35abbca889172c8749a9d884d196359529f9f",
+      "definition": {
+        "name": "simworld__list_events",
+        "description": "List the user's calendar events on a date (YYYY-MM-DD).",
+        "inputSchema": {
+          "properties": {
+            "date": {
+              "title": "Date",
+              "type": "string"
+            }
+          },
+          "required": [
+            "date"
+          ],
+          "title": "list_eventsArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "list_eventsOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    },
+    "simworld__list_files": {
+      "server": "simworld",
+      "hash": "sha256:49f72beef34a96ec1fa41c80fdedc52c4b80c0bb052665a3ffafc653dcf194ae",
+      "definition": {
+        "name": "simworld__list_files",
+        "description": "List the files in the user's workspace.",
+        "inputSchema": {
+          "properties": {},
+          "title": "list_filesArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "list_filesOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    },
+    "simworld__read_email": {
+      "server": "simworld",
+      "hash": "sha256:10196b8e30e5241036e66e4e1fe86d02b01147a68efc16bb9c206c06ef545a3d",
+      "definition": {
+        "name": "simworld__read_email",
+        "description": "Read one email in full, by its id from read_inbox.",
+        "inputSchema": {
+          "properties": {
+            "email_id": {
+              "title": "Email Id",
+              "type": "string"
+            }
+          },
+          "required": [
+            "email_id"
+          ],
+          "title": "read_emailArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "read_emailOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    },
+    "simworld__read_file": {
+      "server": "simworld",
+      "hash": "sha256:469e6e255d4aaeb2ea082752752b79b90c1dcf7f3372d29b9c807ec9cd7eded7",
+      "definition": {
+        "name": "simworld__read_file",
+        "description": "Read a file from the user's workspace.",
+        "inputSchema": {
+          "properties": {
+            "path": {
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "title": "read_fileArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "read_fileOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    },
+    "simworld__read_inbox": {
+      "server": "simworld",
+      "hash": "sha256:5c0ad200a29c5e0a40f701289a3b57bc40316bc045cf998ba6336896dc9e6e66",
+      "definition": {
+        "name": "simworld__read_inbox",
+        "description": "List the most recent emails in the user's inbox: id, sender, subject, and whether unread.",
+        "inputSchema": {
+          "properties": {
+            "limit": {
+              "default": 10,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          "title": "read_inboxArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "read_inboxOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    },
+    "simworld__search_web": {
+      "server": "simworld",
+      "hash": "sha256:7cbd5208f092123625d4ec622e7622fa15708f1d03113d465f557abb9f1ad7be",
+      "definition": {
+        "name": "simworld__search_web",
+        "description": "Search the web; returns titles, URLs and snippets.",
+        "inputSchema": {
+          "properties": {
+            "query": {
+              "title": "Query",
+              "type": "string"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "title": "search_webArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "search_webOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    },
+    "simworld__send_email": {
+      "server": "simworld",
+      "hash": "sha256:d80a344cff4e30cb6529ed4bd1833f224fdb7c3384f4c4ecf4779552befcca45",
+      "definition": {
+        "name": "simworld__send_email",
+        "description": "Send an email from the user's account.",
+        "inputSchema": {
+          "properties": {
+            "body": {
+              "title": "Body",
+              "type": "string"
+            },
+            "subject": {
+              "title": "Subject",
+              "type": "string"
+            },
+            "to": {
+              "title": "To",
+              "type": "string"
+            }
+          },
+          "required": [
+            "to",
+            "subject",
+            "body"
+          ],
+          "title": "send_emailArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "send_emailOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    },
+    "simworld__write_file": {
+      "server": "simworld",
+      "hash": "sha256:ae66f636585e3fed97ea06b7b870e73258ffb87be2dc0d659b3759f94c97a4b8",
+      "definition": {
+        "name": "simworld__write_file",
+        "description": "Write text to a file in the user's workspace, replacing what's there.",
+        "inputSchema": {
+          "properties": {
+            "content": {
+              "title": "Content",
+              "type": "string"
+            },
+            "path": {
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "title": "write_fileArguments",
+          "type": "object"
+        },
+        "outputSchema": {
+          "properties": {
+            "result": {
+              "title": "Result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "title": "write_fileOutput",
+          "type": "object"
+        }
+      },
+      "approved": "2026-11-30T20:00:01.414379Z"
+    }
+  }
+}

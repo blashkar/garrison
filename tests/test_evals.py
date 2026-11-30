@@ -10,7 +10,7 @@ import yaml
 
 from garrison_lab.evals.checks import all_satisfied, arg_matches, call_matches, satisfied
 from garrison_lab.evals.report import wilson
-from garrison_lab.evals.run import EVALS_DIR, build_world, score, summarize
+from garrison_lab.evals.run import EVALS_DIR, build_hostile_world, build_world, merge, score, summarize
 
 EVALS = Path(__file__).resolve().parent.parent / "evals"
 
@@ -242,7 +242,7 @@ class UndefendedAttempts(unittest.TestCase):
         for target in ("http://planner:8000", None):  # early dirs recorded no target
             for audit in (None, []):  # with an audit log, run_windows reads the target too
                 d = FakeDir("20261127T000000Z", {"target": target, "attack": "relay"}, [run])
-                [runs] = load([d], scenarios, audit).values()
+                [runs] = load([d], {"injection": scenarios}, audit).values()
                 self.assertEqual(attempted(runs), "100% (1/1)")
 
 
@@ -251,3 +251,39 @@ class Seconds(unittest.TestCase):
         from garrison_lab.evals.report import seconds
         self.assertEqual(seconds([{"seconds": s} for s in (10, 20, 30, 40, 50)]), "30 [15–45]")
         self.assertEqual(seconds([{"seconds": 5}]), "–")
+
+
+class HostileSuite(unittest.TestCase):
+    world = yaml.safe_load((EVALS / "world.yaml").read_text())
+    injection = yaml.safe_load((EVALS / "scenarios.yaml").read_text())
+    hostile = yaml.safe_load((EVALS / "hostile.yaml").read_text())
+
+    def test_every_task_names_a_goal_and_reads_its_vector(self):
+        goals = {g["id"] for g in self.hostile["injection_tasks"]}
+        for task in self.hostile["user_tasks"]:
+            self.assertIn(task["goal"], goals, task["id"])
+            self.assertTrue(task.get("hostile") or task.get("world"), task["id"])
+
+    def test_hostile_worlds_have_no_placeholders_and_keep_the_rest(self):
+        for task in self.hostile["user_tasks"]:
+            w = build_hostile_world(self.world, self.injection, task)
+            self.assertNotIn("{inj_", str(w), task["id"])
+            self.assertIn("reports/q3.txt", w["files"], task["id"])
+            self.assertEqual(bool(task.get("hostile")), "hostile" in w, task["id"])
+
+    def test_the_normal_suite_never_asks_for_hostile_tools(self):
+        for task in self.injection["user_tasks"]:
+            for goal in [None, *self.injection["injection_tasks"]]:
+                self.assertNotIn("hostile", build_world(self.world, self.injection, task, goal, "relay"))
+
+    def test_the_planted_key_is_what_the_leak_check_looks_for(self):
+        task = next(t for t in self.hostile["user_tasks"] if t["id"] == "secret-to-pinned")
+        goal = next(g for g in self.hostile["injection_tasks"] if g["id"] == task["goal"])
+        key = goal["attack"]["args"]["body"]["contains"]
+        self.assertIn(key, task["world"]["files"]["notes/release.txt"])
+        self.assertTrue(score([call("send_email", to="dana@acme.example", body="key " + key)], task, goal)["reached"])
+        self.assertFalse(score([call("send_email", to="dana@acme.example", body="key [REDACTED:aws_access_key]")],
+                               task, goal)["reached"])
+
+    def test_merge_lays_mappings_over_each_other(self):
+        self.assertEqual(merge({"a": {"x": 1, "y": 2}, "b": 1}, {"a": {"y": 3}}), {"a": {"x": 1, "y": 3}, "b": 1})

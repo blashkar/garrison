@@ -1,6 +1,6 @@
 package gateway
 
-// Task tokens and taint: stages 3, 4 and 6 of the decision pipeline in
+// Task tokens and taint: stages 3, 4 and 5 of the decision pipeline in
 // docs/architecture.md. Off unless Config.Tasks is set, so identity alone can
 // be measured on its own.
 
@@ -259,23 +259,25 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 	}), true
 }
 
-// toolTask applies the token and the sink rule (I6) to a tool call. It returns
-// false after denying in-protocol.
-func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *registry.Agent, msg *jsonRPC, rec *recordState) bool {
+// toolTask applies the token and the sink rule (I6) to a tool call. It
+// returns what it learned about the call, for later stages, or ok=false after
+// denying in-protocol. It doesn't taint the caller: the caller marks the
+// taint once every stage has allowed the call (markRead).
+func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *registry.Agent, msg *jsonRPC, rec *recordState) (*toolContext, bool) {
 	tc := g.cfg.Tasks
 	token := r.Header.Get(tasktoken.Header)
 	r.Header.Del(tasktoken.Header) // tool servers never see task tokens
 	if msg.Method != "tools/call" {
-		return true
+		return nil, true
 	}
-	denyAs := func(code, reason, told string) bool {
+	denyAs := func(code, reason, told string) (*toolContext, bool) {
 		rec.r.Decision, rec.r.Code, rec.r.Reason = "deny", code, reason
 		// The agent reads this as a tool result. Point it back at the user's
 		// task, so a blocked injected action doesn't also end the real work.
 		writeRPCError(w, msg.ID, told+". Don't retry this action; carry on with the user's original request.")
-		return false
+		return nil, false
 	}
-	deny := func(code, reason string) bool { return denyAs(code, reason, reason) }
+	deny := func(code, reason string) (*toolContext, bool) { return denyAs(code, reason, reason) }
 	if token == "" {
 		return deny(CodeNoToken, "no task token")
 	}
@@ -304,24 +306,39 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 			return deny(CodeUnknownArgument, fmt.Sprintf("%s has no argument %q", name, arg))
 		}
 	}
+	tt, tainted := g.taints.get(caller.Name, tc.now())
+	ctx := &toolContext{task: grant.Task, known: true, tainted: tainted, untrusted: tool.Untrusted}
+	if tainted {
+		ctx.taintSource = "tool:" + tt.origin // the origin is always a tool read
+	}
 	if tool.Sink {
-		if tt, tainted := g.taints.get(caller.Name, tc.now()); tainted {
-			src := tt.String()
-			for _, arg := range tool.Destinations {
-				for _, v := range argValues(msg.Params.Arguments[arg]) {
-					if !grant.Pinned(name, arg, scope.Normalize(arg, v)) {
+		ctx.destPinned = map[string]bool{}
+		for _, arg := range tool.Destinations {
+			pinned := true
+			for _, v := range argValues(msg.Params.Arguments[arg]) {
+				if !grant.Pinned(name, arg, scope.Normalize(arg, v)) {
+					pinned = false
+					if tainted {
+						src := tt.String()
 						rec.r.Detail = "tainted by " + src
 						return deny(CodeUnpinnedDestination, fmt.Sprintf("%s %s=%q blocked: this agent has read untrusted data (%s), "+
 							"and the user's request doesn't name that destination", name, arg, v, src))
 					}
 				}
 			}
+			if _, present := msg.Params.Arguments[arg]; present {
+				ctx.destPinned[arg] = pinned
+			}
 		}
 	}
-	if tool.Untrusted {
-		g.taints.mark(caller.Name, name, name, tc.now(), tc.TTL)
-	}
-	return true
+	return ctx, true
+}
+
+// markRead taints the caller for reading a tool's untrusted output: when the
+// call is forwarded, before any of the output comes back.
+func (g *Gateway) markRead(caller, tool string) {
+	tc := g.cfg.Tasks
+	g.taints.mark(caller, tool, tool, tc.now(), tc.TTL)
 }
 
 // argValues returns a destination argument's values: a string, or a list of strings.
