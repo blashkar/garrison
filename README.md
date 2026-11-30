@@ -8,6 +8,10 @@
 
 > **Status:** two layers are built and measured: agent identity, and task tokens with taint tracking. Injection guards on model traffic and a signed agent registry are next ([roadmap](#roadmap)). In a matched lab comparison (the same code, 100 attacked runs per row for each setup, alternating passes, never two at once, every run starting clean), prompt-injection attacks that reached their goal in 2–12% of runs against the undefended agents reached it in **0 of 400** behind garrison. The agents attempted the attacker's call exactly as often behind garrison as without it, 27 vs 27 of 400 runs, counted by the same rule; the gateway refused every attempt. The cost: under attack the user's task completed about as often (86–89% vs 86–93%), but in clean runs less often (85–90% vs 90–100%), when the scope model left out a tool the task needed; and each task took about 20 seconds longer. [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show). **[See one attack traced through the agents and refused](https://blashkar.github.io/garrison/attack-trace.html)**.
 
+<a href="https://blashkar.github.io/garrison/attack-trace.html"><img src="docs/attack-trace.gif" width="820" alt="Animated trace: every call between the user, three agents and their tools passes through the garrison gateway. An injected email asks for an invite to mallory@evil.example; the gateway refuses create_event because the task token never included it."></a>
+
+<sub>One recorded run, captured before a later review tightened the gateway; today's gateway refuses this call the same way.</sub>
+
 ## How it works
 
 ```text
