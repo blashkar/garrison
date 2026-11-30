@@ -186,6 +186,16 @@ func (r *Registry) Names() []string {
 // Tool returns the catalog entry for a tool, or nil.
 func (r *Registry) Tool(name string) *Tool { return r.tools[name] }
 
+// ToolNames returns every catalog tool's name, sorted.
+func (r *Registry) ToolNames() []string {
+	names := make([]string, 0, len(r.tools))
+	for n := range r.tools {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
 // HasCatalog reports whether the registry describes its tools, which task
 // scoping needs.
 func (r *Registry) HasCatalog() bool { return len(r.tools) > 0 }

@@ -41,6 +41,26 @@ type Record struct {
 	Args   map[string]any `json:"args,omitzero"`
 	Status int            `json:"status,omitempty"` // HTTP status returned to the caller
 	Millis int64          `json:"ms"`
+	// Portcullis is what portcullis's engine decided, when it runs: on a
+	// decision, about the call; on a completion, about the tool's response.
+	Portcullis *Engine `json:"portcullis,omitempty"`
+}
+
+// Engine is one of portcullis's decisions, as returned by its engine: codes,
+// the rule and finding kinds, never a secret or a withheld result.
+type Engine struct {
+	Code     string    `json:"code"`
+	Rule     string    `json:"rule,omitempty"`
+	Findings []string  `json:"findings,omitempty"`
+	Would    string    `json:"would,omitempty"` // what a log_only rule would have done
+	Approval *Approval `json:"approval,omitempty"`
+}
+
+// Approval is how a call that needed a person's approval ended.
+type Approval struct {
+	Outcome  string `json:"outcome"`
+	By       string `json:"by,omitempty"`
+	WaitedMs int64  `json:"waited_ms"`
 }
 
 // Log writes records as JSON lines. Safe for concurrent use.

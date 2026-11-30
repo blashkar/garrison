@@ -51,6 +51,9 @@ type Config struct {
 	// from the same clean state. Off in any real deployment: taint must
 	// never be dropped early (see taints).
 	TestControls bool
+	// Portcullis runs portcullis's engine on tool calls, results and
+	// listings, after garrison's own checks. Nil: garrison alone.
+	Portcullis *PortcullisConfig
 }
 
 // Gateway is an http.Handler. Serve it behind a TLS listener that requires and
@@ -62,6 +65,8 @@ type Gateway struct {
 	tools  *httputil.ReverseProxy
 	agents map[string]*httputil.ReverseProxy
 	taints taints
+	// offered is the tools portcullis offered on the latest listing.
+	offered offered
 }
 
 // New builds a gateway from a validated registry.
@@ -73,6 +78,14 @@ func New(cfg Config) (*Gateway, error) {
 	if cfg.Tasks != nil && cfg.Tasks.TTL <= 0 {
 		return nil, errors.New("task tokens need a positive TTL") // taint lasts one TTL
 	}
+	if p := cfg.Portcullis; p != nil {
+		if p.Engine == nil || p.Server == "" {
+			return nil, errors.New("portcullis needs an engine and a server name")
+		}
+		if err := checkPortcullisNames(cfg.Registry); err != nil {
+			return nil, err
+		}
+	}
 	var err error
 	if g.model, err = proxyTo(cfg.Registry.ModelURL, "/model", nil); err != nil {
 		return nil, fmt.Errorf("model upstream: %w", err)
@@ -82,7 +95,7 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	// Every tool response is read whole, checked and re-encoded before an
 	// agent gets any of it (screenToolResponse), so nothing streams.
-	g.tools.ModifyResponse = screenToolResponse
+	g.tools.ModifyResponse = g.screenToolResponse
 	g.tools.FlushInterval = 0
 	for _, name := range cfg.Registry.Names() {
 		a := cfg.Registry.ByName(name)
@@ -133,6 +146,8 @@ type recordState struct {
 	committed bool
 	// done is added to the completion record: what a forwarded request did.
 	done string
+	// engine is portcullis's decision on the response, for the completion.
+	engine *audit.Engine
 }
 
 func (s *recordState) deny(status int, code, reason string) {
@@ -200,7 +215,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		done := audit.Record{ID: rec.ID, Type: audit.Completion, Time: time.Now().UTC(), Caller: rec.Caller,
-			Route: rec.Route, Target: rec.Target, Detail: st.done, Status: rw.status, Millis: time.Since(start).Milliseconds()}
+			Route: rec.Route, Target: rec.Target, Detail: st.done, Status: rw.status, Millis: time.Since(start).Milliseconds(),
+			Portcullis: st.engine}
 		if err := g.cfg.Audit.Write(done); err != nil {
 			slog.Error("audit write failed", "err", err)
 		}
@@ -348,18 +364,12 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	}
 	// One parse: the request is decoded once, checked as decoded, and what's
 	// forwarded is encoded from that same decode, not the bytes that came in.
-	msg, forward, err := decodeRPC(body)
+	msg, env, err := decodeRPC(body)
 	if err != nil {
 		// A batch or malformed body: refuse rather than forward what wasn't inspected.
 		st.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
 		return
 	}
-	r.Body = io.NopCloser(bytes.NewReader(forward))
-	r.ContentLength = int64(len(forward))
-	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
-	// The response is checked as bytes, so it must come as bytes.
-	r.Header.Set("Accept-Encoding", "identity")
-	r = r.WithContext(context.WithValue(r.Context(), toolCallKey{}, &pendingCall{id: msg.ID, method: msg.Method, st: st}))
 	rec.Method = msg.Method
 	if !mcpMethods[msg.Method] {
 		// resources/read, prompts/get and the rest aren't inspected or tainted,
@@ -381,9 +391,48 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 			return
 		}
 	}
-	if g.cfg.Tasks != nil && !g.toolTask(w, r, agent, msg, st) {
+	var tc *toolContext
+	if g.cfg.Tasks != nil {
+		if tc, ok = g.toolTask(w, r, agent, msg, st); !ok {
+			return
+		}
+	}
+	pc := &pendingCall{id: msg.ID, method: msg.Method, st: st}
+	if g.cfg.Portcullis != nil && msg.Method == "tools/call" {
+		call := g.engineCall(rec.Caller, msg, tc, rec.ID)
+		args, ok := g.checkCall(r.Context(), w, msg, call, st)
+		if !ok {
+			return
+		}
+		// What's forwarded is exactly what the engine checked.
+		if err := setArgs(env, args); err != nil {
+			st.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
+			return
+		}
+		pc.call = &call
+	}
+	// One parse: what's forwarded is encoded from the decode that was checked,
+	// not the bytes that came in.
+	forward, err := encodeJSON(env)
+	if err != nil {
+		st.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
 		return
 	}
+	r.Body = io.NopCloser(bytes.NewReader(forward))
+	r.ContentLength = int64(len(forward))
+	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
+	// The response is checked as bytes, so it must come as bytes.
+	r.Header.Set("Accept-Encoding", "identity")
+	if tc != nil && tc.untrusted {
+		// Tainted before forwarding, so before any of the output comes back.
+		g.markRead(agent.Name, msg.Params.Name)
+	}
+	if tc != nil && g.cfg.Portcullis != nil {
+		// What portcullis finds in the response taints the caller too.
+		name, tool := agent.Name, msg.Params.Name
+		pc.taint = func() { g.markRead(name, tool) }
+	}
+	r = r.WithContext(context.WithValue(r.Context(), toolCallKey{}, pc))
 	rec.Decision = "allow"
 	if !st.commit() {
 		return
@@ -393,9 +442,9 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 
 // decodeRPC decodes a single JSON-RPC request once, keeping numbers exactly
 // as written (json.Number), and returns what the gateway reads of it and the
-// bytes to forward, encoded from the same decode. Anything that isn't one
-// JSON object with object-shaped params and arguments is an error.
-func decodeRPC(body []byte) (*jsonRPC, []byte, error) {
+// decoded request, which is what gets encoded and forwarded. Anything that
+// isn't one JSON object with object-shaped params and arguments is an error.
+func decodeRPC(body []byte) (*jsonRPC, map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var env map[string]any
@@ -435,13 +484,7 @@ func decodeRPC(body []byte) (*jsonRPC, []byte, error) {
 			}
 		}
 	}
-	var out bytes.Buffer
-	enc := json.NewEncoder(&out)
-	enc.SetEscapeHTML(false) // forward "<" as "<": the server reads the same string either way
-	if err := enc.Encode(env); err != nil {
-		return nil, nil, err
-	}
-	return msg, bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
+	return msg, env, nil
 }
 
 // destinationArgs returns the catalog's destination arguments of a tool call:

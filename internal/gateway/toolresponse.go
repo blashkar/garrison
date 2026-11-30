@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/blashkar/portcullis/engine"
+
 	"github.com/blashkar/garrison/internal/strictjson"
 )
 
@@ -23,6 +25,12 @@ type pendingCall struct {
 	id     json.RawMessage
 	method string
 	st     *recordState
+	// call is the call portcullis checked, when it runs, for screening the
+	// result with the same context.
+	call *engine.Call
+	// taint, if set, taints the caller: portcullis found something in the
+	// response.
+	taint func()
 }
 
 // screenToolResponse reads a tool server's response whole and passes on only
@@ -31,7 +39,7 @@ type pendingCall struct {
 // compressed, streamed, not JSON, ambiguous JSON) becomes an error the agent
 // can read, never the original bytes. Taint was marked when the call was
 // decided, whatever happens here.
-func screenToolResponse(resp *http.Response) error {
+func (g *Gateway) screenToolResponse(resp *http.Response) error {
 	tc, _ := resp.Request.Context().Value(toolCallKey{}).(*pendingCall)
 	if tc == nil {
 		return replaceWithError(resp, nil, "", "garrison: tool response not inspected")
@@ -74,13 +82,23 @@ func screenToolResponse(resp *http.Response) error {
 	if err := dec.Decode(&msg); err != nil {
 		return refuse("not a single JSON-RPC response")
 	}
-	var out bytes.Buffer
-	enc := json.NewEncoder(&out)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(msg); err != nil {
+	if g.cfg.Portcullis != nil {
+		var why string
+		switch {
+		case tc.method == "tools/call" && tc.call != nil:
+			why = g.screenResult(resp.Request.Context(), msg, tc)
+		case tc.method == "tools/list":
+			why = g.checkListing(resp.Request.Context(), msg, tc)
+		}
+		if why != "" {
+			return refuse(why)
+		}
+	}
+	out, err := encodeJSON(msg)
+	if err != nil {
 		return refuse("not re-encodable")
 	}
-	setBody(resp, bytes.TrimSuffix(out.Bytes(), []byte("\n")))
+	setBody(resp, out)
 	return nil
 }
 
