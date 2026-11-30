@@ -130,9 +130,15 @@ type recordState struct {
 	done string
 }
 
-func (s *recordState) deny(status int, reason string) {
-	s.r.Decision, s.r.Reason = "deny", reason
-	http.Error(s.w, "garrison: "+reason, status)
+func (s *recordState) deny(status int, code, reason string) {
+	s.denyAs(status, code, reason, reason)
+}
+
+// denyAs records reason but tells the caller only told: for when the reason
+// holds detail the caller shouldn't get, such as why a token failed.
+func (s *recordState) denyAs(status int, code, reason, told string) {
+	s.r.Decision, s.r.Code, s.r.Reason = "deny", code, reason
+	http.Error(s.w, "garrison: "+told, status)
 }
 
 // readBody reads a request body the gateway must inspect and puts it back for
@@ -140,7 +146,7 @@ func (s *recordState) deny(status int, reason string) {
 func readBody(r *http.Request, rec *recordState) ([]byte, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxToolBody+1))
 	if err != nil || len(body) > maxToolBody {
-		rec.deny(http.StatusRequestEntityTooLarge, "request too large to inspect")
+		rec.deny(http.StatusRequestEntityTooLarge, CodeRequestTooLarge, "request too large to inspect")
 		return nil, false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
@@ -198,12 +204,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 1. Authenticate: the SPIFFE ID comes from the verified certificate only.
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		deny(http.StatusUnauthorized, "no client certificate")
+		deny(http.StatusUnauthorized, CodeNoCertificate, "no client certificate")
 		return
 	}
 	id, err := x509svid.IDFromCert(r.TLS.PeerCertificates[0])
 	if err != nil {
-		deny(http.StatusUnauthorized, "client certificate has no SPIFFE ID")
+		deny(http.StatusUnauthorized, CodeNoSPIFFEID, "client certificate has no SPIFFE ID")
 		return
 	}
 	rec.Caller = id.String()
@@ -211,7 +217,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 2. Registry: unknown workloads get nothing.
 	agent := g.cfg.Registry.ByID(id)
 	if agent == nil {
-		deny(http.StatusForbidden, "caller is not in the registry")
+		deny(http.StatusForbidden, CodeUnknownCaller, "caller is not in the registry")
 		return
 	}
 
@@ -223,7 +229,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/model" || strings.HasPrefix(path, "/model/"):
 		rec.Route = "model"
 		if !agent.Model {
-			deny(http.StatusForbidden, "agent may not call the model")
+			deny(http.StatusForbidden, CodeModelNotAllowed, "agent may not call the model")
 			return
 		}
 		for k, v := range g.cfg.ModelHeaders {
@@ -245,11 +251,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rec.Target = name
 		proxy, ok := g.agents[name]
 		if !ok {
-			deny(http.StatusNotFound, "no such agent")
+			deny(http.StatusNotFound, CodeUnknownAgent, "no such agent")
 			return
 		}
 		if !agent.MayDelegateTo(name) {
-			deny(http.StatusForbidden, fmt.Sprintf("%s may not call %s", agent.Name, name))
+			deny(http.StatusForbidden, CodeDelegationNotAllowed, fmt.Sprintf("%s may not call %s", agent.Name, name))
 			return
 		}
 		if g.cfg.Tasks != nil {
@@ -267,11 +273,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/test/reset-taint" && g.cfg.TestControls && g.cfg.Tasks != nil:
 		rec.Route = "test"
 		if !agent.Ingress {
-			deny(http.StatusForbidden, agent.Name+" may not use test controls")
+			deny(http.StatusForbidden, CodeTestControlsNotAllowed, agent.Name+" may not use test controls")
 			return
 		}
 		if r.Method != http.MethodPost {
-			deny(http.StatusMethodNotAllowed, "POST only")
+			deny(http.StatusMethodNotAllowed, CodeRequestMethod, "POST only")
 			return
 		}
 		// Recorded before it takes effect; the count comes from the same reset.
@@ -283,7 +289,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rw.WriteHeader(http.StatusNoContent)
 
 	default:
-		deny(http.StatusNotFound, "unknown route")
+		deny(http.StatusNotFound, CodeUnknownRoute, "unknown route")
 	}
 }
 
@@ -309,7 +315,7 @@ type jsonRPC struct {
 func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *registry.Agent, st *recordState) {
 	rec := st.r
 	if len(agent.Tools) == 0 {
-		st.deny(http.StatusForbidden, "agent may not call tools")
+		st.deny(http.StatusForbidden, CodeToolsNotAllowed, "agent may not call tools")
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -326,13 +332,13 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	}
 	// Refuse anything the tool server could read differently from the gateway.
 	if err := strictjson.CheckFields(body, rpcFields); err != nil {
-		st.deny(http.StatusBadRequest, "ambiguous request: "+err.Error())
+		st.deny(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
 		return
 	}
 	var msg jsonRPC
 	if err := json.Unmarshal(body, &msg); err != nil {
 		// A batch or malformed body: refuse rather than forward what wasn't inspected.
-		st.deny(http.StatusBadRequest, "not a single JSON-RPC request")
+		st.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
 		return
 	}
 	rec.Method = msg.Method
@@ -340,7 +346,7 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		// resources/read, prompts/get and the rest aren't inspected or tainted,
 		// so they aren't forwarded (I8). Nor is a response to a server request
 		// (no method): this gateway doesn't relay sampling or elicitation.
-		st.deny(http.StatusForbidden, fmt.Sprintf("MCP method %q is not allowed", msg.Method))
+		st.deny(http.StatusForbidden, CodeMCPMethod, fmt.Sprintf("MCP method %q is not allowed", msg.Method))
 		return
 	}
 	if msg.Method == "tools/call" {
@@ -351,7 +357,7 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 			}
 		}()
 		if !agent.MayCallTool(msg.Params.Name) {
-			rec.Decision, rec.Reason = "deny", fmt.Sprintf("%s may not call tool %s", agent.Name, msg.Params.Name)
+			rec.Decision, rec.Code, rec.Reason = "deny", CodeToolNotAllowed, fmt.Sprintf("%s may not call tool %s", agent.Name, msg.Params.Name)
 			writeRPCError(w, msg.ID, rec.Reason)
 			return
 		}

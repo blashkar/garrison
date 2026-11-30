@@ -93,6 +93,12 @@ def denied_calls(records: list[dict]) -> list[dict]:
         if "args" in rec:
             calls.append({"tool": rec["target"], "args": rec["args"]})
             continue
+        if "code" in rec:
+            # A log with reason codes logs every refused tool call's
+            # destinations; a denial without them was no tool call (a
+            # malformed request, a refused MCP method). Reason text is only
+            # read in older logs.
+            continue
         if rec.get("method") == "tools/call":
             FALLBACKS += 1
         if m := SINK_DENIAL.match(reason):

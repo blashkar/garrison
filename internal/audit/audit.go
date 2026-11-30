@@ -32,6 +32,7 @@ type Record struct {
 	Task     string    `json:"task,omitempty"`     // the task the request belongs to (with task tokens)
 	Detail   string    `json:"detail,omitempty"`   // the scope minted, or what tainted a denied call
 	Decision string    `json:"decision,omitempty"` // allow or deny; empty in a completion
+	Code     string    `json:"code,omitempty"`     // for a deny: a fixed reason code, e.g. sink.unpinned_destination
 	Reason   string    `json:"reason,omitempty"`   // why, for a deny
 	// For every denied tool call, whatever the reason, the arguments that
 	// decide where its effect would have gone (the catalog's destinations;

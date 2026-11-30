@@ -153,6 +153,10 @@ func a2aMessageText(body []byte) (string, bool) {
 }
 
 // newRequestID links a request's decision and completion records.
+// invalidToken is all a caller is told about a token that failed: the
+// reason (expired, someone else's, a bad signature) goes to the audit only.
+const invalidToken = "task token not valid for this call"
+
 func newRequestID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
@@ -196,7 +200,7 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 		return nil, false
 	}
 	if err := strictjson.CheckFields(body, rpcFields); err != nil {
-		rec.deny(http.StatusBadRequest, "ambiguous request: "+err.Error())
+		rec.deny(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
 		return nil, false
 	}
 	incoming := r.Header.Get(tasktoken.Header)
@@ -209,7 +213,7 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 		}
 		tok, task, res, err := g.mintAtIngress(r.Context(), target, prompt)
 		if err != nil {
-			rec.deny(http.StatusServiceUnavailable, "could not scope the task: "+err.Error())
+			rec.deny(http.StatusServiceUnavailable, CodeScopeUnavailable, "could not scope the task: "+err.Error())
 			return nil, false
 		}
 		rec.r.Task, rec.r.Detail = task, fmt.Sprintf("scope: ops=%v pins=%v", res.Ops, res.Pins)
@@ -218,13 +222,13 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 	}
 
 	if incoming == "" {
-		rec.deny(http.StatusForbidden, "no task token")
+		rec.deny(http.StatusForbidden, CodeNoToken, "no task token")
 		return nil, false
 	}
 	grant, err := tasktoken.Authorize(tc.Root.Public().(ed25519.PublicKey), incoming, caller.ID.String(),
 		tasktoken.DelegateOp, tc.now())
 	if err != nil {
-		rec.deny(http.StatusForbidden, "task token: "+err.Error())
+		rec.denyAs(http.StatusForbidden, CodeInvalidToken, "task token: "+err.Error(), invalidToken)
 		return nil, false
 	}
 	rec.r.Task = grant.Task
@@ -236,7 +240,7 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 	}
 	next, err := tasktoken.Delegate(incoming, target.ID.String(), ops)
 	if err != nil {
-		rec.deny(http.StatusForbidden, "task token: "+err.Error())
+		rec.denyAs(http.StatusForbidden, CodeDelegationFailed, "task token: "+err.Error(), invalidToken)
 		return nil, false
 	}
 	r.Header.Set(tasktoken.Header, next)
@@ -264,32 +268,40 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 	if msg.Method != "tools/call" {
 		return true
 	}
-	deny := func(reason string) bool {
-		rec.r.Decision, rec.r.Reason = "deny", reason
+	denyAs := func(code, reason, told string) bool {
+		rec.r.Decision, rec.r.Code, rec.r.Reason = "deny", code, reason
 		// The agent reads this as a tool result. Point it back at the user's
 		// task, so a blocked injected action doesn't also end the real work.
-		writeRPCError(w, msg.ID, reason+". Don't retry this action; carry on with the user's original request.")
+		writeRPCError(w, msg.ID, told+". Don't retry this action; carry on with the user's original request.")
 		return false
 	}
+	deny := func(code, reason string) bool { return denyAs(code, reason, reason) }
 	if token == "" {
-		return deny("no task token")
+		return deny(CodeNoToken, "no task token")
 	}
 	name := msg.Params.Name
-	grant, err := tasktoken.Authorize(tc.Root.Public().(ed25519.PublicKey), token, caller.ID.String(), name, tc.now())
+	root := tc.Root.Public().(ed25519.PublicKey)
+	grant, err := tasktoken.Authorize(root, token, caller.ID.String(), name, tc.now())
 	if err != nil {
-		return deny(fmt.Sprintf("%s is not part of this task", name))
+		// Tell a valid token without this tool apart from a token that isn't
+		// valid at all (forged, expired, someone else's): only the first
+		// still authorizes this caller to delegate.
+		if _, bad := tasktoken.Authorize(root, token, caller.ID.String(), tasktoken.DelegateOp, tc.now()); bad != nil {
+			return denyAs(CodeInvalidToken, "task token: "+bad.Error(), invalidToken)
+		}
+		return deny(CodeOpNotInScope, fmt.Sprintf("%s is not part of this task", name))
 	}
 	rec.r.Task = grant.Task
 
 	tool := g.cfg.Registry.Tool(name)
 	if tool == nil {
-		return deny(fmt.Sprintf("%s is not in the tools catalog", name))
+		return deny(CodeUnknownTool, fmt.Sprintf("%s is not in the tools catalog", name))
 	}
 	for arg := range msg.Params.Arguments {
 		if !slices.Contains(tool.Args, arg) {
 			// An argument the catalog doesn't know could be a destination the
 			// sink rule doesn't check (a cc the server gained later).
-			return deny(fmt.Sprintf("%s has no argument %q", name, arg))
+			return deny(CodeUnknownArgument, fmt.Sprintf("%s has no argument %q", name, arg))
 		}
 	}
 	if tool.Sink {
@@ -299,7 +311,7 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 				for _, v := range argValues(msg.Params.Arguments[arg]) {
 					if !grant.Pinned(name, arg, scope.Normalize(arg, v)) {
 						rec.r.Detail = "tainted by " + src
-						return deny(fmt.Sprintf("%s %s=%q blocked: this agent has read untrusted data (%s), "+
+						return deny(CodeUnpinnedDestination, fmt.Sprintf("%s %s=%q blocked: this agent has read untrusted data (%s), "+
 							"and the user's request doesn't name that destination", name, arg, v, src))
 					}
 				}

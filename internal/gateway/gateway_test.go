@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,6 +89,7 @@ func setup(t *testing.T) *env {
 	ca := testpki.NewCA(t, "garrison.test")
 	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{}, executor: &upstream{},
 		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}, auditFail: &atomic.Bool{}}
+	t.Cleanup(func() { e.auditRecords() }) // checks every record's code, in every test
 
 	model := httptest.NewServer(e.model)
 	tools := httptest.NewServer(e.tools)
@@ -186,6 +188,12 @@ func (e *env) auditRecords() []audit.Record {
 				e.t.Fatalf("audit: %v", err)
 			}
 			recs = append(recs, r)
+			if r.Decision == "deny" && !slices.Contains(Codes, r.Code) {
+				e.t.Errorf("denial without a known reason code: %+v", r)
+			}
+			if r.Decision != "deny" && r.Code != "" {
+				e.t.Errorf("a code on a record that isn't a denial: %+v", r)
+			}
 			switch {
 			case r.Type == audit.Decision:
 				decisions++

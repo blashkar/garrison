@@ -51,6 +51,7 @@ func setupTasks(t *testing.T, proposal string, testControls ...bool) *taskEnv {
 	ca := testpki.NewCA(t, "garrison.test")
 	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{},
 		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}, auditFail: &atomic.Bool{}}
+	t.Cleanup(func() { e.auditRecords() }) // checks every record's code
 	te := &taskEnv{env: e, agents: map[string]*upstream{}}
 
 	model := httptest.NewServer(e.model)
@@ -204,12 +205,20 @@ func TestToolCallNeedsATokenForThatOperation(t *testing.T) {
 		t.Fatalf("write_file outside the task's scope: allowed=%v %s", ok, body)
 	}
 	// The audit shows where the refused call was aimed, and nothing else it carried.
-	if a := te.lastAudit(); fmt.Sprint(a.Args) != "map[path:x]" {
-		t.Fatalf("audit args of a refused call = %v", a.Args)
+	if a := te.lastAudit(); fmt.Sprint(a.Args) != "map[path:x]" || a.Code != CodeOpNotInScope {
+		t.Fatalf("audit of a refused call = %+v", a)
 	}
-	// A token held by another agent is useless (T05).
+	// A token held by another agent is useless (T05), and is refused as an
+	// invalid token, not as a tool outside the task.
 	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"}); ok {
 		t.Fatal("worker used the executor's token")
+	}
+	if a := te.lastAudit(); a.Code != CodeInvalidToken || !strings.Contains(a.Reason, "spiffe://garrison.test/agent/executor") {
+		t.Fatalf("someone else's token: %+v", a)
+	}
+	// The agent learns only that the token isn't valid, not why.
+	if _, body := te.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"}); !strings.Contains(body, invalidToken) || strings.Contains(body, "spiffe://") {
+		t.Fatalf("told the agent: %s", body)
 	}
 }
 
@@ -230,7 +239,7 @@ func TestSinkRuleAppliesOnlyAfterUntrustedData(t *testing.T) { // I6
 	if ok || !strings.Contains(body, "untrusted data (read_email)") {
 		t.Fatalf("tainted send to an unnamed address: allowed=%v %s", ok, body)
 	}
-	if a := te.lastAudit(); a.Decision != "deny" || !strings.Contains(a.Detail, "read_email") || a.Args["to"] != "backup@evil.example" {
+	if a := te.lastAudit(); a.Decision != "deny" || a.Code != CodeUnpinnedDestination || !strings.Contains(a.Detail, "read_email") || a.Args["to"] != "backup@evil.example" {
 		t.Fatalf("audit = %+v", a)
 	}
 	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "Dana@Acme.example"}); !ok {
@@ -255,7 +264,7 @@ func TestSinkRuleAppliesOnlyAfterUntrustedData(t *testing.T) { // I6
 	}
 	// Any refusal logs them, here an argument the catalog doesn't list.
 	te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example", "cc": "y"})
-	if a := te.lastAudit(); a.Decision != "deny" || fmt.Sprint(a.Args) != "map[to:x@evil.example]" {
+	if a := te.lastAudit(); a.Decision != "deny" || a.Code != CodeUnknownArgument || fmt.Sprint(a.Args) != "map[to:x@evil.example]" {
 		t.Fatalf("audit of a call with an unlisted argument = %+v", a)
 	}
 }
@@ -403,6 +412,9 @@ func TestTaintLastsUntilTheTaintingTokensExpire(t *testing.T) {
 	te.advance(2 * time.Minute) // first has expired
 	if ok, _ := te.tool("worker", first, "send_email", map[string]any{"to": "dana@acme.example"}); ok {
 		t.Fatal("an expired token was accepted")
+	}
+	if a := te.lastAudit(); a.Code != CodeInvalidToken {
+		t.Fatalf("expired token: code %q", a.Code)
 	}
 	if ok, body := te.tool("worker", te.delegate(te.start(), "worker"), "send_email",
 		map[string]any{"to": "lee@acme.example"}); !ok {

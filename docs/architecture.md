@@ -114,6 +114,20 @@ Every request through the gateway, in order. The first stage that denies ends it
 
 Stages 1–6 are deterministic and fast. A call that stages 1–6 deny never reaches a model.
 
+**Audit records.** Each request gets a `decision` record, written before anything is forwarded (if it can't be written, the request is refused), and a forwarded request also gets a `completion` record with the same `id`. Every denial carries a fixed reason `code` next to its human-readable `reason`, so logs are counted by code, never by matching text:
+
+| Stage | Codes |
+|---|---|
+| Request | `request.too_large`, `request.method_not_allowed`, `json.ambiguous`, `json.not_single_request`, `mcp.method_not_allowed`, `route.unknown`, `route.unknown_agent` |
+| 1. Authenticate | `identity.no_certificate`, `identity.no_spiffe_id` |
+| 2. Registry | `registry.unknown_caller`, `registry.model_not_allowed`, `registry.tools_not_allowed`, `registry.tool_not_allowed`, `registry.delegation_not_allowed`, `registry.test_controls_not_allowed` |
+| Ingress | `scope.unavailable` |
+| 3–4. Token | `token.missing`, `token.invalid`, `token.op_not_in_scope`, `token.delegation_failed` |
+| Catalog | `catalog.unknown_tool`, `catalog.unknown_argument` |
+| 6. Taint | `sink.unpinned_destination` |
+
+A refused tool call's record also keeps its destination arguments, bounded in size. An agent is told why a call was refused, except for a token that isn't valid: then it's told only that, and the reason (expired, someone else's, a bad signature) goes to the audit alone.
+
 ## Task tokens
 
 A task token is a [Biscuit](https://www.biscuitsec.org/): a signed chain of blocks where any holder can append a block that adds checks, but no one can remove one. That's exactly "delegation only narrows" (I5), checked by cryptography rather than by trusting each agent to pass on less ([ADR-0003](adr/0003-attenuating-task-tokens.md)).
