@@ -30,7 +30,10 @@ base:
 
 vmType: vz
 cpus: 6
-memory: 16GiB
+# Both stacks idle use about 3.5 GiB; an eval, an image build or the Go
+# tests add a few more. The VM keeps whatever memory it has touched, so
+# this is what it costs the Mac, which also runs the models.
+memory: 8GiB
 disk: 60GiB
 
 # Set by `make lab-up` (repo read-only, .lab-out writable). Empty here so that
