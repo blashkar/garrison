@@ -13,17 +13,20 @@ import (
 // gateway forwards gets it before anything is forwarded, and a completion
 // record, with the same ID, once the response is done. A decision with no
 // completion means the request never finished (a crash, a timeout, a client
-// that went away).
+// that went away). A user's request at ingress also gets a scope record,
+// with the same ID, before the request is sent to the scope model: the
+// first time anything leaves the gateway for it.
 const (
 	Decision   = "decision"
 	Completion = "completion"
+	Scope      = "scope"
 )
 
 // Record is one audit record: a decision, or the completion of a forwarded
 // request.
 type Record struct {
 	ID       string    `json:"id"`   // one per request, shared by its decision and completion
-	Type     string    `json:"type"` // Decision or Completion
+	Type     string    `json:"type"` // Decision, Completion or Scope
 	Time     time.Time `json:"time"`
 	Caller   string    `json:"caller"`             // SPIFFE ID from the verified certificate, or "" if none
 	Route    string    `json:"route"`              // model, tools, a2a, or unknown

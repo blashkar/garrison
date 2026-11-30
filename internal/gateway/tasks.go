@@ -211,6 +211,11 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 		if !isMessage {
 			return r, true
 		}
+		// Written ahead (I9): the request is recorded before it leaves for
+		// the scope model, and if it can't be, it doesn't.
+		if !rec.beforeScope() {
+			return nil, false
+		}
 		tok, task, res, err := g.mintAtIngress(r.Context(), target, prompt)
 		if err != nil {
 			rec.deny(http.StatusServiceUnavailable, CodeScopeUnavailable, "could not scope the task: "+err.Error())
