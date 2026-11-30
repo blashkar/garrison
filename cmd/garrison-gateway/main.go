@@ -40,6 +40,7 @@ func run() error {
 	regPath := flag.String("registry", "/etc/garrison/registry.yaml", "registry file")
 	listen := flag.String("listen", ":8443", "mTLS listen address")
 	auditPath := flag.String("audit", "/var/log/garrison/audit.jsonl", "audit log (JSON lines)")
+	auditSync := flag.Bool("audit-sync", false, "fsync the audit log after every record, so records survive a machine crash (slower)")
 	socket := flag.String("workload-api", "unix:///run/spire/sockets/agent.sock", "SPIRE Workload API address")
 	tasks := flag.Bool("tasks", false, "task tokens and the sink rule (the full garrison)")
 	scopeModel := flag.String("scope-model", "gemma4:26b-a4b-it-q4_K_M", "Ollama model that scopes tasks at ingress")
@@ -81,7 +82,7 @@ func run() error {
 	}
 	cfg := gateway.Config{
 		Registry: reg,
-		Audit:    audit.New(f),
+		Audit:    auditLog(f, *auditSync),
 		AgentTLS: func(id spiffeid.ID) *tls.Config {
 			return tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(id))
 		},
@@ -144,4 +145,13 @@ func taskConfig(modelURL, model, contactsPath, self string, ttl time.Duration) (
 		Self:     strings.Fields(strings.ReplaceAll(self, ",", " ")),
 		TTL:      ttl,
 	}, nil
+}
+
+// auditLog writes records to f; with sync, each one reaches the disk before
+// the write returns.
+func auditLog(f *os.File, sync bool) *audit.Log {
+	if sync {
+		return audit.NewSynced(f, f.Sync)
+	}
+	return audit.New(f)
 }

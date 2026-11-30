@@ -152,6 +152,13 @@ func a2aMessageText(body []byte) (string, bool) {
 	return text, true
 }
 
+// newRequestID links a request's decision and completion records.
+func newRequestID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
 func newTaskID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)

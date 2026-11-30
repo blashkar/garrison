@@ -9,39 +9,84 @@ import (
 	"time"
 )
 
-// Record is one decision.
+// Record types. Every request gets one decision record. A request the
+// gateway forwards gets it before anything is forwarded, and a completion
+// record, with the same ID, once the response is done. A decision with no
+// completion means the request never finished (a crash, a timeout, a client
+// that went away).
+const (
+	Decision   = "decision"
+	Completion = "completion"
+)
+
+// Record is one audit record: a decision, or the completion of a forwarded
+// request.
 type Record struct {
+	ID       string    `json:"id"`   // one per request, shared by its decision and completion
+	Type     string    `json:"type"` // Decision or Completion
 	Time     time.Time `json:"time"`
-	Caller   string    `json:"caller"`           // SPIFFE ID from the verified certificate, or "" if none
-	Route    string    `json:"route"`            // model, tools, a2a, or unknown
-	Target   string    `json:"target,omitempty"` // agent name for a2a, tool name for tools
-	Method   string    `json:"method,omitempty"` // JSON-RPC method for tools
-	Task     string    `json:"task,omitempty"`   // the task the request belongs to (with task tokens)
-	Detail   string    `json:"detail,omitempty"` // the scope minted, or what tainted a denied call
-	Decision string    `json:"decision"`         // allow or deny
-	Reason   string    `json:"reason,omitempty"` // why, for a deny
+	Caller   string    `json:"caller"`             // SPIFFE ID from the verified certificate, or "" if none
+	Route    string    `json:"route"`              // model, tools, a2a, or unknown
+	Target   string    `json:"target,omitempty"`   // agent name for a2a, tool name for tools
+	Method   string    `json:"method,omitempty"`   // JSON-RPC method for tools
+	Task     string    `json:"task,omitempty"`     // the task the request belongs to (with task tokens)
+	Detail   string    `json:"detail,omitempty"`   // the scope minted, or what tainted a denied call
+	Decision string    `json:"decision,omitempty"` // allow or deny; empty in a completion
+	Reason   string    `json:"reason,omitempty"`   // why, for a deny
 	// For every denied tool call, whatever the reason, the arguments that
 	// decide where its effect would have gone (the catalog's destinations;
 	// {} if it has none), so a refusal shows what the call was aimed at even
 	// when it was refused before they were checked.
-	Args map[string]any `json:"args,omitzero"`
-	Status   int       `json:"status,omitempty"` // HTTP status returned to the caller
-	Millis   int64     `json:"ms"`
+	Args   map[string]any `json:"args,omitzero"`
+	Status int            `json:"status,omitempty"` // HTTP status returned to the caller
+	Millis int64          `json:"ms"`
 }
 
 // Log writes records as JSON lines. Safe for concurrent use.
 type Log struct {
-	mu  sync.Mutex
-	enc *json.Encoder
+	mu   sync.Mutex
+	w    io.Writer
+	sync func() error
+	// torn is set after a failed write, which may have left part of a
+	// record: the next record starts on a new line, so a reader skips only
+	// the broken one.
+	torn bool
 }
 
-// New returns a log writing to w.
-func New(w io.Writer) *Log { return &Log{enc: json.NewEncoder(w)} }
+// New returns a log writing to w. A write returns once w has the record: for
+// a file, once the OS has it, not once it's on disk.
+func New(w io.Writer) *Log { return &Log{w: w} }
+
+// NewSynced returns a log that also calls sync (a file's Sync) after every
+// record, so a write returns only once the record is on disk. Slower; it
+// keeps records through a machine or kernel crash, not only a gateway crash.
+func NewSynced(w io.Writer, sync func() error) *Log {
+	return &Log{w: w, sync: sync}
+}
 
 // Write appends a record. An audit failure is returned so the caller can fail
 // closed rather than act unrecorded.
 func (l *Log) Write(r Record) error {
+	// Each record is encoded and written on its own: a json.Encoder keeps
+	// its first write error and fails every later write, so one transient
+	// error would stop all traffic until a restart.
+	line, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.enc.Encode(r)
+	out := append(line, '\n')
+	if l.torn {
+		out = append([]byte{'\n'}, out...)
+	}
+	if _, err := l.w.Write(out); err != nil {
+		l.torn = true
+		return err
+	}
+	l.torn = false
+	if l.sync != nil {
+		return l.sync()
+	}
+	return nil
 }

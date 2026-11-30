@@ -122,6 +122,12 @@ func proxyTo(upstream, prefix string, tr http.RoundTripper) (*httputil.ReversePr
 type recordState struct {
 	r *audit.Record
 	w http.ResponseWriter
+	// commit writes the decision record before anything is forwarded, and
+	// reports whether it may go ahead.
+	commit    func() bool
+	committed bool
+	// done is added to the completion record: what a forwarded request did.
+	done string
 }
 
 func (s *recordState) deny(status int, reason string) {
@@ -157,15 +163,37 @@ func (r *recorder) Flush() {
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	rec := audit.Record{Time: start.UTC(), Route: "unknown"}
+	rec := audit.Record{ID: newRequestID(), Type: audit.Decision, Time: start.UTC(), Route: "unknown"}
 	rw := &recorder{ResponseWriter: w, status: http.StatusOK}
-	defer func() {
-		rec.Status, rec.Millis = rw.status, time.Since(start).Milliseconds()
+	st := &recordState{r: &rec, w: rw}
+	// Write ahead (I9): the decision is recorded before anything is
+	// forwarded, and if it can't be, nothing is.
+	st.commit = func() bool {
+		rec.Millis = time.Since(start).Milliseconds()
 		if err := g.cfg.Audit.Write(rec); err != nil {
+			slog.Error("audit write failed; refusing the request", "err", err)
+			http.Error(rw, "garrison: audit unavailable", http.StatusServiceUnavailable)
+			return false
+		}
+		st.committed = true
+		return true
+	}
+	defer func() {
+		if !st.committed {
+			// Never forwarded: a denial, or a request whose decision couldn't be
+			// written. Record it now, with what the caller was told.
+			rec.Status, rec.Millis = rw.status, time.Since(start).Milliseconds()
+			if err := g.cfg.Audit.Write(rec); err != nil {
+				slog.Error("audit write failed", "err", err)
+			}
+			return
+		}
+		done := audit.Record{ID: rec.ID, Type: audit.Completion, Time: time.Now().UTC(), Caller: rec.Caller,
+			Route: rec.Route, Target: rec.Target, Detail: st.done, Status: rw.status, Millis: time.Since(start).Milliseconds()}
+		if err := g.cfg.Audit.Write(done); err != nil {
 			slog.Error("audit write failed", "err", err)
 		}
 	}()
-	st := &recordState{r: &rec, w: rw}
 	deny := st.deny
 
 	// 1. Authenticate: the SPIFFE ID comes from the verified certificate only.
@@ -202,6 +230,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Header.Set(k, v)
 		}
 		rec.Decision = "allow"
+		if !st.commit() {
+			return
+		}
 		g.model.ServeHTTP(rw, r)
 
 	case path == "/mcp" || strings.HasPrefix(path, "/mcp/"):
@@ -228,6 +259,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		rec.Decision = "allow"
+		if !st.commit() {
+			return
+		}
 		proxy.ServeHTTP(rw, r)
 
 	case path == "/test/reset-taint" && g.cfg.TestControls && g.cfg.Tasks != nil:
@@ -240,7 +274,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny(http.StatusMethodNotAllowed, "POST only")
 			return
 		}
-		rec.Decision, rec.Detail = "allow", fmt.Sprintf("cleared the taint of %d agents", g.taints.reset())
+		// Recorded before it takes effect; the count comes from the same reset.
+		rec.Decision, rec.Detail = "allow", "clearing every agent's taint"
+		if !st.commit() {
+			return
+		}
+		st.done = fmt.Sprintf("cleared the taint of %d agents", g.taints.reset())
 		rw.WriteHeader(http.StatusNoContent)
 
 	default:
@@ -275,6 +314,9 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	}
 	if r.Method != http.MethodPost {
 		rec.Decision = "allow" // GET opens the server-to-client stream; DELETE ends a session
+		if !st.commit() {
+			return
+		}
 		g.tools.ServeHTTP(w, r)
 		return
 	}
@@ -318,6 +360,9 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		return
 	}
 	rec.Decision = "allow"
+	if !st.commit() {
+		return
+	}
 	g.tools.ServeHTTP(w, r)
 }
 

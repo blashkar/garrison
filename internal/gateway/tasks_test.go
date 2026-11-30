@@ -50,7 +50,7 @@ func setupTasks(t *testing.T, proposal string, testControls ...bool) *taskEnv {
 	t.Helper()
 	ca := testpki.NewCA(t, "garrison.test")
 	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{},
-		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}}
+		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}, auditFail: &atomic.Bool{}}
 	te := &taskEnv{env: e, agents: map[string]*upstream{}}
 
 	model := httptest.NewServer(e.model)
@@ -86,7 +86,7 @@ agents:
 	gwSrc := ca.For(t, e.gwID)
 	g, err := New(Config{
 		Registry: reg,
-		Audit:    audit.New(syncBuffer{e.auditMu, e.audit}),
+		Audit:    audit.New(syncBuffer{e.auditMu, e.audit, e.auditFail}),
 		AgentTLS: func(target spiffeid.ID) *tls.Config {
 			return tlsconfig.MTLSClientConfig(gwSrc, gwSrc, tlsconfig.AuthorizeID(target))
 		},
@@ -290,11 +290,26 @@ func TestTaintResetIsForTheIngressIdentityOnly(t *testing.T) {
 	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example"}); ok {
 		t.Fatal("a refused reset cleared taint")
 	}
+	// A reset that can't be recorded doesn't happen.
+	te.auditFail.Store(true)
+	if status, _ := te.do(te.client(id(t, "agent", "evals")), "POST", "/test/reset-taint", ""); status != http.StatusServiceUnavailable {
+		t.Fatalf("reset with no audit: %d", status)
+	}
+	te.auditFail.Store(false)
+	te.handled-- // that request has no record, by design
+	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example"}); ok {
+		t.Fatal("an unrecorded reset cleared taint")
+	}
 	if status, _ := te.do(te.client(id(t, "agent", "evals")), "POST", "/test/reset-taint", ""); status != http.StatusNoContent {
 		t.Fatalf("ingress reset: %d", status)
 	}
 	if a := te.lastAudit(); a.Route != "test" || a.Decision != "allow" || a.Caller != "spiffe://garrison.test/agent/evals" {
 		t.Fatalf("audit = %+v", a)
+	}
+	// Its completion says what it did.
+	recs := te.auditRecords()
+	if done := recs[len(recs)-1]; done.Type != audit.Completion || !strings.Contains(done.Detail, "cleared the taint of") {
+		t.Fatalf("completion = %+v", done)
 	}
 	// The scope still applies after a reset; only taint is gone.
 	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example"}); !ok {

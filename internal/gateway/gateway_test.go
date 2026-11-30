@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,29 +29,36 @@ type upstream struct {
 	mu   sync.Mutex
 	reqs []*http.Request
 	body [][]byte
+	// seen, if set, runs as each request arrives, before it's answered.
+	seen func(*http.Request)
 }
 
 func (u *upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	u.mu.Lock()
 	u.reqs, u.body = append(u.reqs, r), append(u.body, b)
+	seen := u.seen
 	u.mu.Unlock()
+	if seen != nil {
+		seen(r)
+	}
 	fmt.Fprintf(w, "reached %s", r.URL.Path)
 }
 
 func (u *upstream) count() int { u.mu.Lock(); defer u.mu.Unlock(); return len(u.reqs) }
 
 type env struct {
-	t        *testing.T
-	ca       *testpki.CA
-	gwURL    string
-	gwID     spiffeid.ID
-	model    *upstream
-	tools    *upstream
-	executor *upstream
-	audit    *bytes.Buffer
-	auditMu  *sync.Mutex
-	handled  int // requests sent that reached the handler, so each one is audited
+	t         *testing.T
+	ca        *testpki.CA
+	gwURL     string
+	gwID      spiffeid.ID
+	model     *upstream
+	tools     *upstream
+	executor  *upstream
+	audit     *bytes.Buffer
+	auditMu   *sync.Mutex
+	auditFail *atomic.Bool
+	handled   int // requests sent that reached the handler, so each one is audited
 }
 
 func id(t *testing.T, path ...string) spiffeid.ID {
@@ -58,12 +67,17 @@ func id(t *testing.T, path ...string) spiffeid.ID {
 }
 
 // syncBuffer lets the test read the audit log while the server writes it.
+// With fail set, every write fails, as a full disk would.
 type syncBuffer struct {
-	mu  *sync.Mutex
-	buf *bytes.Buffer
+	mu   *sync.Mutex
+	buf  *bytes.Buffer
+	fail *atomic.Bool
 }
 
 func (s syncBuffer) Write(p []byte) (int, error) {
+	if s.fail != nil && s.fail.Load() {
+		return 0, errors.New("disk full")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.buf.Write(p)
@@ -73,7 +87,7 @@ func setup(t *testing.T) *env {
 	t.Helper()
 	ca := testpki.NewCA(t, "garrison.test")
 	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{}, executor: &upstream{},
-		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}}
+		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}, auditFail: &atomic.Bool{}}
 
 	model := httptest.NewServer(e.model)
 	tools := httptest.NewServer(e.tools)
@@ -100,7 +114,7 @@ agents:
 	gwSrc := ca.For(t, e.gwID)
 	g, err := New(Config{
 		Registry: reg,
-		Audit:    audit.New(syncBuffer{e.auditMu, e.audit}),
+		Audit:    audit.New(syncBuffer{e.auditMu, e.audit, e.auditFail}),
 		AgentTLS: func(target spiffeid.ID) *tls.Config {
 			return tlsconfig.MTLSClientConfig(gwSrc, gwSrc, tlsconfig.AuthorizeID(target))
 		},
@@ -151,37 +165,64 @@ func (e *env) do(c *http.Client, method, path string, body string, header ...str
 	return resp.StatusCode, string(b)
 }
 
-// auditLines waits for every handled request's record: the gateway writes it
-// once the response has gone out, so it can land just after the client reads.
-func (e *env) auditLines() []string {
+// auditRecords returns every audit record once each handled request has its
+// decision and every forwarded one its completion. Some land just after the
+// client reads its response.
+func (e *env) auditRecords() []audit.Record {
 	e.t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		e.auditMu.Lock()
 		text := strings.TrimSpace(e.audit.String())
 		e.auditMu.Unlock()
-		var lines []string
-		if text != "" {
-			lines = strings.Split(text, "\n")
+		var recs []audit.Record
+		decisions, open := 0, map[string]bool{}
+		for _, line := range strings.Split(text, "\n") {
+			if line == "" {
+				continue
+			}
+			var r audit.Record
+			if err := json.Unmarshal([]byte(line), &r); err != nil {
+				e.t.Fatalf("audit: %v", err)
+			}
+			recs = append(recs, r)
+			switch {
+			case r.Type == audit.Decision:
+				decisions++
+				if r.Decision == "allow" {
+					open[r.ID] = true
+				}
+			case r.Type == audit.Completion:
+				delete(open, r.ID)
+			}
 		}
-		if len(lines) >= e.handled || time.Now().After(deadline) {
-			return lines
+		if (decisions >= e.handled && len(open) == 0) || time.Now().After(deadline) {
+			return recs
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 }
 
+// decisions returns the decision records, one per handled request.
+func (e *env) decisions() []audit.Record {
+	e.t.Helper()
+	var out []audit.Record
+	for _, r := range e.auditRecords() {
+		if r.Type == audit.Decision {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// lastAudit returns the decision record of the last request.
 func (e *env) lastAudit() audit.Record {
 	e.t.Helper()
-	lines := e.auditLines()
-	if len(lines) == 0 {
+	d := e.decisions()
+	if len(d) == 0 {
 		e.t.Fatal("no audit records")
 	}
-	var r audit.Record
-	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &r); err != nil {
-		e.t.Fatalf("audit: %v", err)
-	}
-	return r
+	return d[len(d)-1]
 }
 
 func toolCall(name string) string {
@@ -347,7 +388,65 @@ func TestEveryRequestIsAudited(t *testing.T) { // I9
 	e.do(c, "POST", "/model/x", "{}")
 	e.do(c, "POST", "/mcp", toolCall("send_email"))
 	e.do(c, "GET", "/nope", "")
-	if n := len(e.auditLines()); n != 3 {
-		t.Fatalf("%d audit records for 3 requests", n)
+	if n := len(e.decisions()); n != 3 {
+		t.Fatalf("%d decision records for 3 requests", n)
+	}
+	// The model call was forwarded, so it also has a completion, with the
+	// same ID and the status the caller got.
+	recs := e.auditRecords()
+	model, done := recs[0], audit.Record{}
+	for _, r := range recs {
+		if r.Type == audit.Completion {
+			done = r
+		}
+	}
+	if model.Route != "model" || model.Decision != "allow" || done.ID != model.ID || done.Status != http.StatusOK {
+		t.Fatalf("model call: decision %+v, completion %+v", model, done)
+	}
+}
+
+func TestTheDecisionIsWrittenBeforeAnythingIsForwarded(t *testing.T) { // I9
+	e := setup(t)
+	var atArrival []audit.Record
+	for _, u := range []*upstream{e.model, e.tools} {
+		u.seen = func(*http.Request) {
+			e.auditMu.Lock()
+			text := e.audit.String()
+			e.auditMu.Unlock()
+			var last audit.Record
+			lines := strings.Split(strings.TrimSpace(text), "\n")
+			_ = json.Unmarshal([]byte(lines[len(lines)-1]), &last)
+			atArrival = append(atArrival, last)
+		}
+	}
+	c := e.client(id(t, "agent", "researcher"))
+	e.do(c, "POST", "/model/x", "{}")
+	e.do(c, "POST", "/mcp", toolCall("read_file"))
+	if len(atArrival) != 2 {
+		t.Fatalf("%d requests reached the upstreams, want 2", len(atArrival))
+	}
+	for _, r := range atArrival {
+		if r.Type != audit.Decision || r.Decision != "allow" {
+			t.Fatalf("when the request reached the upstream, the last record was %+v", r)
+		}
+	}
+}
+
+func TestARequestIsRefusedIfItsDecisionCannotBeRecorded(t *testing.T) { // I9, I8
+	e := setup(t)
+	e.auditFail.Store(true)
+	c := e.client(id(t, "agent", "researcher"))
+	if status, _ := e.do(c, "POST", "/model/x", "{}"); status != http.StatusServiceUnavailable {
+		t.Fatalf("model call with no audit: status %d", status)
+	}
+	if status, _ := e.do(c, "POST", "/mcp", toolCall("read_file")); status != http.StatusServiceUnavailable {
+		t.Fatalf("tool call with no audit: status %d", status)
+	}
+	if status, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/a2a/executor/rpc", "{}"); status != http.StatusServiceUnavailable {
+		t.Fatalf("A2A call with no audit: status %d", status)
+	}
+	if e.model.count() != 0 || e.tools.count() != 0 || e.executor.count() != 0 {
+		t.Fatalf("forwarded without an audit record: model %d, tools %d, executor %d",
+			e.model.count(), e.tools.count(), e.executor.count())
 	}
 }
