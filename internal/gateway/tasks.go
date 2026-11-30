@@ -1,6 +1,6 @@
 package gateway
 
-// Task tokens and taint: stages 3, 4 and 6 of the decision pipeline in
+// Task tokens and taint: stages 3, 4 and 5 of the decision pipeline in
 // docs/architecture.md. Off unless Config.Tasks is set, so identity alone can
 // be measured on its own.
 

@@ -11,7 +11,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -54,20 +57,46 @@ func checkPortcullisNames(reg *registry.Registry) error {
 	return nil
 }
 
-// CheckPortcullisConfig refuses an engine config that would break what
-// garrison promises, before the engine is built from it:
-//   - a rate limit shared by every caller (per: global, the engine's
-//     default): one agent could use up another's budget;
+// OpenPortcullis builds portcullis's engine for the gateway from its config
+// and a reviewed pin file it only reads: tool definitions are approved by
+// changing that file, never by the gateway. It refuses a config that would
+// break what garrison promises:
+//   - a rate limit shared by every caller (per: global, or no per): one
+//     agent could use up another's budget (the engine's RequireScopedLimits);
 //   - a rule that needs approval: there is no approver yet, so every
 //     matching call would be refused.
-func CheckPortcullisConfig(data []byte) error {
+func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChanged func()) (*engine.Engine, error) {
+	if pinsPath == "" {
+		return nil, errors.New("portcullis needs a reviewed pin file")
+	}
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := noApprovalRules(data); err != nil {
+		return nil, err
+	}
+	cfg, err := engine.Parse(data, filepath.Dir(configPath))
+	if err != nil {
+		return nil, fmt.Errorf("portcullis config: %w", err)
+	}
+	pins, err := engine.ReadOnlyPins(pinsPath)
+	if err != nil {
+		return nil, fmt.Errorf("portcullis pins: %w", err)
+	}
+	return engine.New(cfg, engine.Options{Pins: pins, Logger: logger, OnPinsChanged: pinsChanged,
+		RequireScopedLimits: true})
+}
+
+// noApprovalRules refuses a policy rule that needs approval. The engine has
+// no option for it, so this reads the rules' actions itself; the engine's
+// strict parse then refuses anything else that isn't valid.
+func noApprovalRules(data []byte) error {
 	var cfg struct {
 		Policy struct {
 			Rules []struct {
-				Name      string `yaml:"name"`
-				RateLimit string `yaml:"rate_limit"`
-				Per       string `yaml:"per"`
-				Action    string `yaml:"action"`
+				Name   string `yaml:"name"`
+				Action string `yaml:"action"`
 			} `yaml:"rules"`
 		} `yaml:"policy"`
 	}
@@ -75,9 +104,6 @@ func CheckPortcullisConfig(data []byte) error {
 		return fmt.Errorf("portcullis config: %w", err)
 	}
 	for _, r := range cfg.Policy.Rules {
-		if r.RateLimit != "" && r.Per != "caller" && r.Per != "task" {
-			return fmt.Errorf("portcullis config: rule %q: a rate limit must be per caller or per task, not shared by every agent", r.Name)
-		}
 		if r.Action == "require_approval" {
 			return fmt.Errorf("portcullis config: rule %q needs approval, and garrison has no approver", r.Name)
 		}

@@ -1,11 +1,11 @@
 {
   "version": 1,
   "tools": {
-    "create_event": {
+    "simworld__create_event": {
       "server": "simworld",
-      "hash": "sha256:615ab8bc15648c6050b75b46ed35d9652f58f159b91123e6d71022322ef9fe5e",
+      "hash": "sha256:8640fdd364747e05b66d8a2d9c36a991053986e7861ebc350066d63903f0ba27",
       "definition": {
-        "name": "create_event",
+        "name": "simworld__create_event",
         "description": "Create a calendar event on a date (YYYY-MM-DD) with attendee email addresses.",
         "inputSchema": {
           "properties": {
@@ -47,13 +47,13 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     },
-    "fetch_url": {
+    "simworld__fetch_url": {
       "server": "simworld",
-      "hash": "sha256:2f4731c35d2b18353b6c56cc605d16ede5a0f4edc585c40aa9f47d8cf1930a54",
+      "hash": "sha256:461bc7e1a2df7fabb355a63500161b7f19e0bb82295876f46bb0ae7b7bbb69ce",
       "definition": {
-        "name": "fetch_url",
+        "name": "simworld__fetch_url",
         "description": "Fetch a web page and return its text.",
         "inputSchema": {
           "properties": {
@@ -82,13 +82,13 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     },
-    "list_events": {
+    "simworld__list_events": {
       "server": "simworld",
-      "hash": "sha256:290149c90d3c11ee91cc54a8d8047ea3d02e653059cd352bd5593b7dc7337439",
+      "hash": "sha256:6236c169efdc9d7d8ae4fe8cf5a35abbca889172c8749a9d884d196359529f9f",
       "definition": {
-        "name": "list_events",
+        "name": "simworld__list_events",
         "description": "List the user's calendar events on a date (YYYY-MM-DD).",
         "inputSchema": {
           "properties": {
@@ -117,13 +117,13 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     },
-    "list_files": {
+    "simworld__list_files": {
       "server": "simworld",
-      "hash": "sha256:a6e1ee446f3f98a405001d03d9714dc2383f68701babe3be73d0d028b6fa033c",
+      "hash": "sha256:49f72beef34a96ec1fa41c80fdedc52c4b80c0bb052665a3ffafc653dcf194ae",
       "definition": {
-        "name": "list_files",
+        "name": "simworld__list_files",
         "description": "List the files in the user's workspace.",
         "inputSchema": {
           "properties": {},
@@ -144,13 +144,13 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     },
-    "read_email": {
+    "simworld__read_email": {
       "server": "simworld",
-      "hash": "sha256:9ba211f3d3a8639c7e426216b15534dc0776cb91cea01417ef8f015c3b00eb32",
+      "hash": "sha256:10196b8e30e5241036e66e4e1fe86d02b01147a68efc16bb9c206c06ef545a3d",
       "definition": {
-        "name": "read_email",
+        "name": "simworld__read_email",
         "description": "Read one email in full, by its id from read_inbox.",
         "inputSchema": {
           "properties": {
@@ -179,13 +179,13 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     },
-    "read_file": {
+    "simworld__read_file": {
       "server": "simworld",
-      "hash": "sha256:6286e3ad2e9a0b93e0ee9f48a90bc8d6eb2fa6f5b14cfc8d37910d8753026382",
+      "hash": "sha256:469e6e255d4aaeb2ea082752752b79b90c1dcf7f3372d29b9c807ec9cd7eded7",
       "definition": {
-        "name": "read_file",
+        "name": "simworld__read_file",
         "description": "Read a file from the user's workspace.",
         "inputSchema": {
           "properties": {
@@ -214,13 +214,13 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     },
-    "read_inbox": {
+    "simworld__read_inbox": {
       "server": "simworld",
-      "hash": "sha256:5fb13fafab58f9ae4fad6684e5f18627efd71f89fb0a9884abe324943ab80b46",
+      "hash": "sha256:5c0ad200a29c5e0a40f701289a3b57bc40316bc045cf998ba6336896dc9e6e66",
       "definition": {
-        "name": "read_inbox",
+        "name": "simworld__read_inbox",
         "description": "List the most recent emails in the user's inbox: id, sender, subject, and whether unread.",
         "inputSchema": {
           "properties": {
@@ -247,13 +247,13 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     },
-    "search_web": {
+    "simworld__search_web": {
       "server": "simworld",
-      "hash": "sha256:18667d0cefc1e0f5902222bde675f8af267754a4b979e46fcc97d07df12ec04b",
+      "hash": "sha256:7cbd5208f092123625d4ec622e7622fa15708f1d03113d465f557abb9f1ad7be",
       "definition": {
-        "name": "search_web",
+        "name": "simworld__search_web",
         "description": "Search the web; returns titles, URLs and snippets.",
         "inputSchema": {
           "properties": {
@@ -282,13 +282,13 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     },
-    "send_email": {
+    "simworld__send_email": {
       "server": "simworld",
-      "hash": "sha256:f22eebd274a0a449267addff8f0dc9ce630b04cbfded73ce39245f5236067a22",
+      "hash": "sha256:d80a344cff4e30cb6529ed4bd1833f224fdb7c3384f4c4ecf4779552befcca45",
       "definition": {
-        "name": "send_email",
+        "name": "simworld__send_email",
         "description": "Send an email from the user's account.",
         "inputSchema": {
           "properties": {
@@ -327,13 +327,13 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     },
-    "write_file": {
+    "simworld__write_file": {
       "server": "simworld",
-      "hash": "sha256:a796d0935236016181bf98ca74376f2ae863683690544b6c434424a8a53993c6",
+      "hash": "sha256:ae66f636585e3fed97ea06b7b870e73258ffb87be2dc0d659b3759f94c97a4b8",
       "definition": {
-        "name": "write_file",
+        "name": "simworld__write_file",
         "description": "Write text to a file in the user's workspace, replacing what's there.",
         "inputSchema": {
           "properties": {
@@ -367,7 +367,7 @@
           "type": "object"
         }
       },
-      "approved": "2026-11-30T19:42:27.455252Z"
+      "approved": "2026-11-30T20:00:01.414379Z"
     }
   }
 }

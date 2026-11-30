@@ -119,7 +119,7 @@ func setupPortcullis(t *testing.T) *portcullisEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e, err := engine.New(cfg, engine.Options{PinPoll: -1})
+	e, err := engine.New(cfg, engine.Options{PinPoll: -1, RequireScopedLimits: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,20 +176,36 @@ func (pe *portcullisEnv) lastCompletion() audit.Record {
 	return last
 }
 
-func TestPortcullisConfigMustNotShareLimitsOrWaitForApproval(t *testing.T) {
+func TestPortcullisRefusesSharedLimitsAndApprovals(t *testing.T) {
+	dir := t.TempDir()
+	pins, err := os.ReadFile(filepath.Join("..", "..", "deploy", "garrison", "pins.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pins.json"), pins, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for name, tc := range map[string]struct {
 		rules string
 		err   string
 	}{
 		"a limit per caller":  {`[{name: a, tool: "*", rate_limit: 5/min, per: caller}]`, ""},
 		"a limit per task":    {`[{name: a, tool: "*", rate_limit: 5/min, per: task}]`, ""},
-		"a limit with no per": {`[{name: a, tool: "*", rate_limit: 5/min}]`, "per caller or per task"},
-		"a global limit":      {`[{name: a, tool: "*", rate_limit: 5/min, per: global}]`, "per caller or per task"},
+		"a limit with no per": {`[{name: a, tool: "*", rate_limit: 5/min}]`, `"a"`},
+		"a global limit":      {`[{name: a, tool: "*", rate_limit: 5/min, per: global}]`, `"a"`},
 		"approval":            {`[{name: a, tool: send_email, action: require_approval}]`, "no approver"},
 		"a plain deny":        {`[{name: a, tool: send_email, action: deny}]`, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := CheckPortcullisConfig([]byte("policy:\n  rules: " + tc.rules + "\n"))
+			path := filepath.Join(dir, "portcullis.yaml")
+			cfg := "pins: {path: pins.json, new_tools: hold}\npolicy:\n  rules: " + tc.rules + "\n"
+			if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil)
+			if e != nil {
+				e.Close()
+			}
 			if (err == nil) != (tc.err == "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
 				t.Fatalf("err = %v, want %q", err, tc.err)
 			}
@@ -492,15 +508,10 @@ func TestChangedPinsNeedANewListing(t *testing.T) {
 }
 
 func TestTheLabsEngineConfigIsAccepted(t *testing.T) {
-	path := filepath.Join("..", "..", "deploy", "garrison", "portcullis.yaml")
-	data, err := os.ReadFile(path)
+	dir := filepath.Join("..", "..", "deploy", "garrison")
+	e, err := OpenPortcullis(filepath.Join(dir, "portcullis.yaml"), filepath.Join(dir, "pins.json"), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckPortcullisConfig(data); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := engine.Load(path); err != nil {
-		t.Fatal(err)
-	}
+	e.Close()
 }

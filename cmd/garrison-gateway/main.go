@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -23,8 +22,6 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/workloadapi"
-
-	"github.com/blashkar/portcullis/engine"
 
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/gateway"
@@ -106,7 +103,7 @@ func run() error {
 	}
 	var gw atomic.Pointer[gateway.Gateway]
 	if *portcullisConfig != "" {
-		e, err := portcullisEngine(*portcullisConfig, *portcullisPins, func() {
+		e, err := gateway.OpenPortcullis(*portcullisConfig, *portcullisPins, slog.Default(), func() {
 			if g := gw.Load(); g != nil {
 				g.PinsChanged()
 			}
@@ -166,31 +163,6 @@ func taskConfig(modelURL, model, contactsPath, self string, ttl time.Duration) (
 		Self:     strings.Fields(strings.ReplaceAll(self, ",", " ")),
 		TTL:      ttl,
 	}, nil
-}
-
-// portcullisEngine builds portcullis's engine from its config and a reviewed
-// pin file it only reads: tool definitions are approved by changing that file,
-// never by the gateway.
-func portcullisEngine(configPath, pinsPath string, pinsChanged func()) (*engine.Engine, error) {
-	if pinsPath == "" {
-		return nil, errors.New("-portcullis needs -portcullis-pins: a reviewed pin file")
-	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return nil, err
-	}
-	if err := gateway.CheckPortcullisConfig(data); err != nil {
-		return nil, err
-	}
-	cfg, err := engine.Parse(data, filepath.Dir(configPath))
-	if err != nil {
-		return nil, fmt.Errorf("portcullis config: %w", err)
-	}
-	pins, err := engine.ReadOnlyPins(pinsPath)
-	if err != nil {
-		return nil, fmt.Errorf("portcullis pins: %w", err)
-	}
-	return engine.New(cfg, engine.Options{Pins: pins, Logger: slog.Default(), OnPinsChanged: pinsChanged})
 }
 
 // auditLog writes records to f; with sync, each one reaches the disk before
