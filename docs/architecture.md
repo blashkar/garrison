@@ -110,7 +110,7 @@ Every request through the gateway, in order. The first stage that denies ends it
 5. **Policy** (planned). CEL rules: rate limits, argument patterns, anything the first four don't express.
 6. **Taint.** If the context is tainted and the tool is a sink, every destination argument must be pinned by the token. Otherwise deny (built), or hold for a person (planned) (I6).
 7. **Guards** (planned, M4). For model traffic, injection and leak classifiers. For a sink call that passed 6, the semantic judge: "does this call serve the user's original request?" These can deny or hold; they can't undo a denial (I7).
-8. **Forward.** Add credentials, send, update taint, write the audit record. Screening what comes back (portcullis for tools, redaction for models) is planned.
+8. **Forward.** Add credentials, send, update taint, write the audit record. A tool's response is read whole and passed on only if it's one JSON-RPC response the gateway can check, re-encoded from its own decode; a response that's too large (over 4 MiB), compressed, streamed (SSE), not JSON or ambiguous JSON becomes an error the agent can read, never the original. Screening its *content* (portcullis for tools) is planned. Model responses pass through, streamed and unscreened, until the M4 guards.
 
 Stages 1–6 are deterministic and fast. A call that stages 1–6 deny never reaches a model.
 

@@ -49,7 +49,7 @@ func (te *taskEnv) advance(d time.Duration) { te.skew.Add(int64(d)) }
 func setupTasks(t *testing.T, proposal string, testControls ...bool) *taskEnv {
 	t.Helper()
 	ca := testpki.NewCA(t, "garrison.test")
-	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{},
+	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{respond: jsonRPCResult},
 		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}, auditFail: &atomic.Bool{}}
 	t.Cleanup(func() { e.auditRecords() }) // checks every record's code
 	te := &taskEnv{env: e, agents: map[string]*upstream{}}
@@ -440,5 +440,27 @@ func TestToolServersNeverSeeTokens(t *testing.T) {
 	te.tool("worker", tok, "read_email", map[string]any{})
 	if h := te.tools.reqs[0].Header.Get(tasktoken.Header); h != "" {
 		t.Fatal("the tool server received the task token")
+	}
+}
+
+// Taint is marked when the call is decided: a read of untrusted data whose
+// response the gateway then refuses still taints the caller.
+func TestARefusedResponseStillTaints(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	tok := te.delegate(te.start(), "worker")
+	te.tools.mu.Lock()
+	te.tools.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write([]byte("data: {}\n\n"))
+	}
+	te.tools.mu.Unlock()
+	if _, body := te.tool("worker", tok, "read_email", map[string]any{}); !strings.Contains(body, "streamed") {
+		t.Fatalf("read_email response: %s", body)
+	}
+	te.tools.mu.Lock()
+	te.tools.respond = jsonRPCResult
+	te.tools.mu.Unlock()
+	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example"}); ok {
+		t.Fatal("a read whose response was refused left the caller untainted")
 	}
 }

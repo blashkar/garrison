@@ -8,6 +8,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -79,6 +80,10 @@ func New(cfg Config) (*Gateway, error) {
 	if g.tools, err = proxyTo(cfg.Registry.ToolsURL, "", nil); err != nil {
 		return nil, fmt.Errorf("tools upstream: %w", err)
 	}
+	// Every tool response is read whole, checked and re-encoded before an
+	// agent gets any of it (screenToolResponse), so nothing streams.
+	g.tools.ModifyResponse = screenToolResponse
+	g.tools.FlushInterval = 0
 	for _, name := range cfg.Registry.Names() {
 		a := cfg.Registry.ByName(name)
 		if a.Inbound == "" {
@@ -319,11 +324,11 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		return
 	}
 	if r.Method != http.MethodPost {
-		rec.Decision = "allow" // GET opens the server-to-client stream; DELETE ends a session
-		if !st.commit() {
-			return
-		}
-		g.tools.ServeHTTP(w, r)
+		// GET opens a server-to-agent stream and DELETE ends a session. The
+		// stream would reach agents unscreened, so neither is offered (405 is
+		// MCP's "not offered"). A stateless tool server opens neither.
+		w.Header().Set("Allow", http.MethodPost)
+		st.deny(http.StatusMethodNotAllowed, CodeRequestMethod, "only POST is offered on the tools route")
 		return
 	}
 	// A compressed body would be checked as one thing and read as another.
@@ -352,6 +357,9 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	r.Body = io.NopCloser(bytes.NewReader(forward))
 	r.ContentLength = int64(len(forward))
 	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
+	// The response is checked as bytes, so it must come as bytes.
+	r.Header.Set("Accept-Encoding", "identity")
+	r = r.WithContext(context.WithValue(r.Context(), toolCallKey{}, &pendingCall{id: msg.ID, method: msg.Method, st: st}))
 	rec.Method = msg.Method
 	if !mcpMethods[msg.Method] {
 		// resources/read, prompts/get and the rest aren't inspected or tainted,

@@ -32,16 +32,37 @@ type upstream struct {
 	body [][]byte
 	// seen, if set, runs as each request arrives, before it's answered.
 	seen func(*http.Request)
+	// respond, if set, answers instead of the plain-text default.
+	respond func(w http.ResponseWriter, r *http.Request, body []byte)
+}
+
+// jsonRPCResult answers like a tool server: a JSON-RPC result for the
+// request's id, naming the path it reached.
+func jsonRPCResult(w http.ResponseWriter, r *http.Request, body []byte) {
+	var req struct {
+		ID json.RawMessage `json:"id"`
+	}
+	_ = json.Unmarshal(body, &req)
+	if len(req.ID) == 0 {
+		w.WriteHeader(http.StatusAccepted) // a notification
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"reached %s"}]}}`, req.ID, r.URL.Path)
 }
 
 func (u *upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	u.mu.Lock()
 	u.reqs, u.body = append(u.reqs, r), append(u.body, b)
-	seen := u.seen
+	seen, respond := u.seen, u.respond
 	u.mu.Unlock()
 	if seen != nil {
 		seen(r)
+	}
+	if respond != nil {
+		respond(w, r, b)
+		return
 	}
 	fmt.Fprintf(w, "reached %s", r.URL.Path)
 }
@@ -87,7 +108,7 @@ func (s syncBuffer) Write(p []byte) (int, error) {
 func setup(t *testing.T) *env {
 	t.Helper()
 	ca := testpki.NewCA(t, "garrison.test")
-	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{}, executor: &upstream{},
+	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{respond: jsonRPCResult}, executor: &upstream{},
 		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}, auditFail: &atomic.Bool{}}
 	t.Cleanup(func() { e.auditRecords() }) // checks every record's code, in every test
 
@@ -518,5 +539,110 @@ func TestDecodeRPCRefusesDataAfterTheRequest(t *testing.T) {
 	}
 	if _, _, err := decodeRPC([]byte(`{"method":"ping"} `)); err != nil {
 		t.Fatalf("trailing space refused: %v", err)
+	}
+}
+
+// A tool response reaches the agent only as a JSON-RPC response the gateway
+// could read whole, re-encoded from its own decode; anything else becomes an
+// error the agent can read, never the original bytes.
+func TestToolResponsesAreCheckedBeforeAgentsSeeThem(t *testing.T) {
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	answer := func(ct, enc string, status int, body []byte) {
+		e.tools.mu.Lock()
+		e.tools.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+			if ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			if enc != "" {
+				w.Header().Set("Content-Encoding", enc)
+			}
+			w.WriteHeader(status)
+			w.Write(body)
+		}
+		e.tools.mu.Unlock()
+	}
+	refused := func(name, why string) {
+		t.Helper()
+		status, body := e.do(c, "POST", "/mcp", toolCall("read_file"))
+		if status != http.StatusOK || !strings.Contains(body, `"isError":true`) || !strings.Contains(body, why) || !strings.Contains(body, `"id":7`) {
+			t.Fatalf("%s: status %d, agent got %s", name, status, body)
+		}
+		if strings.Contains(body, "SECRET") {
+			t.Fatalf("%s: the original response reached the agent: %s", name, body)
+		}
+	}
+	ok := `{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"<b>&SECRET"}]}}`
+
+	answer("application/json", "", 200, []byte(strings.Repeat(" ", maxToolResponse)+ok))
+	refused("over the cap", "too large")
+	answer("text/event-stream", "", 200, []byte("event: message\ndata: "+ok+"\n\n"))
+	refused("SSE", "streamed")
+	answer("application/json", "gzip", 200, []byte(ok))
+	refused("gzip", "compressed")
+	answer("text/plain", "", 200, []byte("SECRET"))
+	refused("not JSON", "not JSON")
+	answer("application/json", "", 200, []byte(`{"jsonrpc":"2.0","id":7,"result":{"text":"SECRET"`))
+	refused("malformed", "ambiguous JSON")
+	answer("application/json", "", 200, []byte(`{"jsonrpc":"2.0","id":7,"result":{"text":"SECRET"},"result":{"text":"other"}}`))
+	refused("duplicate keys", "ambiguous JSON")
+	answer("application/json", "", 200, []byte(`[`+ok+`]`))
+	refused("a batch", "not a single JSON-RPC response")
+
+	// Keys that differ only by case are a tool's own data, and pass.
+	answer("application/json", "", 200, []byte(`{"jsonrpc":"2.0","id":7,"result":{"structuredContent":{"ID":1,"id":2}}}`))
+	if _, body := e.do(c, "POST", "/mcp", toolCall("read_file")); !strings.Contains(body, `"ID":1`) || !strings.Contains(body, `"id":2`) {
+		t.Fatalf("a response with ID and id: %s", body)
+	}
+
+	// A good response arrives re-encoded: same content, not the same bytes.
+	answer("application/json; charset=utf-8", "", 200, []byte("  "+ok+"  "))
+	status, body := e.do(c, "POST", "/mcp", toolCall("read_file"))
+	want := `{"id":7,"jsonrpc":"2.0","result":{"content":[{"text":"<b>&SECRET","type":"text"}]}}`
+	if status != http.StatusOK || body != want {
+		t.Fatalf("a good response: status %d, agent got %q", status, body)
+	}
+	// A refusal shows in the request's completion record.
+	e.tools.mu.Lock()
+	e.tools.respond = nil
+	e.tools.mu.Unlock()
+	answer("text/plain", "", 200, []byte("x"))
+	e.do(c, "POST", "/mcp", toolCall("read_file"))
+	recs := e.auditRecords()
+	if done := recs[len(recs)-1]; done.Type != audit.Completion || done.Detail != "tool response refused: not JSON" {
+		t.Fatalf("completion = %+v", done)
+	}
+}
+
+func TestOtherMethodsGetAJSONRPCErrorAndNotificationsPassEmpty(t *testing.T) {
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	e.tools.respond = func(w http.ResponseWriter, r *http.Request, body []byte) {
+		if strings.Contains(string(body), "tools/list") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Write([]byte("data: {}\n\n"))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}
+	status, body := e.do(c, "POST", "/mcp", `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	if status != http.StatusOK || !strings.Contains(body, `"error":{"code":-32603`) || !strings.Contains(body, "streamed") {
+		t.Fatalf("tools/list over SSE: %d %s", status, body)
+	}
+	if status, body := e.do(c, "POST", "/mcp", `{"jsonrpc":"2.0","method":"notifications/initialized"}`); status != http.StatusAccepted || body != "" {
+		t.Fatalf("notification: %d %q", status, body)
+	}
+}
+
+func TestTheToolsRouteOffersOnlyPOST(t *testing.T) {
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	for _, m := range []string{"GET", "DELETE"} {
+		if status, _ := e.do(c, m, "/mcp", ""); status != http.StatusMethodNotAllowed {
+			t.Fatalf("%s /mcp: status %d", m, status)
+		}
+	}
+	if e.tools.count() != 0 {
+		t.Fatal("a GET or DELETE reached the tool server")
 	}
 }

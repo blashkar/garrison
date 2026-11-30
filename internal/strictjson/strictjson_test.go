@@ -1,6 +1,9 @@
 package strictjson
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 var fields = Fields{"jsonrpc", "id", "method", "params", "name", "arguments"}
 
@@ -45,5 +48,19 @@ func TestDepthLimit(t *testing.T) {
 	}
 	if err := Check([]byte(deep)); err == nil {
 		t.Fatal("accepted 100 levels of nesting")
+	}
+}
+
+func TestCheckDuplicatesAllowsKeysThatDifferOnlyByCase(t *testing.T) {
+	if err := CheckDuplicates([]byte(`{"ID":1,"id":2,"Name":{"name":"x"}}`)); err != nil {
+		t.Fatalf("fold-equal keys refused: %v", err)
+	}
+	for _, bad := range []string{`{"id":1,"id":2}`, `{"a":{"k":1,"k":2}}`, `{"id":1} x`, strings.Repeat("[", 70) + strings.Repeat("]", 70)} {
+		if err := CheckDuplicates([]byte(bad)); err == nil {
+			t.Fatalf("%.40s: accepted", bad)
+		}
+	}
+	if err := Check([]byte(`{"ID":1,"id":2}`)); err == nil {
+		t.Fatal("Check accepted fold-equal keys")
 	}
 }
