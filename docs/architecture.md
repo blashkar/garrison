@@ -118,7 +118,7 @@ Stages 1–6 are deterministic and fast. A call that stages 1–6 deny never rea
 
 | Stage | Codes |
 |---|---|
-| Request | `request.too_large`, `request.method_not_allowed`, `json.ambiguous`, `json.not_single_request`, `mcp.method_not_allowed`, `route.unknown`, `route.unknown_agent` |
+| Request | `request.too_large`, `request.method_not_allowed`, `request.encoded`, `json.ambiguous`, `json.not_single_request`, `mcp.method_not_allowed`, `route.unknown`, `route.unknown_agent` |
 | 1. Authenticate | `identity.no_certificate`, `identity.no_spiffe_id` |
 | 2. Registry | `registry.unknown_caller`, `registry.model_not_allowed`, `registry.tools_not_allowed`, `registry.tool_not_allowed`, `registry.delegation_not_allowed`, `registry.test_controls_not_allowed` |
 | Ingress | `scope.unavailable` |

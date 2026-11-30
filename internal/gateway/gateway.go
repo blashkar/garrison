@@ -326,6 +326,12 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		g.tools.ServeHTTP(w, r)
 		return
 	}
+	// A compressed body would be checked as one thing and read as another.
+	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		st.deny(http.StatusUnsupportedMediaType, CodeRequestEncoded, "compressed requests aren't inspected")
+		return
+	}
+	r.Header.Del("Content-Encoding")
 	body, ok := readBody(r, st)
 	if !ok {
 		return
@@ -335,12 +341,17 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		st.deny(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
 		return
 	}
-	var msg jsonRPC
-	if err := json.Unmarshal(body, &msg); err != nil {
+	// One parse: the request is decoded once, checked as decoded, and what's
+	// forwarded is encoded from that same decode, not the bytes that came in.
+	msg, forward, err := decodeRPC(body)
+	if err != nil {
 		// A batch or malformed body: refuse rather than forward what wasn't inspected.
 		st.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
 		return
 	}
+	r.Body = io.NopCloser(bytes.NewReader(forward))
+	r.ContentLength = int64(len(forward))
+	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
 	rec.Method = msg.Method
 	if !mcpMethods[msg.Method] {
 		// resources/read, prompts/get and the rest aren't inspected or tainted,
@@ -362,7 +373,7 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 			return
 		}
 	}
-	if g.cfg.Tasks != nil && !g.toolTask(w, r, agent, &msg, st) {
+	if g.cfg.Tasks != nil && !g.toolTask(w, r, agent, msg, st) {
 		return
 	}
 	rec.Decision = "allow"
@@ -370,6 +381,59 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		return
 	}
 	g.tools.ServeHTTP(w, r)
+}
+
+// decodeRPC decodes a single JSON-RPC request once, keeping numbers exactly
+// as written (json.Number), and returns what the gateway reads of it and the
+// bytes to forward, encoded from the same decode. Anything that isn't one
+// JSON object with object-shaped params and arguments is an error.
+func decodeRPC(body []byte) (*jsonRPC, []byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var env map[string]any
+	if err := dec.Decode(&env); err != nil {
+		return nil, nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, nil, errors.New("data after the request")
+	}
+	msg := &jsonRPC{}
+	var ok bool
+	if v, has := env["method"]; has {
+		if msg.Method, ok = v.(string); !ok {
+			return nil, nil, errors.New("method is not a string")
+		}
+	}
+	if id, has := env["id"]; has {
+		b, err := json.Marshal(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		msg.ID = b
+	}
+	if p, has := env["params"]; has && p != nil {
+		params, ok := p.(map[string]any)
+		if !ok {
+			return nil, nil, errors.New("params is not an object")
+		}
+		if v, has := params["name"]; has {
+			if msg.Params.Name, ok = v.(string); !ok {
+				return nil, nil, errors.New("params.name is not a string")
+			}
+		}
+		if a, has := params["arguments"]; has && a != nil {
+			if msg.Params.Arguments, ok = a.(map[string]any); !ok {
+				return nil, nil, errors.New("params.arguments is not an object")
+			}
+		}
+	}
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false) // forward "<" as "<": the server reads the same string either way
+	if err := enc.Encode(env); err != nil {
+		return nil, nil, err
+	}
+	return msg, bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }
 
 // destinationArgs returns the catalog's destination arguments of a tool call:
@@ -415,7 +479,7 @@ func bounded(v any) any {
 			out = append(out, bounded(e))
 		}
 		return out
-	case nil, bool, float64:
+	case nil, bool, float64, json.Number:
 		return x
 	default:
 		return "[" + fmt.Sprintf("%T", x) + "]" // an object: its contents aren't a destination

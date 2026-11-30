@@ -7,6 +7,7 @@ package gateway
 const (
 	CodeRequestTooLarge        = "request.too_large"
 	CodeRequestMethod          = "request.method_not_allowed"
+	CodeRequestEncoded         = "request.encoded"
 	CodeNoCertificate          = "identity.no_certificate"
 	CodeNoSPIFFEID             = "identity.no_spiffe_id"
 	CodeUnknownCaller          = "registry.unknown_caller"
@@ -32,7 +33,7 @@ const (
 
 // Codes is every reason code, for tests and reports.
 var Codes = []string{
-	CodeRequestTooLarge, CodeRequestMethod, CodeNoCertificate, CodeNoSPIFFEID, CodeUnknownCaller,
+	CodeRequestTooLarge, CodeRequestMethod, CodeRequestEncoded, CodeNoCertificate, CodeNoSPIFFEID, CodeUnknownCaller,
 	CodeModelNotAllowed, CodeToolsNotAllowed, CodeToolNotAllowed, CodeDelegationNotAllowed,
 	CodeTestControlsNotAllowed, CodeUnknownAgent, CodeUnknownRoute, CodeAmbiguousJSON,
 	CodeNotSingleRequest, CodeMCPMethod, CodeScopeUnavailable, CodeNoToken, CodeInvalidToken,

@@ -299,7 +299,8 @@ func TestAllowedToolCallReachesTheToolServerIntact(t *testing.T) {
 	if status != http.StatusOK || e.tools.count() != 1 {
 		t.Fatalf("status %d, tools reached %d", status, e.tools.count())
 	}
-	if string(e.tools.body[0]) != toolCall("read_file") {
+	// The same request, encoded from the gateway's decode (keys in order).
+	if string(e.tools.body[0]) != `{"id":7,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{},"name":"read_file"}}` {
 		t.Fatalf("tool server got %q", e.tools.body[0])
 	}
 	if a := e.lastAudit(); a.Target != "read_file" || a.Method != "tools/call" || a.Decision != "allow" {
@@ -456,5 +457,66 @@ func TestARequestIsRefusedIfItsDecisionCannotBeRecorded(t *testing.T) { // I9, I
 	if e.model.count() != 0 || e.tools.count() != 0 || e.executor.count() != 0 {
 		t.Fatalf("forwarded without an audit record: model %d, tools %d, executor %d",
 			e.model.count(), e.tools.count(), e.executor.count())
+	}
+}
+
+// One parse: the tool server gets bytes encoded from the decode the gateway
+// checked, with numbers exactly as the caller wrote them.
+func TestToolCallsAreForwardedFromTheDecodeThatWasChecked(t *testing.T) {
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	in := `{ "jsonrpc":"2.0", "id":12345678901234567890, "method":"tools/call",
+	  "params":{"name":"read_file","arguments":{"path":"<a&b>","n":12345678901234567890,"x":1e2,"f":0.10}} }`
+	if status, body := e.do(c, "POST", "/mcp", in); status != http.StatusOK || e.tools.count() != 1 {
+		t.Fatalf("status %d (%s), tool server reached %d times", status, body, e.tools.count())
+	}
+	got := e.tools.body[0]
+	if bytes.Equal(got, []byte(in)) {
+		t.Fatal("the original bytes were forwarded, not a re-encoding")
+	}
+	dec := json.NewDecoder(bytes.NewReader(got))
+	dec.UseNumber()
+	var env map[string]any
+	if err := dec.Decode(&env); err != nil {
+		t.Fatalf("forwarded %q: %v", got, err)
+	}
+	args := env["params"].(map[string]any)["arguments"].(map[string]any)
+	if env["id"] != json.Number("12345678901234567890") || args["n"] != json.Number("12345678901234567890") ||
+		args["x"] != json.Number("1e2") || args["f"] != json.Number("0.10") || args["path"] != "<a&b>" {
+		t.Fatalf("forwarded %s", got)
+	}
+}
+
+func TestAToolRequestThatIsNotOneObjectIsRefused(t *testing.T) {
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	for _, body := range []string{
+		`[{"jsonrpc":"2.0","id":1,"method":"tools/list"}]`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":["read_file"]}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":["x"]}}`,
+		`{"jsonrpc":"2.0","id":1,"method":7}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":3}}`,
+	} {
+		if status, _ := e.do(c, "POST", "/mcp", body); status != http.StatusBadRequest {
+			t.Fatalf("%s: status %d", body, status)
+		}
+	}
+	// A compressed body is refused, not checked as one thing and read as another.
+	if status, _ := e.do(c, "POST", "/mcp", toolCall("read_file"), "Content-Encoding", "gzip"); status != http.StatusUnsupportedMediaType {
+		t.Fatalf("compressed request: status %d", status)
+	}
+	if e.tools.count() != 0 {
+		t.Fatal("a malformed request reached the tool server")
+	}
+}
+
+func TestDecodeRPCRefusesDataAfterTheRequest(t *testing.T) {
+	for _, body := range []string{`{"method":"ping"}]`, `{"method":"ping"} {}`, `{"method":"ping"}x`} {
+		if _, _, err := decodeRPC([]byte(body)); err == nil {
+			t.Fatalf("%s: accepted", body)
+		}
+	}
+	if _, _, err := decodeRPC([]byte(`{"method":"ping"} `)); err != nil {
+		t.Fatalf("trailing space refused: %v", err)
 	}
 }
