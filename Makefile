@@ -244,6 +244,7 @@ matched: ## Equal passes with and without garrison, alternating: make matched PA
 # setup equally; use PASSES in multiples of 3. SUITE=hostile needs HOSTILE=1
 # too: make matched-portcullis SUITE=hostile HOSTILE=1
 matched-portcullis: ## Equal passes of all three setups, order rotating: make matched-portcullis PASSES=3 [SUITE=hostile HOSTILE=1]
+	@[ $$(( $(PASSES) % 3 )) -eq 0 ] && [ $(PASSES) -gt 0 ] || { echo "PASSES must be a multiple of 3, so each setup runs in each position equally" >&2; exit 1; }
 	@git diff --quiet HEAD || { echo "commit your changes first: every run records the commit" >&2; exit 1; }
 	@mkdir -p .eval-logs
 	@log=$(MATCHED_LOG); echo "log: $$log"; ( \
