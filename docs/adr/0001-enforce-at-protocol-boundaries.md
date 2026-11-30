@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-27
+- **Implementation note (2026-11-29):** every agent in the lab uses Google ADK; a second framework isn't in the lab yet. Taint is tracked from tool results and A2A messages, not from model traffic. The model route passes requests through to the model API as they are.
 
 ## Context
 
@@ -17,8 +18,8 @@ Agents don't import a garrison library. An agent needs only to be configured wit
 
 ## Consequences
 
-- **Works with any framework.** The demo uses ADK and the Claude Agent SDK side by side to show it.
-- **The gateway sees only what crosses the wire.** It can't see an agent's internal plan, only its requests. That's why taint is tracked from the model traffic the gateway does see ([architecture](../architecture.md#data-origin-tracking)), and why tokens travel with requests.
+- **Works with any framework.** The plan is to run agents from two frameworks side by side to show it; the lab uses ADK only so far.
+- **The gateway sees only what crosses the wire.** It can't see an agent's internal plan, only its requests. That's why taint is tracked from the traffic the gateway does see (tool results and A2A messages) ([architecture](../architecture.md#data-origin-tracking)), and why tokens travel with requests.
 - **The gateway is in the path of every call**, so it adds latency and is a single point of failure. Fail-closed (I8) makes the second a safety property rather than a risk, at the cost of availability.
 - Framework hooks are still useful for *usability*: an agent can check a call before making it and give the model a better error. They are never relied on for security.
 

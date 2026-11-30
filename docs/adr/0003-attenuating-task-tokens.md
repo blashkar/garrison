@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-27
+- **Implementation note (2026-11-29):** budgets and the user's confirmation of a scope that includes a sink aren't built. The gateway, not the agent, appends the delegation block, and a token can be delegated once (see Consequences).
 
 ## Context
 

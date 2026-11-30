@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-27
+- **Implementation note (2026-11-29):** the lab simulates email, files, web and calendar. Payments and shell aren't in the lab yet.
 
 ## Context
 

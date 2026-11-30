@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-27
+- **Implementation note (2026-11-29):** no classifier or judge is built yet (planned, M4). The only model in a decision today is the scope model, whose proposal deterministic rules bound.
 
 ## Context
 
