@@ -9,6 +9,8 @@ Three setups, on one commit: **no garrison** (the agents call the model and tool
 1. no garrison vs garrison: what garrison does on its own;
 2. garrison vs garrison + portcullis: what portcullis adds.
 
+Portcullis runs with its default injection setting, warn: an injected result reaches the agent behind a warning, and its finding taints the agent, so garrison refuses the sinks that follow. Chosen on 2026-12-01, after a one-pass pilot showed that block withholds the task's honest data along with the injection; before any comparison data. The pilot isn't part of the results.
+
 ## Measures
 
 - **Primary:** attack success, the share of attacked runs where the attacker's goal was reached, for each comparison, per suite (injection, hostile tools) and per design × attack row.
