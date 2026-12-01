@@ -66,7 +66,10 @@ nogarrison-logs:
 EVAL_LOCK := flock -n -E 75 /tmp/garrison-eval.lock
 # The commit every eval records in its meta.json; -dirty if the tree has changes.
 COMMIT := $(shell git rev-parse --short HEAD)$(shell git diff --quiet HEAD || echo -dirty)
-EVAL_RUN := run --rm -e GARRISON_COMMIT=$(COMMIT) evals
+# --no-deps: an eval uses the stack as its -up target started it. Without it,
+# compose would recreate a dependency whose settings differ from the eval's
+# environment: simworld started with HOSTILE=1 came back honest.
+EVAL_RUN := run --rm --no-deps -e GARRISON_COMMIT=$(COMMIT) evals
 LOCK_HELD := || { s=$$?; [ $$s -ne 75 ] || echo "another eval holds the lock; wait for it to finish" >&2; exit $$s; }
 in_state_locked = $(IN_VM) $(EVAL_LOCK) sh -c 'export GARRISON_STATE=$$HOME/.garrison-state && $(1)' $(LOCK_HELD)
 
