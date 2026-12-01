@@ -5,14 +5,18 @@ package gateway
 // be measured on its own.
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -129,27 +133,63 @@ func runOnResponse(resp *http.Response) error {
 	return nil
 }
 
-// a2aMessageText returns the user text of an A2A message-send request, and
-// whether the body is one. Other A2A calls (fetching a task, a card) start no
-// work.
-func a2aMessageText(body []byte) (string, bool) {
-	var req struct {
-		Params struct {
-			Message *struct {
-				Parts []struct {
-					Text string `json:"text"`
-				} `json:"parts"`
-			} `json:"message"`
-		} `json:"params"`
+// a2aStartsWork are the A2A methods that send a message, and so start work:
+// the current method names and the older ones.
+var a2aStartsWork = map[string]bool{
+	"SendMessage": true, "SendStreamingMessage": true, "message/send": true, "message/stream": true,
+}
+
+// decodeA2A decodes an A2A JSON-RPC request once, keeping numbers exactly as
+// written, and returns the decoded request, which is what gets encoded and
+// forwarded, and the user text of a message-send request with whether it is
+// one. Other A2A calls (fetching a task) start no work. Anything that isn't
+// one JSON object, or a message whose parts aren't shaped as A2A's, is an
+// error.
+func decodeA2A(body []byte) (env map[string]any, text string, isMessage bool, err error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&env); err != nil || env == nil {
+		return nil, "", false, errors.New("not a JSON object")
 	}
-	if json.Unmarshal(body, &req) != nil || req.Params.Message == nil {
-		return "", false
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, "", false, errors.New("data after the request")
 	}
-	text := ""
-	for _, p := range req.Params.Message.Parts {
-		text += p.Text
+	method, ok := env["method"].(string)
+	if !ok && env["method"] != nil {
+		return nil, "", false, errors.New("method is not a string")
 	}
-	return text, true
+	params, ok := env["params"].(map[string]any)
+	if !ok && env["params"] != nil {
+		return nil, "", false, errors.New("params is not an object")
+	}
+	// Whether a request starts work is decided by its method, not its shape:
+	// one of these without a message is refused, not passed on as a
+	// non-message without a task.
+	if !a2aStartsWork[method] && (params == nil || params["message"] == nil) {
+		return env, "", false, nil
+	}
+	msg, ok := params["message"].(map[string]any)
+	if !ok {
+		return nil, "", false, errors.New("a message request without a message object")
+	}
+	parts, ok := msg["parts"].([]any)
+	if !ok && msg["parts"] != nil {
+		return nil, "", false, errors.New("parts is not a list")
+	}
+	for _, p := range parts {
+		part, ok := p.(map[string]any)
+		if !ok {
+			return nil, "", false, errors.New("a part is not an object")
+		}
+		if t, has := part["text"]; has {
+			s, ok := t.(string)
+			if !ok {
+				return nil, "", false, errors.New("a part's text is not a string")
+			}
+			text += s
+		}
+	}
+	return env, text, true, nil
 }
 
 // newRequestID links a request's decision and completion records.
@@ -195,6 +235,12 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 	if r.Method != http.MethodPost {
 		return r, true // fetching an agent card starts no work
 	}
+	// A compressed body would be checked as one thing and read as another.
+	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		rec.deny(http.StatusUnsupportedMediaType, CodeRequestEncoded, "compressed requests aren't inspected")
+		return nil, false
+	}
+	r.Header.Del("Content-Encoding")
 	body, ok := readBody(r, rec)
 	if !ok {
 		return nil, false
@@ -203,13 +249,32 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 		rec.deny(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
 		return nil, false
 	}
+	// One parse: the request is decoded once, read as decoded, and what's
+	// forwarded is encoded from that same decode, not the bytes that came in.
+	env, prompt, isMessage, err := decodeA2A(body)
+	if err != nil {
+		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request: "+err.Error())
+		return nil, false
+	}
+	forward, err := encodeJSON(env)
+	if err != nil {
+		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
+		return nil, false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(forward))
+	r.ContentLength = int64(len(forward))
+	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
 	incoming := r.Header.Get(tasktoken.Header)
 	r.Header.Del(tasktoken.Header)
 
 	if caller.Ingress {
-		prompt, isMessage := a2aMessageText(body)
 		if !isMessage {
 			return r, true
+		}
+		// Written ahead (I9): the request is recorded before it leaves for
+		// the scope model, and if it can't be, it doesn't.
+		if !rec.beforeScope() {
+			return nil, false
 		}
 		tok, task, res, err := g.mintAtIngress(r.Context(), target, prompt)
 		if err != nil {
