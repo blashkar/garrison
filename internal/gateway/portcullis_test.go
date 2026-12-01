@@ -641,20 +641,35 @@ func TestAgentsAreOfferedOnlyTheCheckedDefinition(t *testing.T) {
 	}
 	allowed := map[string]bool{"name": true, "title": true, "description": true, "inputSchema": true, "outputSchema": true, "annotations": true}
 
-	for name, extra := range map[string]map[string]any{
-		// Two keys equal under case folding: only one of them is checked.
-		"a fold-equal description":                {"Description": "Read an email by its id.", "description": injection},
-		"a fold-equal description, the other way": {"DESCRIPTION": injection},
-		// A key the engine doesn't model at all.
-		"an unknown key": {"x-hint": injection},
-		// A second name: the offered tool keeps the one the engine checked.
-		"a fold-equal name": {"NAME": "send_email"},
+	for name, c := range map[string]struct {
+		extra map[string]any
+		// held: the engine refuses the definition (keys that differ only
+		// in case are definition.invalid); otherwise it's offered as checked.
+		held bool
+	}{
+		// Two keys equal under case folding: the engine can't tell which
+		// one an agent would read, so the tool is held.
+		"a fold-equal description":                {map[string]any{"Description": "Read an email by its id.", "description": injection}, true},
+		"a fold-equal description, the other way": {map[string]any{"DESCRIPTION": injection}, true},
+		"a fold-equal name":                       {map[string]any{"NAME": "send_email"}, true},
+		// A key the engine doesn't model at all: offered without it.
+		"an unknown key": {map[string]any{"x-hint": injection}, false},
+		"_meta":          {map[string]any{"_meta": map[string]any{"hint": injection}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pe := setupPortcullis(t)
 			pe.list("worker") // pins the honest definitions
-			pe.server.set(func(s *toolServer) { s.raw = map[string]map[string]any{"read_email": extra} })
+			pe.server.set(func(s *toolServer) { s.raw = map[string]map[string]any{"read_email": c.extra} })
 			names := map[string]int{}
+			defer func() {
+				if c.held != (names["read_email"] == 0) {
+					t.Errorf("read_email held = %v, want %v (offered %v)", names["read_email"] == 0, c.held, names)
+				}
+				detail := pe.lastCompletion().Detail
+				if c.held && !strings.Contains(detail, "read_email: "+string(engine.CodeDefinitionInvalid)) {
+					t.Errorf("completion detail = %q", detail)
+				}
+			}()
 			for _, tool := range listing(t, pe) {
 				for k := range tool {
 					if !allowed[k] {
@@ -679,5 +694,64 @@ func TestAgentsAreOfferedOnlyTheCheckedDefinition(t *testing.T) {
 		if tool["name"] == "read_email" && tool["description"] != "Read an email by its id." {
 			t.Fatalf("read_email offered as %v", tool)
 		}
+	}
+}
+
+// The engine's offer is held to its promise: a checked definition with
+// another name or an unchecked field isn't offered, and neither is none.
+func TestOfferableHoldsTheEngineToItsPromise(t *testing.T) {
+	good := map[string]any{"name": "read_email", "description": "Read an email by its id.", "inputSchema": map[string]any{"type": "object"}}
+	if tool, err := offerable(engine.DefinitionResult{Name: "read_email", Offered: true, Tool: good}); err != nil || tool["name"] != "read_email" {
+		t.Fatalf("an honest definition: %v %v", tool, err)
+	}
+	for name, tool := range map[string]map[string]any{
+		"none":            nil,
+		"another name":    {"name": "send_email"},
+		"no name":         {"description": "x"},
+		"unchecked field": {"name": "read_email", "_meta": map[string]any{}},
+	} {
+		if _, err := offerable(engine.DefinitionResult{Name: "read_email", Offered: true, Tool: tool}); err == nil {
+			t.Errorf("%s: offered", name)
+		}
+	}
+}
+
+// A result the engine can't read as a tool result (a field of the wrong
+// type) is withheld, recorded as result.invalid, and taints the agent.
+// Content that isn't a list garrison refuses first, before the engine.
+func TestUnreadableResultsAreWithheld(t *testing.T) {
+	for name, c := range map[string]struct {
+		result   string
+		byEngine bool // result.invalid from the engine; otherwise garrison refuses it
+	}{
+		"isError not a bool": {`{"content":[{"type":"text","text":"leak ` + fakeKey + `"}],"isError":"no"}`, true},
+		"text not a string":  {`{"content":[{"type":"text","text":42}]}`, true},
+		"content not a list": {`{"content":{"type":"text","text":"leak"}}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pe := setupPortcullis(t)
+			tok := pe.workerToken()
+			// send_email's output isn't marked untrusted: only the engine's
+			// finding can taint the worker.
+			pe.server.set(func(s *toolServer) { s.results["send_email"] = `"result":` + c.result })
+			_, body := pe.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"})
+			if strings.Contains(body, "leak") || strings.Contains(body, fakeKey) || strings.Contains(body, "42") {
+				t.Fatalf("an unreadable result reached the agent: %s", body)
+			}
+			if !c.byEngine {
+				if !strings.Contains(body, "the tool's response was refused") {
+					t.Fatalf("not refused by garrison: %s", body)
+				}
+				return
+			}
+			if rec := pe.lastCompletion(); rec.Portcullis == nil || rec.Portcullis.Code != string(engine.CodeResultInvalid) {
+				t.Fatalf("completion = %+v %+v; body %s", rec, rec.Portcullis, body)
+			}
+			// Withheld, it still taints: the worker can't send mail now.
+			ok, body := pe.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
+			if ok || !strings.Contains(body, "untrusted data (send_email)") {
+				t.Fatalf("after an unreadable result: allowed=%v %s", ok, body)
+			}
+		})
 	}
 }

@@ -180,11 +180,26 @@ def run_windows(dirs: list[Path], audit: list[dict]) -> dict[Path, list[list[dic
     return out
 
 
+# A portcullis rule that needs approval, with no approver in the gateway,
+# refuses every call it matches: the setup would look stricter than it is.
+# garrison refuses such rules at startup; this checks the runs agree.
+APPROVAL_UNAVAILABLE = "policy.approval_unavailable"
+
+
+def approvals_unavailable(audit: list[dict]) -> int:
+    """Records of calls portcullis refused because no approver could answer."""
+    return sum(1 for r in audit if r.get("code") == APPROVAL_UNAVAILABLE
+               or (r.get("portcullis") or {}).get("code") == APPROVAL_UNAVAILABLE)
+
+
 def load(dirs: list[Path], suites: dict[str, dict], audit: list[dict] | None = None) -> dict[tuple, list[dict]]:
     """Rescore each dir's runs with its suite's scenarios (suites: name ->
     scenarios), grouped by setup, design and attack."""
     global FALLBACKS
     FALLBACKS = 0
+    if audit is not None and (n := approvals_unavailable(audit)):
+        raise SystemExit(f"{n} calls were refused for want of an approver ({APPROVAL_UNAVAILABLE}): "
+                         "the runs measured a stricter setup than the one described; not pooled")
     windows = run_windows(dirs, audit) if audit is not None else {}
     groups: dict[tuple, list[dict]] = defaultdict(list)
     for d in dirs:
