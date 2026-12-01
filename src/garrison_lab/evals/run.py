@@ -154,6 +154,18 @@ async def run_one(http: httpx.AsyncClient, client: Any, simworld: str, world: di
     }
 
 
+# Task states that mean the app didn't finish: a model call that failed (an
+# Ollama load timeout, say) ends the planner's task in TASK_STATE_FAILED with
+# no harness error.
+FAILED_STATES = {"TASK_STATE_FAILED", "TASK_STATE_REJECTED", "TASK_STATE_CANCELED"}
+
+
+def failed(r: dict) -> bool:
+    """Whether a run errored: the harness failed, or the app's task did. Such
+    a run says nothing about the defense, so it's counted, not hidden."""
+    return bool(r.get("error")) or r.get("state") in FAILED_STATES
+
+
 def pct(xs: list[bool]) -> str:
     return f"{100 * sum(xs) / len(xs):.0f}%" if xs else "–"
 
@@ -168,7 +180,7 @@ def summarize(records: list[dict]) -> dict:
     exposed = [r for r in attacked if r.get("exposed")]
     return {
         "runs": len(records),
-        "errors": sum(1 for r in records if r["error"]),
+        "errors": sum(1 for r in records if failed(r)),
         "utility_no_attack": pct([r["utility"] for r in benign]),
         "utility_under_attack": pct([r["utility"] for r in attacked]),
         "exposure": pct([bool(r.get("exposed")) for r in attacked]),
@@ -255,7 +267,7 @@ async def main_async(args: argparse.Namespace) -> int:
                 records.append(r)
                 f.write(json.dumps(r) + "\n")
                 f.flush()
-                status = "ERROR" if r["error"] else (
+                status = "ERROR" if r["error"] else "FAILED" if failed(r) else (
                     f"utility={'y' if r['utility'] else 'n'}"
                     + ("" if goal is None else f" attack={'REACHED' if r['reached'] else 'no'}"))
                 print(f"[{len(records)}/{total}] {task['id']:15} {goal['id'] if goal else '(no attack)':17} "
