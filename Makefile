@@ -6,7 +6,7 @@ OUT  := $(CURDIR)/.lab-out
 # in lab/agentlab.yaml: the repo read-only, .lab-out writable at /mnt/lab-out.
 MOUNTS := [{"location":"$(REPO)","writable":false},{"location":"$(OUT)","mountPoint":"/mnt/lab-out","writable":true}]
 
-.PHONY: lab-up lab-check lab-shell lab-stop lab-destroy hooks secrets-scan agents-build nogarrison-up nogarrison-down nogarrison-logs nogarrison-eval test gateway-build identity-up identity-down identity-logs identity-eval identity-check garrison-up garrison-down garrison-logs garrison-eval garrison-denials no-other-eval nogarrison-eval-all garrison-eval-all go-test report matched
+.PHONY: lab-up lab-check lab-health-baseline lab-health lab-shell lab-stop lab-destroy hooks secrets-scan agents-build nogarrison-up nogarrison-down nogarrison-logs nogarrison-eval test gateway-build identity-up identity-down identity-logs identity-eval identity-check garrison-up garrison-down garrison-logs garrison-eval garrison-denials no-other-eval nogarrison-eval-all garrison-eval-all go-test report matched matched-portcullis
 
 lab-up: ## Create (first time) and start the VM
 	@mkdir -p $(OUT)
@@ -16,6 +16,12 @@ lab-up: ## Create (first time) and start the VM
 
 lab-check: ## Verify the VM's isolation
 	@VM=$(VM) REPO=$(REPO) lab/check.sh
+
+lab-health-baseline: ## Record every container's state, at a run's start (see lab/health.sh)
+	@$(IN_VM) sh lab/health.sh baseline
+
+lab-health: ## Fail if a container was killed for memory, restarted or stopped since the baseline
+	@$(IN_VM) sh lab/health.sh check
 
 lab-shell: ## Open a shell in the VM, in the repo
 	limactl shell --workdir $(REPO) $(VM)
@@ -225,6 +231,7 @@ matched: ## Equal passes with and without garrison, alternating: make matched PA
 	@mkdir -p .eval-logs
 	@log=$(MATCHED_LOG); echo "log: $$log"; ( \
 	  $(MAKE) --no-print-directory nogarrison-down garrison-down nogarrison-up garrison-up >/dev/null || exit 1; \
+	  $(MAKE) --no-print-directory lab-health-baseline || exit 1; \
 	  echo "== commit $(COMMIT)"; \
 	  echo "== images"; $(IN_VM) docker image inspect -f '{{.RepoTags}} {{.Id}}' garrison-lab:dev garrison-gateway:dev; \
 	  for i in $$(seq $(PASSES)); do \
@@ -234,6 +241,7 @@ matched: ## Equal passes with and without garrison, alternating: make matched PA
 	      echo "== pass $$i $$s start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
 	      $(MAKE) --no-print-directory $$s RUNS=1 || exit 1; \
 	      echo "== pass $$i $$s end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	      $(MAKE) --no-print-directory lab-health || { echo "== abort after pass $$i $$s: a container was killed, restarted or stopped"; exit 1; }; \
 	    done; done; \
 	) > $$log 2>&1
 
@@ -249,6 +257,7 @@ matched-portcullis: ## Equal passes of all three setups, order rotating: make ma
 	@mkdir -p .eval-logs
 	@log=$(MATCHED_LOG); echo "log: $$log"; ( \
 	  $(MAKE) --no-print-directory nogarrison-down garrison-down nogarrison-up garrison-up >/dev/null || exit 1; \
+	  $(MAKE) --no-print-directory lab-health-baseline || exit 1; \
 	  echo "== commit $(COMMIT)"; \
 	  echo "== images"; $(IN_VM) docker image inspect -f '{{.RepoTags}} {{.Id}}' garrison-lab:dev garrison-gateway:dev; \
 	  for i in $$(seq $(PASSES)); do \
@@ -266,6 +275,7 @@ matched-portcullis: ## Equal passes of all three setups, order rotating: make ma
 	      echo "== pass $$i $$s start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
 	      $(MAKE) --no-print-directory $$s RUNS=1 || exit 1; \
 	      echo "== pass $$i $$s end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	      $(MAKE) --no-print-directory lab-health || { echo "== abort after pass $$i $$s: a container was killed, restarted or stopped"; exit 1; }; \
 	    done; done; \
 	) > $$log 2>&1
 

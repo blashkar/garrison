@@ -201,6 +201,8 @@ garrison's agents are deliberately attacked, so they never run on the developer'
 
 The make targets are named after the setup they run: `nogarrison-*` runs the agents with no garrison, `identity-*` adds identity only, `garrison-*` is the full garrison (identity plus task tokens), and `garrison-portcullis-*` adds portcullis's engine in the gateway. `HOSTILE=1` on an `-up` target lets the simulated tools serve the hostile suite (`EVAL_ARGS="--suite hostile"`, or `SUITE=hostile` for the sweeps).
 
+The matched targets check the containers after each setup's evals (`lab/health.sh`): a container killed for memory, even one process in it, or one that restarted or stopped since the run began, stops the run instead of leaving a broken pass in the results. `make lab-health-baseline` and `make lab-health` do the same by hand.
+
 ```sh
 brew install lima ollama
 ollama pull qwen3.6:35b-a3b-q4_K_M      # planner and researcher (about 23 GB)
