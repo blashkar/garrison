@@ -20,10 +20,12 @@ scan:
 redact:
   patterns: []
 
-# Injections in tool results are withheld. Patterns only: no model in the
-# gateway reads attacker text.
+# An injection in a tool result gets a warning before it, and its finding
+# taints the caller, so garrison's sink rule refuses what it does next (block
+# would withhold the whole result, and the task's honest data with it).
+# Patterns only: no model in the gateway reads attacker text.
 inject:
-  action: block
+  action: warn
   guard:
     enabled: false
 
