@@ -21,7 +21,6 @@ import (
 	"sync"
 
 	"github.com/blashkar/portcullis/engine"
-	"gopkg.in/yaml.v3"
 
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
@@ -63,17 +62,18 @@ func checkPortcullisNames(reg *registry.Registry) error {
 // break what garrison promises:
 //   - a rate limit shared by every caller (per: global, or no per): one
 //     agent could use up another's budget (the engine's RequireScopedLimits);
-//   - a rule that needs approval: there is no approver yet, so every
-//     matching call would be refused.
+//   - an enforced rule that needs approval: there is no approver yet, so
+//     every matching call would be refused (the engine's
+//     RequireApproverForApprovalRules, which names the rule). A log_only
+//     approval rule never enforces, so it's accepted. The policy's default
+//     can only be allow or deny, and garrison never sets Call.Hold, so no
+//     other path asks for approval.
 func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChanged func()) (*engine.Engine, error) {
 	if pinsPath == "" {
 		return nil, errors.New("portcullis needs a reviewed pin file")
 	}
 	data, err := os.ReadFile(configPath)
 	if err != nil {
-		return nil, err
-	}
-	if err := noApprovalRules(data); err != nil {
 		return nil, err
 	}
 	cfg, err := engine.Parse(data, filepath.Dir(configPath))
@@ -85,30 +85,7 @@ func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChange
 		return nil, fmt.Errorf("portcullis pins: %w", err)
 	}
 	return engine.New(cfg, engine.Options{Pins: pins, Logger: logger, OnPinsChanged: pinsChanged,
-		RequireScopedLimits: true})
-}
-
-// noApprovalRules refuses a policy rule that needs approval. The engine has
-// no option for it, so this reads the rules' actions itself; the engine's
-// strict parse then refuses anything else that isn't valid.
-func noApprovalRules(data []byte) error {
-	var cfg struct {
-		Policy struct {
-			Rules []struct {
-				Name   string `yaml:"name"`
-				Action string `yaml:"action"`
-			} `yaml:"rules"`
-		} `yaml:"policy"`
-	}
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return fmt.Errorf("portcullis config: %w", err)
-	}
-	for _, r := range cfg.Policy.Rules {
-		if r.Action == "require_approval" {
-			return fmt.Errorf("portcullis config: rule %q needs approval, and garrison has no approver", r.Name)
-		}
-	}
-	return nil
+		RequireScopedLimits: true, RequireApproverForApprovalRules: true})
 }
 
 // offered is the tools the engine offered on the latest listing. A call to

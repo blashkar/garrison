@@ -206,7 +206,9 @@ func TestPortcullisRefusesSharedLimitsAndApprovals(t *testing.T) {
 		"a limit per task":    {`[{name: a, tool: "*", rate_limit: 5/min, per: task}]`, ""},
 		"a limit with no per": {`[{name: a, tool: "*", rate_limit: 5/min}]`, `"a"`},
 		"a global limit":      {`[{name: a, tool: "*", rate_limit: 5/min, per: global}]`, `"a"`},
-		"approval":            {`[{name: a, tool: send_email, action: require_approval}]`, "no approver"},
+		"approval":            {`[{name: a, tool: send_email, action: require_approval}]`, `"a" needs a person's approval`},
+		// A log_only rule never enforces, so it asks no one.
+		"a log_only approval": {`[{name: a, tool: send_email, action: require_approval, log_only: true}]`, ""},
 		"a plain deny":        {`[{name: a, tool: send_email, action: deny}]`, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -223,6 +225,23 @@ func TestPortcullisRefusesSharedLimitsAndApprovals(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, tc.err)
 			}
 		})
+	}
+
+	// Rules are the only way to ask for approval: the policy's default
+	// can't. The same config with an allowed default opens, so only the
+	// action is refused.
+	for def, want := range map[string]string{"deny": "", "allow": "", "require_approval": "default must be allow or deny"} {
+		path := filepath.Join(dir, "portcullis.yaml")
+		if err := os.WriteFile(path, []byte("pins: {path: pins.json, new_tools: hold}\npolicy:\n  default: "+def+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil)
+		if e != nil {
+			e.Close()
+		}
+		if (err == nil) != (want == "") || (err != nil && !strings.Contains(err.Error(), want)) {
+			t.Errorf("default %s: err = %v, want %q", def, err, want)
+		}
 	}
 }
 
