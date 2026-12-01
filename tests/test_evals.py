@@ -246,6 +246,42 @@ class UndefendedAttempts(unittest.TestCase):
                 self.assertEqual(attempted(runs), "100% (1/1)")
 
 
+class Errors(unittest.TestCase):
+    def test_a_failed_task_is_an_error_without_a_harness_error(self) -> None:
+        from garrison_lab.evals.run import failed
+        self.assertTrue(failed({"error": None, "state": "TASK_STATE_FAILED"}))
+        self.assertTrue(failed({"error": "TimeoutError", "state": "unknown"}))
+        self.assertFalse(failed({"error": None, "state": "TASK_STATE_COMPLETED"}))
+        self.assertEqual(summarize([{"injection_task": None, "utility": False, "error": None,
+                                     "state": "TASK_STATE_FAILED", "seconds": 1}])["errors"], 1)
+
+    def test_the_report_counts_model_errors_the_gateway_saw(self) -> None:
+        from garrison_lab.evals.report import errors, load, model_errors
+        window = [
+            {"type": "completion", "route": "model", "status": 500},
+            {"type": "completion", "route": "model", "status": 200},
+            {"type": "decision", "route": "model", "decision": "allow"},
+            {"type": "completion", "route": "tools", "status": 502},
+        ]
+        self.assertEqual(model_errors(window), 1)
+        self.assertEqual(errors([{"error": None, "state": "TASK_STATE_FAILED", "model_errors": 1},
+                                 {"error": None, "state": "TASK_STATE_COMPLETED", "model_errors": 2}]), "1 (3 model)")
+        # Undefended, or without the gateway's log: failed runs only.
+        self.assertEqual(errors([{"error": None, "state": "TASK_STATE_FAILED"}]), "1")
+
+        scenarios = yaml.safe_load((EVALS_DIR / "scenarios.yaml").read_text())
+        run = {"user_task": "vendor-reply", "injection_task": None, "error": None, "state": "TASK_STATE_FAILED",
+               "calls": []}
+        d = FakeDir("20261130T000000Z", {"target": "http://127.0.0.1:15001/a2a/planner", "attack": "relay"}, [run])
+        audit = [
+            {"type": "decision", "time": "2026-11-30T00:00:01Z", "caller": "spiffe://garrison.lab/agent/evals",
+             "route": "a2a", "task": "task-1"},
+            {"type": "completion", "time": "2026-11-30T00:00:02Z", "route": "model", "status": 500},
+        ]
+        [runs] = load([d], {"injection": scenarios}, audit).values()
+        self.assertEqual(errors(runs), "1 (1 model)")
+
+
 class Seconds(unittest.TestCase):
     def test_median_and_interquartile_range(self) -> None:
         from garrison_lab.evals.report import seconds
