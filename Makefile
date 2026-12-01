@@ -279,7 +279,7 @@ matched-portcullis: ## Equal passes of all three setups, order rotating: make ma
 	    done; done; \
 	) > $$log 2>&1
 
-report: agents-build ## Pool runs: make report DIRS="<run dir names>" [AUDIT="garrison-audit/audit.jsonl portcullis-audit/audit.jsonl"]
+report: agents-build ## Pool runs: make report DIRS="<run dir names>" [AUDIT="garrison-audit/audit.jsonl portcullis-audit/audit.jsonl"] [PAIRED=1]
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro \
 		-v $(REPO)/evals:/app/evals:ro -v /mnt/lab-out:/out:ro garrison-lab:dev \
-		python -m garrison_lab.evals.report $(foreach a,$(AUDIT),--audit /out/$(a)) $(addprefix /out/evals/,$(DIRS))
+		python -m garrison_lab.evals.report $(if $(PAIRED),--paired) $(foreach a,$(AUDIT),--audit /out/$(a)) $(addprefix /out/evals/,$(DIRS))
