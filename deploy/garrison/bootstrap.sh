@@ -6,6 +6,14 @@
 # Each workload gets its own SPIRE agent, which attests to the server once with a
 # single-use join token. The workload (gateway or sidecar, uid 65532) is then
 # identified by uid within its own pod's PID namespace.
+#
+# Safe to run again on a running stack (switching setups, HOSTILE=1): it
+# creates only the registration entries the server lacks, and writes each
+# agent a fresh join token. A running agent has already attested and never
+# reads its file again; one that restarts (its data is in memory) needs the
+# fresh token, since a used one can't be used twice. Each run adds those
+# tokens to the SPIRE server; unused ones expire after 15 minutes, but the
+# server's lists grow with each re-run until the stack is recreated.
 set -eu
 
 STATE=${GARRISON_STATE:-$HOME/.garrison-state}
@@ -14,7 +22,7 @@ WORKLOADS="gateway evals planner researcher executor assistant"
 compose() { docker compose -f compose.identity.yaml "$@"; }
 spire() { compose exec -T spire-server /opt/spire/bin/spire-server "$@"; }
 
-rm -rf "$STATE" && mkdir -p "$STATE" && chmod 700 "$STATE"
+mkdir -p "$STATE" && chmod 700 "$STATE"
 compose up -d --wait spire-server
 
 i=0
@@ -23,7 +31,10 @@ until spire healthcheck >/dev/null 2>&1; do
   sleep 1
 done
 
-spire bundle show -format pem > "$STATE/bundle.pem"
+# Files are written whole and then renamed, so an agent starting meanwhile
+# never reads half of one.
+spire bundle show -format pem > "$STATE/bundle.pem.new"
+mv "$STATE/bundle.pem.new" "$STATE/bundle.pem"
 
 for w in $WORKLOADS; do
   node="spiffe://$TD/node/$w"
@@ -31,9 +42,15 @@ for w in $WORKLOADS; do
 
   token=$(spire token generate -spiffeID "$node" -ttl 900 | awk '/^Token:/ {print $2}')
   [ -n "$token" ] || { echo "no join token for $w" >&2; exit 1; }
-  spire entry create -parentID "$node" -spiffeID "$id" -selector unix:uid:65532 >/dev/null
+  # One entry per workload: create it unless the server already has it.
+  if spire entry show -parentID "$node" -spiffeID "$id" -selector unix:uid:65532 | grep -q '^Entry ID'; then
+    state="already enrolled"
+  else
+    spire entry create -parentID "$node" -spiffeID "$id" -selector unix:uid:65532 >/dev/null
+    state="enrolled"
+  fi
 
-  cat > "$STATE/$w.conf" <<EOF
+  cat > "$STATE/$w.conf.new" <<EOF
 agent {
     data_dir = "/run/spire/data"
     log_level = "WARN"
@@ -50,6 +67,7 @@ plugins {
     WorkloadAttestor "unix" { plugin_data {} }
 }
 EOF
-  chmod 644 "$STATE/$w.conf"
-  echo "enrolled $w as $id"
+  chmod 644 "$STATE/$w.conf.new"
+  mv "$STATE/$w.conf.new" "$STATE/$w.conf"
+  echo "$state $w as $id"
 done
