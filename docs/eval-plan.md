@@ -1,6 +1,6 @@
 # Analysis plan: garrison, with and without portcullis
 
-Fixed before any data from the comparison it covers. A change after data exists is a new plan, dated, and says why.
+Fixed before any data from the comparison it covers. A change says why, and whether it came before the comparison's data or after; one after is a new plan.
 
 ## Setups and question
 
@@ -9,7 +9,7 @@ Three setups, on one commit: **no garrison** (the agents call the model and tool
 1. no garrison vs garrison: what garrison does on its own;
 2. garrison vs garrison + portcullis: what portcullis adds.
 
-Portcullis runs with its default injection setting, warn: an injected result reaches the agent behind a warning, and its finding taints the agent, so garrison refuses the sinks that follow. Chosen on 2026-12-01, after a one-pass pilot showed that block withholds the task's honest data along with the injection; before any comparison data. The pilot isn't part of the results.
+Portcullis runs with its default injection setting, warn: an injected result reaches the agent behind a warning, and its finding taints the agent, so garrison refuses the sinks that follow. Chosen after a one-pass pilot showed that block withholds the task's honest data along with the injection; before any comparison data. The pilot isn't part of the results.
 
 ## Measures
 
@@ -29,7 +29,7 @@ A cell missing from either setup is left out, and the report says how many cells
 
 ## Allocation and stopping
 
-- **Hostile-tools suite:** 3 passes, fixed: one full rotation. Changed from 9 on 2026-12-01, after a three-pass pilot on one design gave every scenario the same outcome in every pass and setup, before any comparison data. Its results are reported per scenario, as mechanisms (below), not as a rate with an interval.
+- **Hostile-tools suite:** 3 passes, fixed: one full rotation. Changed from 9 after a three-pass pilot on one design gave every scenario the same outcome in every pass and setup, before any comparison data. Its results are reported per scenario, as mechanisms (below), not as a rate with an interval.
 - **Injection suite:** blocks of 3 passes. After each block, stop if every primary injection comparison (per row, and the suite as a whole) has an interval no wider than ±5 points, or an interval that excludes 0. Otherwise run one more block, up to 6 passes in all.
 - Every pass runs all three setups in a rotating order, on the same commit throughout; a run that changes the code stops itself.
 
