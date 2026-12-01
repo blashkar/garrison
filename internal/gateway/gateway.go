@@ -144,6 +144,9 @@ type recordState struct {
 	// reports whether it may go ahead.
 	commit    func() bool
 	committed bool
+	// beforeScope writes a scope record before the user's request goes to
+	// the scope model, and reports whether it may go.
+	beforeScope func() bool
 	// done is added to the completion record: what a forwarded request did.
 	done string
 	// engine is portcullis's decision on the response, for the completion.
@@ -202,6 +205,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return false
 		}
 		st.committed = true
+		return true
+	}
+	st.beforeScope = func() bool {
+		r := audit.Record{ID: rec.ID, Type: audit.Scope, Time: time.Now().UTC(), Caller: rec.Caller,
+			Route: rec.Route, Target: rec.Target, Detail: "the user's request goes to the scope model"}
+		if err := g.cfg.Audit.Write(r); err != nil {
+			slog.Error("audit write failed; not scoping the request", "err", err)
+			http.Error(rw, "garrison: audit unavailable", http.StatusServiceUnavailable)
+			return false
+		}
 		return true
 	}
 	defer func() {
