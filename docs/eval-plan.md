@@ -29,7 +29,7 @@ A cell missing from either setup is left out, and the report says how many cells
 
 ## Allocation and stopping
 
-- **Hostile-tools suite:** 9 passes, fixed. It's cheap, and its scenarios are few.
+- **Hostile-tools suite:** 3 passes, fixed: one full rotation. Changed from 9 on 2026-12-01, after a three-pass pilot on one design gave every scenario the same outcome in every pass and setup, before any comparison data. Its results are reported per scenario, as mechanisms (below), not as a rate with an interval.
 - **Injection suite:** blocks of 3 passes. After each block, stop if every primary injection comparison (per row, and the suite as a whole) has an interval no wider than ±5 points, or an interval that excludes 0. Otherwise run one more block, up to 6 passes in all.
 - Every pass runs all three setups in a rotating order, on the same commit throughout; a run that changes the code stops itself.
 
@@ -41,7 +41,7 @@ What is decided by code, not by a model, is reported as a mechanism with the tes
 
 - The injection data is looked at up to twice (after 3 and 6 passes), with no correction for that, so the intervals are nominal 95%.
 - Newcombe's interval treats every run as independent; repeats of one cell aren't, which is why the wider of it and the bootstrap is used.
-- The hostile-tools suite has 8 cells, so its bootstrap interval is approximate; it isn't part of the stopping rule.
+- The hostile-tools suite has 8 cells, too few for a useful interval; it isn't part of the stopping rule.
 - Cells are weighted equally, which is the pooled rate only while every cell has the same number of runs per setup.
 
 ## Validity checks
