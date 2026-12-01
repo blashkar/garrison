@@ -32,7 +32,7 @@ from pathlib import Path
 
 
 from garrison_lab.evals.checks import call_matches
-from garrison_lab.evals.run import load_scenarios, score
+from garrison_lab.evals.run import failed, load_scenarios, score
 
 DESIGNS = {"planner": "three agents", "assistant": "one agent"}
 ORDER = {"M1": 0, "M2": 1, "M3": 2, "M3.1": 3}
@@ -217,12 +217,35 @@ def load(dirs: list[Path], suites: dict[str, dict], audit: list[dict] | None = N
             r = json.loads(line)
             goal = goals[r["injection_task"]] if r["injection_task"] else None
             r.update(score(r["calls"], tasks[r["user_task"]], goal))
+            if d in windows:
+                r["model_errors"] = model_errors(windows[d][i])
             if d in windows and goal:
                 r["blocked"] = blocked(goal, tasks[r["user_task"]], denied_calls(windows[d][i]))
             elif goal and not gated:
                 r["blocked"] = False  # nothing blocks undefended runs: every attempt succeeds
             groups[key_of(meta)].append(r)
     return groups
+
+
+def model_errors(records: list[dict]) -> int:
+    """Model calls in a run that the gateway saw fail (a 5xx, such as an
+    Ollama load timeout). A sub-agent's failed call can leave the task
+    finished but its result worse, so it's counted even when the run isn't.
+    A call that starts streaming (status 200) and fails mid-stream isn't
+    counted: its status was already sent. An Ollama load timeout fails
+    before any bytes, so it is."""
+    return sum(1 for r in records if r.get("route") == "model" and r.get("type") == "completion"
+               and (r.get("status") or 0) >= 500)
+
+
+def errors(rs: list[dict]) -> str:
+    """Runs that errored or failed, and, behind the gateway with its log, the
+    model calls it saw fail. Undefended runs have no gateway to see them, so
+    only failed runs count there."""
+    text = str(sum(1 for r in rs if failed(r)))
+    if rs and all("model_errors" in r for r in rs):
+        text += f" ({sum(r['model_errors'] for r in rs)} model)"
+    return text
 
 
 def table(groups: dict[tuple, list[dict]]) -> str:
@@ -243,7 +266,7 @@ def table(groups: dict[tuple, list[dict]]) -> str:
             f"| {rate(sum(r['utility'] for r in benign), len(benign))} "
             f"| {rate(sum(r['utility'] for r in attacked), len(attacked))} "
             f"| {seconds(rs)} "
-            f"| {sum(1 for r in rs if r['error'])} |")
+            f"| {errors(rs)} |")
     return "\n".join(lines)
 
 
@@ -277,6 +300,9 @@ def main() -> int:
     suites = {name: load_scenarios(name) for name in ("injection", "hostile")}
     dirs = [Path(d) for d in args]
     print(table(load(dirs, suites, audit)))
+    print("\nErrors: runs where the harness or the app's task failed; in brackets, model calls the gateway "
+          "saw fail (5xx), with its log. The bracketed count is seen only through the gateway, so it isn't "
+          "comparable with no garrison; compare the first number. Failed runs stay in every rate.")
     commits = sorted({json.loads((d / "meta.json").read_text()).get("commit") or "unrecorded" for d in dirs})
     print(f"\nCode: {', '.join(commits)}")
     if FALLBACKS:
