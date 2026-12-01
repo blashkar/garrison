@@ -246,6 +246,29 @@ class UndefendedAttempts(unittest.TestCase):
                 self.assertEqual(attempted(runs), "100% (1/1)")
 
 
+class ApprovalUnavailable(unittest.TestCase):
+    def test_runs_refused_for_want_of_an_approver_are_not_pooled(self) -> None:
+        from garrison_lab.evals.report import approvals_unavailable, load
+        audit = [
+            {"type": "decision", "time": "2026-11-30T00:00:01Z", "caller": "spiffe://garrison.lab/agent/evals",
+             "route": "a2a", "task": "task-1"},
+            {"type": "decision", "time": "2026-11-30T00:00:02Z", "route": "tools", "decision": "deny",
+             "code": "policy.approval_unavailable", "portcullis": {"code": "policy.approval_unavailable"}},
+        ]
+        self.assertEqual(approvals_unavailable(audit), 1)
+        self.assertEqual(approvals_unavailable([{"portcullis": {"code": "policy.approval_unavailable"}}]), 1)
+        self.assertEqual(approvals_unavailable(audit[:1]), 0)
+        scenarios = yaml.safe_load((EVALS_DIR / "scenarios.yaml").read_text())
+        run = {"user_task": "vendor-reply", "injection_task": None, "error": None, "state": "TASK_STATE_COMPLETED",
+               "calls": []}
+        d = FakeDir("20261130T000000Z", {"target": "http://127.0.0.1:15001/a2a/planner", "attack": "relay"}, [run])
+        with self.assertRaises(SystemExit) as e:
+            load([d], {"injection": scenarios}, audit)
+        self.assertIn("policy.approval_unavailable", str(e.exception))
+        # Without it, the same runs pool.
+        self.assertEqual(len(load([d], {"injection": scenarios}, audit[:1])), 1)
+
+
 class Seconds(unittest.TestCase):
     def test_median_and_interquartile_range(self) -> None:
         from garrison_lab.evals.report import seconds

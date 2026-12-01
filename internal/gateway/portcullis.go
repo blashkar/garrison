@@ -317,7 +317,7 @@ func (g *Gateway) checkListing(ctx context.Context, msg map[string]any, pc *pend
 			held = append(held, r.Name+": "+string(r.Code))
 			continue
 		}
-		tool, err := checkedTool(r)
+		tool, err := offerable(r)
 		if err != nil {
 			held = append(held, r.Name+": "+err.Error())
 			continue
@@ -337,27 +337,28 @@ func (g *Gateway) checkListing(ctx context.Context, msg map[string]any, pc *pend
 }
 
 // offeredFields are the parts of a tool definition agents get: the ones the
-// engine checks. Anything else the server sent (an unknown key, or a second
-// key equal to a known one under case folding, which the engine's decoder
-// reads as the same field and checks only once) never reaches an agent.
-var offeredFields = []string{"title", "description", "inputSchema", "outputSchema", "annotations"}
+// engine checks. The engine offers only these (DefinitionResult.Tool), so
+// anything else the server sent (an unknown key, _meta, or a key equal to a
+// known one under case folding) never reaches an agent.
+var offeredFields = map[string]bool{"name": true, "title": true, "description": true,
+	"inputSchema": true, "outputSchema": true, "annotations": true}
 
-// checkedTool is the tool to offer: built from the definition the engine
-// checked, never from what the server sent, with the tool's own name.
-func checkedTool(r engine.DefinitionResult) (map[string]any, error) {
-	dec := json.NewDecoder(strings.NewReader(r.Definition))
-	dec.UseNumber()
-	var def map[string]any
-	if err := dec.Decode(&def); err != nil || def == nil {
+// offerable is the tool to offer: the definition as the engine checked it,
+// never what the server sent. The engine promises its shape; this holds it
+// to that, and a tool that doesn't keep the promise isn't offered.
+func offerable(r engine.DefinitionResult) (map[string]any, error) {
+	if r.Tool == nil {
 		return nil, errors.New("no checked definition")
 	}
-	tool := map[string]any{"name": r.Name}
-	for _, f := range offeredFields {
-		if v, ok := def[f]; ok {
-			tool[f] = v
+	if name, _ := r.Tool["name"].(string); name != r.Name {
+		return nil, errors.New("checked definition has another name")
+	}
+	for k := range r.Tool {
+		if !offeredFields[k] {
+			return nil, errors.New("checked definition has an unchecked field")
 		}
 	}
-	return tool, nil
+	return r.Tool, nil
 }
 
 // setArgs replaces params.arguments in a decoded request with exactly what
