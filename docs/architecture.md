@@ -119,7 +119,7 @@ Every request through the gateway, in order. The first stage that denies ends it
 
 Stages 1–6 are deterministic and fast (portcullis runs patterns only, no model). A call that stages 1–6 deny never reaches a model.
 
-**Audit records.** Each request gets a `decision` record, written before anything is forwarded (if it can't be written, the request is refused), and a forwarded request also gets a `completion` record with the same `id`. Every denial carries a fixed reason `code` next to its human-readable `reason`, so logs are counted by code, never by matching text:
+**Audit records.** Each request gets a `decision` record, written before anything is forwarded (if it can't be written, the request is refused), and a forwarded request also gets a `completion` record with the same `id`. A user's request at ingress also gets a `scope` record, with the same `id`, before it's sent to the scope model; if that can't be written, the request is refused and the model never sees it. Every denial carries a fixed reason `code` next to its human-readable `reason`, so logs are counted by code, never by matching text:
 
 | Stage | Codes |
 |---|---|
