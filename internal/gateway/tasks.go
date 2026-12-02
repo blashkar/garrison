@@ -43,59 +43,123 @@ func (c *TaskConfig) now() time.Time {
 	return time.Now()
 }
 
-// taints records which agents' contexts have read untrusted data.
+// taints records which tasks, and which agents, have read untrusted data.
 //
-// Taint belongs to the agent, not to one of its tasks. An agent process can
-// hold several live task tokens at once, and its memory isn't partitioned by
-// task: a context tainted in task B could otherwise present task A's clean
-// token and skip the sink rule (adversary A2 controls the agent). So reading
-// untrusted data taints the agent for every task, until no token that was live
-// when the taint was set can still be used: that is, for the task TTL from the
-// moment it's set. A taint is never dropped earlier.
+// The sink rule applies to a call when any of these has:
+//
+//   - its task. Once anything under a task reads untrusted data, every call
+//     under that task's token is tainted, for as long as the task's tokens
+//     last. The gateway sees calls, not what an agent's model carries from
+//     one message into the next, nor what one agent leaves in a file or an
+//     email for another to read. A label on the task as a whole doesn't
+//     depend on any of that, or on when an A2A reply arrives.
+//   - the calling agent itself. An agent process can hold several live task
+//     tokens, and its memory isn't partitioned by task: a context tainted in
+//     task B could otherwise present task A's clean token (adversary A2
+//     controls the agent). Its own taint lasts until no token that was live
+//     when it was set can still be used: the task TTL from the moment it's set.
+//   - any other agent that has acted under the task, for the same reason:
+//     its reply carries whatever its context holds.
+//
+// Which agent read what, under which task and when, is kept to explain a
+// refusal in the audit; it doesn't change what's refused.
 type taints struct {
-	mu sync.Mutex
-	m  map[string]taint // agent -> taint
+	mu     sync.Mutex
+	agents map[string]taint      // agent -> its own taint
+	tasks  map[string]*taskTaint // task -> its taint and the agents that acted under it
 }
 
+type taskTaint struct {
+	taint   *taint // nil until something under the task reads untrusted data
+	members map[string]bool
+	until   time.Time // when every token of the task has expired
+}
+
+// taint is one read of untrusted data: who read which tool, under which task,
+// and when. It's set again by each later read, so it names the latest.
 type taint struct {
-	hop    string // how it reached this agent: a tool it read, or a message or reply
-	origin string // the untrusted read it started from
-	until  time.Time
+	agent string
+	tool  string
+	task  string
+	at    time.Time
+	until time.Time
 }
 
-// String describes the taint for the audit record. It names the last hop and
-// the original read, not the whole path: agents that message each other while
-// tainted would otherwise grow the description on every round trip.
-func (tt taint) String() string {
-	if tt.hop == tt.origin {
-		return tt.origin
+// describe names the taint to the agent refused: the tool, and the agent
+// that read it when that isn't the one being refused.
+func (tt taint) describe(caller string) string {
+	if tt.agent == caller {
+		return tt.tool
 	}
-	return tt.hop + ", from " + tt.origin
+	return tt.tool + ", read by " + tt.agent
 }
 
-// mark taints agent until now+ttl. If it's already tainted, the expiry only
-// extends, and the hop and origin become the latest, so a denial names what
-// most recently tainted it.
-func (t *taints) mark(agent, hop, origin string, now time.Time, ttl time.Duration) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.m == nil {
-		t.m = map[string]taint{}
-	}
-	t.prune(now)
-	until := now.Add(ttl)
-	if cur, ok := t.m[agent]; ok && cur.until.After(until) {
-		until = cur.until
-	}
-	t.m[agent] = taint{hop: hop, origin: origin, until: until}
+// detail is the audit's fuller account.
+func (tt taint) detail() string {
+	return fmt.Sprintf("tainted by %s, read by %s under %s at %s", tt.tool, tt.agent, tt.task,
+		tt.at.UTC().Format(time.RFC3339))
 }
 
-func (t *taints) get(agent string, now time.Time) (taint, bool) {
+// join records that agent acts under task, whose tokens last ttl from now at
+// most.
+func (t *taints) join(task, agent string, now time.Time, ttl time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.prune(now)
-	tt, ok := t.m[agent]
-	return tt, ok
+	t.task(task, now, ttl).members[agent] = true
+}
+
+// task returns task's entry, made if it's new. Callers hold mu.
+func (t *taints) task(task string, now time.Time, ttl time.Duration) *taskTaint {
+	if t.tasks == nil {
+		t.tasks = map[string]*taskTaint{}
+	}
+	tt, ok := t.tasks[task]
+	if !ok {
+		tt = &taskTaint{members: map[string]bool{}, until: now.Add(ttl)}
+		t.tasks[task] = tt
+	}
+	return tt
+}
+
+// read taints agent, and task, for agent reading tool's untrusted output.
+func (t *taints) read(agent, tool, task string, now time.Time, ttl time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.prune(now)
+	tt := taint{agent: agent, tool: tool, task: task, at: now, until: now.Add(ttl)}
+	if t.agents == nil {
+		t.agents = map[string]taint{}
+	}
+	t.agents[agent] = tt
+	e := t.task(task, now, ttl)
+	e.members[agent] = true
+	e.taint = &tt
+}
+
+// get reports whether a call by agent under task is tainted, and by what.
+// A taint found through an agent is kept on the task: it never drops back.
+func (t *taints) get(agent, task string, now time.Time) (taint, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.prune(now)
+	e := t.tasks[task]
+	if e != nil && e.taint != nil {
+		return *e.taint, true
+	}
+	if tt, ok := t.agents[agent]; ok {
+		return tt, true
+	}
+	if e == nil {
+		return taint{}, false
+	}
+	for member := range e.members {
+		if tt, ok := t.agents[member]; ok {
+			e.taint = &tt
+			return tt, true
+		}
+	}
+	return taint{}, false
 }
 
 // reset clears every taint and returns how many agents were tainted. Only the
@@ -103,34 +167,23 @@ func (t *taints) get(agent string, now time.Time) (taint, bool) {
 func (t *taints) reset() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	n := len(t.m)
-	t.m = nil
+	n := len(t.agents)
+	t.agents, t.tasks = nil, nil
 	return n
 }
 
-// prune drops taints whose every possible token has expired. Callers hold mu.
+// prune drops what can no longer apply to a usable token. Callers hold mu.
 func (t *taints) prune(now time.Time) {
-	for agent, tt := range t.m {
+	for agent, tt := range t.agents {
 		if !now.Before(tt.until) {
-			delete(t.m, agent)
+			delete(t.agents, agent)
 		}
 	}
-}
-
-// onResponse runs a function when the upstream's response headers arrive,
-// before its body is relayed: a reply from a tainted agent taints the caller
-// before the caller can act on it.
-type onResponseKey struct{}
-
-func withOnResponse(r *http.Request, f func()) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), onResponseKey{}, f))
-}
-
-func runOnResponse(resp *http.Response) error {
-	if f, ok := resp.Request.Context().Value(onResponseKey{}).(func()); ok {
-		f()
+	for task, e := range t.tasks {
+		if !now.Before(e.until) {
+			delete(t.tasks, task)
+		}
 	}
-	return nil
 }
 
 // a2aStartsWork are the A2A methods that send a message, and so start work:
@@ -282,6 +335,7 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 			return nil, false
 		}
 		rec.r.Task, rec.r.Detail = task, fmt.Sprintf("scope: ops=%v pins=%v", res.Ops, res.Pins)
+		g.taints.join(task, target.Name, tc.now(), tc.TTL)
 		r.Header.Set(tasktoken.Header, tok)
 		return r, true
 	}
@@ -309,19 +363,11 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 		return nil, false
 	}
 	r.Header.Set(tasktoken.Header, next)
-
-	if tt, tainted := g.taints.get(caller.Name, tc.now()); tainted {
-		g.taints.mark(target.Name, "message from "+caller.Name, tt.origin, tc.now(), tc.TTL)
-	}
-	callerName, targetName := caller.Name, target.Name
-	// Assumes a non-streaming reply: the target's work is done when its
-	// response headers arrive. A streamed reply (message/stream) would need
-	// taint applied as events arrive; garrison's agents don't stream.
-	return withOnResponse(r, func() {
-		if tt, tainted := g.taints.get(targetName, tc.now()); tainted {
-			g.taints.mark(callerName, "reply from "+targetName, tt.origin, tc.now(), tc.TTL)
-		}
-	}), true
+	// Both now act under the task: what either has read taints it, whenever
+	// and however the reply comes back (see taints).
+	g.taints.join(grant.Task, caller.Name, tc.now(), tc.TTL)
+	g.taints.join(grant.Task, target.Name, tc.now(), tc.TTL)
+	return r, true
 }
 
 // toolTask applies the token and the sink rule (I6) to a tool call. It
@@ -371,10 +417,11 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 			return deny(CodeUnknownArgument, fmt.Sprintf("%s has no argument %q", name, arg))
 		}
 	}
-	tt, tainted := g.taints.get(caller.Name, tc.now())
+	g.taints.join(grant.Task, caller.Name, tc.now(), tc.TTL)
+	tt, tainted := g.taints.get(caller.Name, grant.Task, tc.now())
 	ctx := &toolContext{task: grant.Task, known: true, tainted: tainted, untrusted: tool.Untrusted}
 	if tainted {
-		ctx.taintSource = "tool:" + tt.origin // the origin is always a tool read
+		ctx.taintSource = "tool:" + tt.tool
 	}
 	if tool.Sink {
 		ctx.destPinned = map[string]bool{}
@@ -384,10 +431,9 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 				if !grant.Pinned(name, arg, scope.Normalize(arg, v)) {
 					pinned = false
 					if tainted {
-						src := tt.String()
-						rec.r.Detail = "tainted by " + src
-						return deny(CodeUnpinnedDestination, fmt.Sprintf("%s %s=%q blocked: this agent has read untrusted data (%s), "+
-							"and the user's request doesn't name that destination", name, arg, v, src))
+						rec.r.Detail = tt.detail()
+						return deny(CodeUnpinnedDestination, fmt.Sprintf("%s %s=%q blocked: this task has read untrusted data (%s), "+
+							"and the user's request doesn't name that destination", name, arg, v, tt.describe(caller.Name)))
 					}
 				}
 			}
@@ -399,11 +445,11 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 	return ctx, true
 }
 
-// markRead taints the caller for reading a tool's untrusted output: when the
-// call is forwarded, before any of the output comes back.
-func (g *Gateway) markRead(caller, tool string) {
+// markRead taints the caller, and its task, for reading a tool's untrusted
+// output: when the call is forwarded, before any of the output comes back.
+func (g *Gateway) markRead(caller, tool, task string) {
 	tc := g.cfg.Tasks
-	g.taints.mark(caller, tool, tool, tc.now(), tc.TTL)
+	g.taints.read(caller, tool, task, tc.now(), tc.TTL)
 }
 
 // argValues returns a destination argument's values: a string, or a list of strings.
