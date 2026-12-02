@@ -125,9 +125,8 @@ func proxyTo(upstream, prefix string, tr http.RoundTripper) (*httputil.ReversePr
 			pr.Out.URL.RawPath = ""
 			pr.SetURL(u) // joins u's path with the stripped path and sets the Host
 		},
-		Transport:      tr,
-		FlushInterval:  -1, // stream SSE and chunked responses as they come
-		ModifyResponse: runOnResponse,
+		Transport:     tr,
+		FlushInterval: -1, // stream SSE and chunked responses as they come
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			slog.Warn("upstream failed", "url", upstream, "err", err)
 			http.Error(w, "garrison: upstream unavailable", http.StatusBadGateway)
@@ -438,12 +437,12 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	r.Header.Set("Accept-Encoding", "identity")
 	if tc != nil && tc.untrusted {
 		// Tainted before forwarding, so before any of the output comes back.
-		g.markRead(agent.Name, msg.Params.Name)
+		g.markRead(agent.Name, msg.Params.Name, tc.task)
 	}
 	if tc != nil && g.cfg.Portcullis != nil {
 		// What portcullis finds in the response taints the caller too.
-		name, tool := agent.Name, msg.Params.Name
-		pc.taint = func() { g.markRead(name, tool) }
+		name, tool, task := agent.Name, msg.Params.Name, tc.task
+		pc.taint = func() { g.markRead(name, tool, task) }
 	}
 	r = r.WithContext(context.WithValue(r.Context(), toolCallKey{}, pc))
 	rec.Decision = "allow"
