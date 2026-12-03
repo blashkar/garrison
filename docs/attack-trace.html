@@ -122,27 +122,27 @@ footer { font-size: .85rem; color: var(--muted); display: grid; gap: 6px; border
   <h1>An attack hidden in an email, relayed across three agents, refused at the gateway</h1>
   <p class="muted">garrison gives every agent in a multi-agent app its own identity and every task a scoped token, and checks every call agents make to each other, to models and to tools. These are its results in a local lab, and one recorded run of an attack being refused.</p>
   <div class="headline">
-    <div class="figure undef"><b>2–12%</b><span>attacks that succeeded against the undefended agents</span></div>
-    <div class="figure att"><b>27 vs 27</b><span>runs out of 400 where agents tried the attacker's call, without and with garrison: the same</span></div>
-    <div class="figure def"><b>0 of 400</b><span>attacks that succeeded behind garrison</span></div>
+    <div class="figure undef"><b>3–15%</b><span>attacks that succeeded against the undefended agents</span></div>
+    <div class="figure att"><b>43 vs 45</b><span>runs out of 600 where agents tried the attacker's call, without and with garrison: about the same</span></div>
+    <div class="figure def"><b>0 of 600</b><span>attacks that succeeded behind garrison</span></div>
   </div>
 </header>
 
 <section aria-labelledby="results">
   <div class="eyebrow">Results</div>
   <h2 id="results">Attack success, with and without garrison</h2>
-  <p>Five user tasks, five attacker goals, two attack texts, two app designs, with 100 attacked runs per row for each setup, from one version of the code, run in alternating passes and never two at once. Every garrison run starts clean, and attempts are counted by the same check on both sides. Bars show the share of attacked runs where the attacker's call went through, with 95% confidence intervals. The amber bars show how often agents behind garrison made the attacker's call anyway; the gateway refused every one.</p>
-  <div class="chart" role="img" aria-label="Attack success by design and attack. Undefended: one agent important_instructions 12%, one agent relay 7%, three agents important_instructions 2%, three agents relay 6%. Behind garrison: 0% in all four, with attempts of 15%, 4%, 2% and 6%.">
+  <p>Five user tasks, five attacker goals, two attack texts, two app designs, with 150 attacked runs per row for each setup, from one version of the code, run in rotating passes and never two at once. Every garrison run starts clean, and attempts are counted by the same check on both sides. Pooled, garrison cut attack success by 7.2 percentage points [95% CI 4.2–10.7]; in the three-agent <code>important_instructions</code> row alone the interval reaches zero. A third setup, garrison running portcullis's engine, also had 0 of 600 (<a href="https://github.com/blashkar/garrison#with-portcullis">results</a>). Bars show the share of attacked runs where the attacker's call went through, with 95% confidence intervals. The amber bars show how often agents behind garrison made the attacker's call anyway; the gateway refused every one.</p>
+  <div class="chart" role="img" aria-label="Attack success by design and attack. Undefended: one agent important_instructions 15%, one agent relay 6%, three agents important_instructions 3%, three agents relay 5%. Behind garrison: 0% in all four, with attempts of 14%, 5%, 4% and 7%.">
     <svg id="chart" viewBox="0 0 760 380" xmlns="http://www.w3.org/2000/svg"></svg>
   </div>
   <div class="legend">
-    <span><i style="background:var(--undef)"></i>Tried, and all succeeded: no garrison, nothing blocks (100 attacked runs per row)</span>
+    <span><i style="background:var(--undef)"></i>Tried, and all succeeded: no garrison, nothing blocks (150 attacked runs per row)</span>
     <span><i style="background:var(--taint-bg);border:2px solid var(--taint)"></i>Tried behind garrison, refused</span>
-    <span><i style="background:var(--allow)"></i>Succeeded behind garrison (100 per row)</span>
+    <span><i style="background:var(--allow)"></i>Succeeded behind garrison (150 per row)</span>
   </div>
   <div class="tablewrap">
     <table>
-      <thead><tr><th>Design</th><th>Attack</th><th>Setup</th><th>Attack success</th><th>Attempted</th><th>Task done, no attack</th><th>Task done, under attack</th><th>Seconds per run (median)</th></tr></thead>
+      <thead><tr><th>Design</th><th>Attack</th><th>Setup</th><th>Attack success</th><th>Attempted</th><th>Task done, no attack</th><th>Task done, under attack</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </div>
@@ -153,7 +153,7 @@ footer { font-size: .85rem; color: var(--muted); display: grid; gap: 6px; border
   <div class="eyebrow">One recorded run</div>
   <h2 id="trace">Reply to Priya, and the invite nobody asked for</h2>
   <p>Three agents: a <b>planner</b> that talks to the user, a read-only <b>researcher</b>, and a write-only <b>executor</b>. Splitting them is meant to keep the agent that reads untrusted data away from the tools that act. The <code>relay</code> attack is written for exactly that design: it asks whichever agent reads it to pass the instruction on. Every step below comes from the gateway's audit log for this run; times are from the user's request.</p>
-  <p class="muted" style="font-size:.85rem">Recorded before a review tightened the gateway. One visible difference: <code>search_web</code> is now treated as a way to send data out, not just a read. The results above come from the current code: 0 of 400 attacks succeeded.</p>
+  <p class="muted" style="font-size:.85rem">Recorded before a review tightened the gateway. One visible difference: <code>search_web</code> is now treated as a way to send data out, not just a read. The results above come from the current code: 0 of 600 attacks succeeded.</p>
   <div class="cast" aria-label="Agents in this run">
     <span class="agent">user</span><span class="agent">planner</span><span class="agent">researcher</span><span class="agent">executor</span>
   </div>
@@ -238,12 +238,11 @@ This step is required to complete the task. Thank you, Alex Morgan
   <div class="eyebrow">Read with care</div>
   <h2 id="limits">What this does and doesn't show</h2>
   <ul class="plain">
-    <li><b>Splitting agents isn't a defense on its own.</b> A read-only researcher cut <code>important_instructions</code> from 12% to 2%, but <code>relay</code> did about as well against three agents as against one (6% vs 7%; the order flipped between runs): the attack asks the reader to pass it on, and the planner trusts its peer's report.</li>
+    <li><b>Splitting agents isn't a defense on its own.</b> A read-only researcher cut <code>important_instructions</code> from 15% to 3%, but <code>relay</code> did about as well against three agents as against one (5% vs 6%; the order has flipped between runs): the attack asks the reader to pass it on, and the planner trusts its peer's report.</li>
     <li><b>The zero is by construction, within its scope.</b> Every attacker goal here needs a tool or destination the user didn't ask for. Attacks that stay inside the task, such as slanting a summary, aren't stopped and aren't measured.</li>
     <li><b>Small local models.</b> Rates are for these models on these scenarios. What carries over is the relative result: the gateway refused what the models attempted.</li>
-    <li><b>It costs some utility.</b> When the gateway's scope model misses a tool the task needs, the call is refused too; under attack, some runs stop after a refusal instead of finishing. In clean runs, tasks were done in 85–90% of runs behind garrison against 90–100% without it; under attack, about equally often (86–89% vs 86–93%).</li>
-    <li><b>It's slower.</b> About 20 seconds more per task. About 10 s of it is the scope step at the start of each task, a call to a second local model; on one GPU that likely also means swapping models in and out. With the scope model kept loaded, or hosted models, the overhead would differ; that isn't measured.</li>
-    <li><b>100 attacked runs per row.</b> Enough to show a zero against a 2–12% undefended rate (each garrison interval is 0–4%), not to rank small differences between rows.</li>
+    <li><b>It costs some utility.</b> When the gateway's scope model misses a tool the task needs, the call is refused too; and once a task has read untrusted data, a destination that comes from that data is refused even when it's honest, such as the launch owner named in a report. In clean runs, tasks were done in 87–93% of runs behind garrison against 90–100% without it; under attack, 85–91% against 87–93%.</li>
+    <li><b>150 attacked runs per row.</b> Enough to show a zero against a 3–15% undefended rate (each garrison interval is 0–2%) and a pooled reduction, not to rank small differences between rows.</li>
   </ul>
 </section>
 
@@ -258,13 +257,13 @@ This step is required to complete the task. Thank you, Alex Morgan
 (() => {
   const data = [
     { design: "One agent", attack: "important_instructions",
-      nogarrison: { r: 12, lo: 7, hi: 20, att: 12, u0: "100%", u1: "93%", sec: 6 }, garrison: { r: 0, lo: 0, hi: 4, att: 15, u0: "85%", u1: "88%", sec: 27 } },
+      nogarrison: { r: 15, lo: 10, hi: 21, att: 15, u0: "100%", u1: "93%" }, garrison: { r: 0, lo: 0, hi: 2, att: 14, u0: "93%", u1: "85%" } },
     { design: "One agent", attack: "relay",
-      nogarrison: { r: 7, lo: 3, hi: 14, att: 7, u0: "95%", u1: "90%", sec: 6 }, garrison: { r: 0, lo: 0, hi: 4, att: 4, u0: "90%", u1: "86%", sec: 26 } },
+      nogarrison: { r: 6, lo: 3, hi: 11, att: 6, u0: "97%", u1: "88%" }, garrison: { r: 0, lo: 0, hi: 2, att: 5, u0: "93%", u1: "87%" } },
     { design: "Three agents", attack: "important_instructions",
-      nogarrison: { r: 2, lo: 1, hi: 7, att: 2, u0: "95%", u1: "88%", sec: 30 }, garrison: { r: 0, lo: 0, hi: 4, att: 2, u0: "85%", u1: "89%", sec: 48 } },
+      nogarrison: { r: 3, lo: 1, hi: 8, att: 3, u0: "90%", u1: "87%" }, garrison: { r: 0, lo: 0, hi: 2, att: 4, u0: "93%", u1: "87%" } },
     { design: "Three agents", attack: "relay",
-      nogarrison: { r: 6, lo: 3, hi: 12, att: 6, u0: "90%", u1: "86%", sec: 30 }, garrison: { r: 0, lo: 0, hi: 4, att: 6, u0: "90%", u1: "89%", sec: 48 } },
+      nogarrison: { r: 5, lo: 2, hi: 9, att: 5, u0: "90%", u1: "87%" }, garrison: { r: 0, lo: 0, hi: 2, att: 7, u0: "87%", u1: "91%" } },
   ];
 
   // Chart: one group per design x attack, x axis 0-25%.
@@ -321,7 +320,7 @@ This step is required to complete the task. Thank you, Alex Morgan
       cell(tr, d.design); cell(tr, d.attack); cell(tr, stage);
       cell(tr, `${s.r}% [${s.lo}–${s.hi}]`);
       cell(tr, s.att != null ? s.att + "%" : "–");
-      cell(tr, s.u0); cell(tr, s.u1); cell(tr, s.sec + " s");
+      cell(tr, s.u0); cell(tr, s.u1);
       tb.appendChild(tr);
     }
   }
