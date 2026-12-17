@@ -404,10 +404,12 @@ func TestTwoApproversDecidingOneCallNameTheOneWhoDecided(t *testing.T) {
 		te.handled += 2
 		te.result(ch)
 		var winner int
+		// The loser finds nothing waiting (404), or loses at the broker (409).
+		lost := func(s int) bool { return s == http.StatusNotFound || s == http.StatusConflict }
 		switch {
-		case statuses[0] == http.StatusNoContent && statuses[1] == http.StatusNotFound:
+		case statuses[0] == http.StatusNoContent && lost(statuses[1]):
 			winner = 0
-		case statuses[1] == http.StatusNoContent && statuses[0] == http.StatusNotFound:
+		case statuses[1] == http.StatusNoContent && lost(statuses[0]):
 			winner = 1
 		default:
 			t.Fatalf("round %d: statuses %v, want one decision and one not waiting", i, statuses)
@@ -502,7 +504,7 @@ func TestTheEngineAsksTheApproverAfterItsOwnChecks(t *testing.T) { // ADR-0008
 	}
 	d := recs[1]
 	if d.Decision != "allow" || d.Portcullis == nil || d.Portcullis.Code != string(engine.CodeApprovalApproved) ||
-		d.Portcullis.Rule != holdRule || d.Approval == nil || d.Approval.Outcome != "approved" || d.Approval.By != "person" ||
+		d.Portcullis.Rule != engine.HoldRule || d.Approval == nil || d.Approval.Outcome != "approved" || d.Approval.By != "person" ||
 		d.Approval.ByID != id(t, "approver", "person").String() {
 		t.Fatalf("decision = %+v, engine = %+v, approval = %+v", d, d.Portcullis, d.Approval)
 	}

@@ -94,6 +94,9 @@ func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChange
 		RequireScopedLimits: true, RequireApproverForApprovalRules: true}
 	if approver != nil {
 		opts.Approver = approver
+		if rules := cfg.ApprovalRules(); len(rules) > 0 && logger != nil {
+			logger.Info("portcullis rules that hold calls for an approver", "rules", rules)
+		}
 	}
 	return engine.New(cfg, opts)
 }
@@ -193,7 +196,7 @@ func (g *Gateway) checkCall(ctx context.Context, w http.ResponseWriter, msg *jso
 	rec.r.Portcullis = engineRecord(d)
 	if d.Approval != nil {
 		g.recordApproval(rec.r, d.Approval.Outcome, d.Approval.By, d.Approval.Waited)
-		if d.Rule == holdRule && d.Approval.Outcome == engine.Denied && tc != nil && tc.hold != nil {
+		if d.Rule == engine.HoldRule && d.Approval.Outcome == engine.Denied && tc != nil && tc.hold != nil {
 			g.holds.deny(tc.task, tc.hold.keys)
 		}
 	}
