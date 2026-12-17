@@ -426,6 +426,7 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 	if tool.Sink {
 		ctx.destPinned = map[string]bool{}
 		var keys, unpinnedArgs []string // with holds on: what to hold for
+		var unpinned [][2]string        // and each unpinned (argument, value)
 		for _, arg := range tool.Destinations {
 			pinned := true
 			for _, v := range argValues(msg.Params.Arguments[arg]) {
@@ -439,6 +440,7 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 								"and the user's request doesn't name that destination", name, arg, v, tt.describe(caller.Name)))
 						}
 						keys = append(keys, holdKey(name, arg, normalized))
+						unpinned = append(unpinned, [2]string{arg, v})
 						if !slices.Contains(unpinnedArgs, arg) {
 							unpinnedArgs = append(unpinnedArgs, arg)
 						}
@@ -465,6 +467,9 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 				reason = reason[:maxHoldReason]
 			}
 			ctx.hold = &heldCall{keys: keys, reason: reason}
+			for _, u := range unpinned {
+				ctx.hold.dests = append(ctx.hold.dests, g.provenance(grant.Task, u[0], u[1]))
+			}
 		}
 	}
 	return ctx, true

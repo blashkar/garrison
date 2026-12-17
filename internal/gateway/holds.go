@@ -49,8 +49,9 @@ func (h *HoldConfig) perTask() int {
 
 // heldCall is what the sink rule found about a call to hold.
 type heldCall struct {
-	keys   []string // its unpinned destinations, as holdKey makes them
-	reason string   // why it's held: catalog names only, nothing the caller wrote
+	keys   []string   // its unpinned destinations, as holdKey makes them
+	reason string     // why it's held: catalog names only, nothing the caller wrote
+	dests  []destView // its unpinned destinations, with where each came from
 }
 
 // holdKey is how a destination is compared between holds: by tool, argument
@@ -69,6 +70,30 @@ type holds struct {
 	mu       sync.Mutex
 	tasks    map[string]*taskHolds
 	deciders map[string]*registry.Approver // call's request ID -> who decided it
+	calls    map[string]*heldCall          // call's request ID -> what garrison held it for
+}
+
+// setCall keeps what garrison held a call for, while it may wait.
+func (h *holds) setCall(callID string, c *heldCall) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.calls == nil {
+		h.calls = map[string]*heldCall{}
+	}
+	h.calls[callID] = c
+}
+
+// call returns what garrison held a call for; nil if it didn't.
+func (h *holds) call(callID string) *heldCall {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.calls[callID]
+}
+
+func (h *holds) forget(callID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.calls, callID)
 }
 
 type taskHolds struct {
@@ -320,6 +345,9 @@ type pendingView struct {
 	DestPinned  map[string]bool `json:"dest_pinned"`
 	Hold        string          `json:"hold"`
 	Rule        string          `json:"rule"` // "hold" when garrison held it, else the engine's rule
+	// Destinations are the unpinned destinations garrison held it for, each
+	// with where it came from (ADR-0008); none for an engine rule's hold.
+	Destinations []destView `json:"destinations"`
 }
 
 // maxDecisionBody caps a decision's body: it's one small object.
@@ -352,9 +380,13 @@ func (g *Gateway) serveApprover(w http.ResponseWriter, r *http.Request, a *regis
 		out := make([]pendingView, 0, len(pending))
 		for _, p := range pending {
 			q := p.Request
-			out = append(out, pendingView{ID: p.ID, Time: p.Time, Expires: p.Expires, CallID: q.CallID,
+			v := pendingView{ID: p.ID, Time: p.Time, Expires: p.Expires, CallID: q.CallID,
 				Caller: q.Caller, Task: q.Task, Tool: q.Tool, Args: q.Args, TaintSource: q.TaintSource,
-				DestPinned: q.DestPinned, Hold: q.Hold, Rule: q.Rule})
+				DestPinned: q.DestPinned, Hold: q.Hold, Rule: q.Rule, Destinations: []destView{}}
+			if c := g.holds.call(q.CallID); c != nil {
+				v.Destinations = c.dests
+			}
+			out = append(out, v)
 		}
 		st.done = fmt.Sprintf("%d waiting", len(out))
 		w.Header().Set("Content-Type", "application/json")

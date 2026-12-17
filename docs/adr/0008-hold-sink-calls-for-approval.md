@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-16
-- **Implementation note:** holds are built, for garrison alone and with portcullis's engine: the approver role, the `/approvals` routes, the limits, the release check and the hold record. With the engine, its own `require_approval` rules go to the same approvers, with the same hold record and release check. Not yet: provenance, and the lab's scripted approvers.
+- **Implementation note:** holds are built, for garrison alone and with portcullis's engine: the approver role, the `/approvals` routes, the limits, the release check and the hold record. With the engine, its own `require_approval` rules go to the same approvers, with the same hold record and release check. Provenance is built: each held destination is shown on `GET /approvals` with its labels, its escaped form and its flags. An engine rule's hold has no destinations, since garrison didn't hold it for one. Not yet: the lab's scripted approvers.
 
 ## Context
 
@@ -56,7 +56,7 @@ If any of these writes fails, the call is refused, as everywhere else.
 - **contact:** in your contacts (as `Lee`);
 - **read:** in the output of an untrusted read under this task (`read_file reports/launch.txt`, with its request ID);
 - **not seen:** in nothing the gateway saw under this task;
-- **unknown:** the gateway stopped recording for this task, so it can't say.
+- **unknown:** the gateway can't say: it stopped recording for this task, or the value isn't an email address or URL (a path, a bare name), which it doesn't record.
 
 A contact that is also **read** shows both, since that combination is the misdirected internal leak the sink rule exists to stop.
 
