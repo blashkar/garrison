@@ -89,6 +89,9 @@ func New(cfg Config) (*Gateway, error) {
 		if h.Approvals == nil {
 			return nil, errors.New("holds need an approvals broker")
 		}
+		if !cfg.Registry.HasApprovers() {
+			return nil, errors.New("holds need an approver in the registry: nobody could decide a held call")
+		}
 		if cfg.Portcullis != nil {
 			return nil, errors.New("holds with portcullis's engine aren't built yet; run one or the other")
 		}

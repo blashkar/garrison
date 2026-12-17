@@ -198,6 +198,9 @@ func build(raw file) (*Registry, error) {
 	return r, nil
 }
 
+// HasApprovers reports whether any approver is registered.
+func (r *Registry) HasApprovers() bool { return len(r.approvers) > 0 }
+
 // Approver returns the approver with this SPIFFE ID, or nil.
 func (r *Registry) Approver(id spiffeid.ID) *Approver { return r.approvers[id] }
 

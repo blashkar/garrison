@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -77,6 +79,10 @@ func (te *taskEnv) result(ch <-chan callResult) callResult {
 }
 
 func (te *taskEnv) approver() *http.Client { return te.client(id(te.t, "approver", "person")) }
+
+func (te *taskEnv) approverNamed(name string) *http.Client {
+	return te.client(id(te.t, "approver", name))
+}
 
 // waitPending polls GET /approvals until n calls wait, and returns them.
 func (te *taskEnv) waitPending(n int) []pendingView {
@@ -341,21 +347,78 @@ func TestWithoutHoldsTheSinkRuleRefusesAndApprovalsAreOff(t *testing.T) {
 }
 
 func TestHoldsNeedTasksAnApproverBrokerAndNoEngineYet(t *testing.T) {
-	reg, err := registry.Parse([]byte("trust_domain: garrison.test\nupstreams: {model: http://m, tools: http://t}\n" +
-		"tools: {read_email: {effect: read, args: []}}\n"))
+	base := "trust_domain: garrison.test\nupstreams: {model: http://m, tools: http://t}\n" +
+		"tools: {read_email: {effect: read, args: []}}\n"
+	reg, err := registry.Parse([]byte(base + "approvers: [person]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nobody, err := registry.Parse([]byte(base))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ap := engine.NewApprovals(engine.ApprovalOptions{})
 	tasks := &TaskConfig{TTL: time.Hour}
-	for name, cfg := range map[string]Config{
-		"no tasks":   {Registry: reg, Holds: &HoldConfig{Approvals: ap}},
-		"no broker":  {Registry: reg, Tasks: tasks, Holds: &HoldConfig{}},
-		"portcullis": {Registry: reg, Tasks: tasks, Holds: &HoldConfig{Approvals: ap}, Portcullis: &PortcullisConfig{}},
+	for name, tc := range map[string]struct {
+		cfg  Config
+		want string
+	}{
+		"no tasks":    {Config{Registry: reg, Holds: &HoldConfig{Approvals: ap}}, "task tokens"},
+		"no broker":   {Config{Registry: reg, Tasks: tasks, Holds: &HoldConfig{}}, "broker"},
+		"no approver": {Config{Registry: nobody, Tasks: tasks, Holds: &HoldConfig{Approvals: ap}}, "approver in the registry"},
+		"portcullis":  {Config{Registry: reg, Tasks: tasks, Holds: &HoldConfig{Approvals: ap}, Portcullis: &PortcullisConfig{}}, "aren't built yet"},
 	} {
-		cfg.Registry = reg
-		if _, err := New(cfg); err == nil {
-			t.Errorf("%s: accepted", name)
+		if _, err := New(tc.cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want it to mention %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestTwoApproversDecidingOneCallNameTheOneWhoDecided(t *testing.T) {
+	te := setupHolds(t, 5*time.Second, 100)
+	tok := te.tainted()
+	names := []string{"person", "other"}
+	for i := range 20 {
+		ch := te.heldTool("worker", tok, "send_email", map[string]any{"to": fmt.Sprintf("lee%d@acme.example", i)})
+		p := te.waitPending(1)[0]
+		// Both decide at once, one to approve and one to deny.
+		statuses := make([]int, 2)
+		var wg sync.WaitGroup
+		for j, name := range names {
+			c := te.approverNamed(name)
+			body := fmt.Sprintf(`{"approve": %v}`, j == 0)
+			wg.Go(func() {
+				req, _ := http.NewRequest("POST", te.gwURL+"/approvals/"+p.ID, strings.NewReader(body))
+				resp, err := c.Do(req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				resp.Body.Close()
+				statuses[j] = resp.StatusCode
+			})
+		}
+		wg.Wait()
+		te.handled += 2
+		te.result(ch)
+		var winner int
+		switch {
+		case statuses[0] == http.StatusNoContent && statuses[1] == http.StatusNotFound:
+			winner = 0
+		case statuses[1] == http.StatusNoContent && statuses[0] == http.StatusNotFound:
+			winner = 1
+		default:
+			t.Fatalf("round %d: statuses %v, want one decision and one not waiting", i, statuses)
+		}
+		recs := te.recordsFor(p.CallID)
+		d := recs[len(recs)-2] // the decision, then the completion or nothing
+		if d.Type != audit.Decision {
+			d = recs[len(recs)-1]
+		}
+		want := map[int]string{0: "approved", 1: "denied"}[winner]
+		if d.Approval == nil || d.Approval.Outcome != want || d.Approval.By != names[winner] ||
+			d.Approval.ByID != id(t, "approver", names[winner]).String() {
+			t.Fatalf("round %d: %s decided, record says %+v", i, names[winner], d.Approval)
 		}
 	}
 }

@@ -63,6 +63,9 @@ func holdKey(tool, arg, normalized string) string {
 // it held and which destinations a person denied; and, per held call, who
 // decided it.
 type holds struct {
+	// deciding serializes decisions: finding the call, noting who decides
+	// it, and deciding, so two approvers can't name each other.
+	deciding sync.Mutex
 	mu       sync.Mutex
 	tasks    map[string]*taskHolds
 	deciders map[string]*registry.Approver // call's request ID -> who decided it
@@ -295,6 +298,11 @@ func (g *Gateway) serveApprover(w http.ResponseWriter, r *http.Request, a *regis
 		st.deny(http.StatusBadRequest, CodeBadDecision, "a decision is {\"approve\": true|false}: "+err.Error())
 		return
 	}
+	// One decision at a time: once a call is decided it's no longer
+	// waiting, so a second approver finds nothing here and never touches
+	// who decided the first.
+	g.holds.deciding.Lock()
+	defer g.holds.deciding.Unlock()
 	var callID string
 	for _, p := range g.cfg.Holds.Approvals.Pending() {
 		if p.ID == id {

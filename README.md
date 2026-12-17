@@ -271,25 +271,25 @@ ok    the repo is mounted read-only
 ok    writing to the repo fails (read-only file system)
 ok    .lab-out is writable
 ok    nothing in .lab-out is executable or a symlink
-ok    the Mac's home folder is not visible
+ok    the host's home folder is not visible
 ok    no SSH agent forwarded
 ok    no SSH private keys in the VM user's ~/.ssh
-ok    control: a listener on the Mac's 127.0.0.1:42805 accepts connections
-ok    the VM can't connect to the Mac (host.lima.internal:42805)
+ok    control: a listener on the host's 127.0.0.1:42805 accepts connections
+ok    the VM can't connect to the host (host.lima.internal:42805)
 ok    control: it was the agentlab_hostblock rule that rejected it
-ok    Ollama listens only on the Mac's loopback, not the network
-ok    the VM can reach port 11434 on the Mac (Ollama, the one allowed port)
-ok    control: a dashboard port (8085) is forwarded to the Mac
+ok    Ollama listens only on the host's loopback, not the network
+ok    the VM can reach port 11434 on the host (Ollama, the one allowed port)
+ok    control: a dashboard port (8085) is forwarded to the host
 ok    control: a server listens on port 28938 inside the VM
 ok    any other port (28938) is not forwarded
 ok    Docker runs rootless
-ok    Docker can't see the Mac's home folder either
+ok    Docker can't see the host's home folder either
 SKIP  the gateway's portcullis mounts (portcullis isn't running)
 ok    compose.portcullis.yaml mounts portcullis.yaml read-only from deploy/garrison
 ok    compose.portcullis.yaml mounts pins.json read-only from deploy/garrison
-ok    DNS works (Lima's resolver on the Mac is allowed)
+ok    DNS works (Lima's resolver on the host is allowed)
 ok    the VM can reach the internet over HTTPS (needed for model APIs)
-ok    no other connection to the Mac was rejected while the checks ran
+ok    no other connection to the host was rejected while the checks ran
 ```
 
 **What it doesn't cover:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Anything that reaches Ollama can use its whole API, including pulling or deleting models. Docker is installed with `get.docker.com`, as in Lima's template, not pinned.
