@@ -58,71 +58,100 @@ type readSource struct {
 	Request string `json:"request"` // the read's request ID, in the audit log
 }
 
-// seen is, per task, the emails and URLs agents got in untrusted results.
-// It keeps the values, never the text around them.
+// seen is, per task and per reading agent, the emails and URLs agents got
+// in untrusted results. It keeps the values, never the text around them.
+// Like taint (see taints), it's kept per agent as well as per task: an
+// agent's context isn't partitioned by task, so what it read under one task
+// can be in its context under another.
 type seen struct {
-	mu    sync.Mutex
-	tasks map[string]*taskSeen
+	mu     sync.Mutex
+	tasks  map[string]*seenValues
+	agents map[string]*seenValues
 }
 
-type taskSeen struct {
+type seenValues struct {
 	values   map[string]readSource
 	overflow bool
 	until    time.Time
 }
 
-// record keeps the emails and URLs in text, read from tool under task by
-// request.
-func (s *seen) record(task, tool, request string, texts []string, now time.Time, ttl time.Duration) {
+func (v *seenValues) add(key string, src readSource) {
+	if _, ok := v.values[key]; ok {
+		return
+	}
+	if len(v.values) >= maxSeenPerTask {
+		v.overflow = true
+		return
+	}
+	v.values[key] = src
+}
+
+// record keeps the emails and URLs in texts, read by agent from tool under
+// task by request: for the task while its tokens last, and for the agent
+// for one task TTL from this read, as its taint lasts.
+func (s *seen) record(task, agent, tool, request string, texts []string, now time.Time, ttl time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for name, t := range s.tasks {
-		if !now.Before(t.until) {
-			delete(s.tasks, name)
+	for _, m := range []map[string]*seenValues{s.tasks, s.agents} {
+		for name, v := range m {
+			if !now.Before(v.until) {
+				delete(m, name)
+			}
 		}
 	}
 	if s.tasks == nil {
-		s.tasks = map[string]*taskSeen{}
+		s.tasks, s.agents = map[string]*seenValues{}, map[string]*seenValues{}
 	}
 	t := s.tasks[task]
 	if t == nil {
-		t = &taskSeen{values: map[string]readSource{}, until: now.Add(ttl)}
+		t = &seenValues{values: map[string]readSource{}, until: now.Add(ttl)}
 		s.tasks[task] = t
 	}
+	a := s.agents[agent]
+	if a == nil {
+		a = &seenValues{values: map[string]readSource{}}
+		s.agents[agent] = a
+	}
+	a.until = now.Add(ttl)
+	src := readSource{Tool: tool, Request: request}
 	for _, text := range texts {
 		for _, re := range []*regexp.Regexp{emailPattern, urlPattern} {
 			for _, m := range re.FindAllString(text, -1) {
 				key, _ := seenKey(strings.TrimRight(m, trailing))
-				if _, ok := t.values[key]; ok {
-					continue
-				}
-				if len(t.values) >= maxSeenPerTask {
-					t.overflow = true
-					continue
-				}
-				t.values[key] = readSource{Tool: tool, Request: request}
+				t.add(key, src)
+				a.add(key, src)
 			}
 		}
 	}
 }
 
-// lookup reports where a value was read under task, if it was, and whether
-// the gateway can say it wasn't.
-func (s *seen) lookup(task, v string) (src *readSource, canSayNotSeen bool) {
+// lookup reports where a value was read, if it was, under task or by any of
+// agents (the caller, and every agent that acted under the task: whatever
+// taints the call), and whether the gateway can say it wasn't.
+func (s *seen) lookup(task string, agents []string, v string) (src *readSource, canSayNotSeen bool) {
 	key, tracked := seenKey(v)
 	if !tracked {
 		return nil, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t := s.tasks[task]
-	if t == nil {
-		return nil, true
+	stores := []*seenValues{s.tasks[task]}
+	for _, a := range agents {
+		stores = append(stores, s.agents[a])
 	}
-	if r, ok := t.values[key]; ok {
-		return &r, true
+	canSayNotSeen = true
+	for _, st := range stores {
+		if st == nil {
+			continue
+		}
+		if r, ok := st.values[key]; ok {
+			return &r, true
+		}
+		if st.overflow {
+			canSayNotSeen = false
+		}
 	}
-	return nil, !t.overflow
+	return nil, canSayNotSeen
 }
 
 // strings returns every string in a decoded JSON value: what an agent can
@@ -156,8 +185,8 @@ type destView struct {
 	Flags    []string    `json:"flags,omitempty"`
 }
 
-// provenance labels one unpinned destination of a call under task.
-func (g *Gateway) provenance(task, arg, v string) destView {
+// provenance labels one unpinned destination of a call by caller under task.
+func (g *Gateway) provenance(task, caller, arg, v string) destView {
 	d := destView{Arg: arg, Value: v, Shown: strconv.QuoteToASCII(v), Flags: flags(v)}
 	if tc := g.cfg.Tasks; tc != nil {
 		lower := strings.ToLower(strings.TrimSpace(v))
@@ -174,7 +203,7 @@ func (g *Gateway) provenance(task, arg, v string) destView {
 			}
 		}
 	}
-	src, canSay := g.seen.lookup(task, v)
+	src, canSay := g.seen.lookup(task, append([]string{caller}, g.taints.members(task)...), v)
 	switch {
 	case src != nil:
 		d.Labels, d.ReadFrom = append(d.Labels, LabelRead), src

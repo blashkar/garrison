@@ -503,8 +503,8 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		g.markRead(agent.Name, msg.Params.Name, tc.task)
 	}
 	if tc != nil && tc.untrusted && g.cfg.Holds != nil {
-		task, tool, reqID, tasks := tc.task, msg.Params.Name, rec.ID, g.cfg.Tasks
-		pc.seen = func(texts []string) { g.seen.record(task, tool, reqID, texts, tasks.now(), tasks.TTL) }
+		task, reader, tool, reqID, tasks := tc.task, agent.Name, msg.Params.Name, rec.ID, g.cfg.Tasks
+		pc.seen = func(texts []string) { g.seen.record(task, reader, tool, reqID, texts, tasks.now(), tasks.TTL) }
 	}
 	if tc != nil && g.cfg.Portcullis != nil {
 		// What portcullis finds in the response taints the caller too.

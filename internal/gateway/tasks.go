@@ -162,6 +162,19 @@ func (t *taints) get(agent, task string, now time.Time) (taint, bool) {
 	return taint{}, false
 }
 
+// members returns the agents that have acted under task.
+func (t *taints) members(task string) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []string
+	if e := t.tasks[task]; e != nil {
+		for m := range e.members {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 // reset clears every taint and returns how many agents were tainted. Only the
 // lab's test control calls it (Config.TestControls).
 func (t *taints) reset() int {
@@ -468,7 +481,7 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 			}
 			ctx.hold = &heldCall{keys: keys, reason: reason}
 			for _, u := range unpinned {
-				ctx.hold.dests = append(ctx.hold.dests, g.provenance(grant.Task, u[0], u[1]))
+				ctx.hold.dests = append(ctx.hold.dests, g.provenance(grant.Task, caller.Name, u[0], u[1]))
 			}
 		}
 	}
