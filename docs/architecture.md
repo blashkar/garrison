@@ -210,6 +210,7 @@ So no agent has a route to a model, a tool, another agent or the internet except
 | Deterministic checks before models | Predictable, testable, not injectable | [ADR-0005](adr/0005-deterministic-checks-first.md) |
 | Simulated tools for evals | Honest measurement with nothing real to damage | [ADR-0006](adr/0006-simulated-tools-for-evals.md) |
 | Sidecars hold identity | The agent never holds a key; no framework needs to speak SPIFFE | [ADR-0007](adr/0007-sidecars-hold-identity.md) |
+| Holds on portcullis's approval flow (proposed) | One broker and one audit shape with or without portcullis; a person sees where a destination came from | [ADR-0008](adr/0008-hold-sink-calls-for-approval.md) |
 
 ## Roadmap
 
@@ -220,7 +221,7 @@ So no agent has a route to a model, a tool, another agent or the internet except
 | **M2** | Identity and the gateway | SPIRE issues SVIDs; agents reach only the gateway, by mTLS; the gateway holds the only model credential. I1–I3, I8 tested; I9 in part. (Moved: portcullis accepting caller identity → M3.1.) |
 | **M3** | Task tokens and taint | Scope model, Biscuit minting and one-hop attenuation, context taint, the sink rule. I4–I6 tested (I6 as deny); evals re-run. (Moved: holds and argument provenance → M3.2; budgets and CEL policy → M5.) |
 | **M3.1** | portcullis in the gateway | portcullis's engine, a Go package with each call's caller, task and taint (changes made in the portcullis project), runs inside the gateway on tool calls, results and listings; a reviewed, read-only pin file; a hostile-tools eval suite; evals reported for garrison alone and with portcullis. (Changed from portcullis as a separate proxy behind the gateway: one process, one parse, one audit log.) |
-| **M3.2** | Holds | A sink call from a tainted context with an unpinned destination is held for a person, on portcullis's approval flow, with argument provenance; measured with scripted approvers. |
+| **M3.2** | Holds | A sink call from a tainted context with an unpinned destination is held for a person, on portcullis's approval flow, with argument provenance; measured with scripted approvers ([ADR-0008](adr/0008-hold-sink-calls-for-approval.md), proposed). |
 | **M4** | Model-traffic guards | Injection and leak classifiers on model traffic, egress redaction, Model Armor adapter. Evals re-run. |
 | **M5** | Registry, delegation and policy | Signed registry, agent card pinning, delegation beyond one hop, CEL policy beyond tool calls, token budgets. (Who-may-call-whom is already built.) Evals re-run. |
 

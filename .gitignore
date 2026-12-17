@@ -1,2 +1,3 @@
 .lab-out/
 .eval-logs/
+__pycache__/
