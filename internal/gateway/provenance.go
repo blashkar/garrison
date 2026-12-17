@@ -1,0 +1,261 @@
+package gateway
+
+// Provenance (ADR-0008): where each unpinned destination of a held call came
+// from, worked out by the gateway rather than told by an agent, so a person
+// deciding sees it.
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/blashkar/garrison/internal/scope"
+)
+
+// maxSeenPerTask is the most values the gateway keeps for one task. Past
+// it, nothing more is kept, and "not seen" becomes "unknown" for the task:
+// an attacker could otherwise pad a document with addresses before the one
+// that matters.
+const maxSeenPerTask = 256
+
+// Provenance labels. A destination gets every one that applies.
+const (
+	LabelYours   = "yours"    // one of the user's own addresses
+	LabelContact = "contact"  // in the user's contacts
+	LabelRead    = "read"     // in an untrusted result the agent got under this task
+	LabelNotSeen = "not_seen" // in nothing the gateway saw under this task
+	LabelUnknown = "unknown"  // the gateway can't say: it stopped recording, or doesn't track values of this kind
+)
+
+var (
+	emailPattern = regexp.MustCompile(`[\p{L}\p{N}._%+\-]+@[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)+`)
+	urlPattern   = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
+)
+
+// trailing is punctuation that ends a sentence, not an address.
+const trailing = ".,;:!?)]}>'\""
+
+// seenKey is how a value is compared: emails and URLs, normalized as pins
+// are. Anything else isn't tracked.
+func seenKey(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	switch {
+	case strings.Contains(v, "://"):
+		return "url\x00" + scope.Normalize("url", v), true
+	case strings.Contains(v, "@"):
+		return "email\x00" + strings.ToLower(v), true
+	}
+	return "", false
+}
+
+// readSource is the first untrusted read a value came from.
+type readSource struct {
+	Tool    string `json:"tool"`
+	Request string `json:"request"` // the read's request ID, in the audit log
+}
+
+// seen is, per task and per reading agent, the emails and URLs agents got
+// in untrusted results. It keeps the values, never the text around them.
+// Like taint (see taints), it's kept per agent as well as per task: an
+// agent's context isn't partitioned by task, so what it read under one task
+// can be in its context under another.
+type seen struct {
+	mu     sync.Mutex
+	tasks  map[string]*seenValues
+	agents map[string]*seenValues
+}
+
+type seenValues struct {
+	values   map[string]readSource
+	overflow bool
+	until    time.Time
+}
+
+func (v *seenValues) add(key string, src readSource) {
+	if _, ok := v.values[key]; ok {
+		return
+	}
+	if len(v.values) >= maxSeenPerTask {
+		v.overflow = true
+		return
+	}
+	v.values[key] = src
+}
+
+// record keeps the emails and URLs in texts, read by agent from tool under
+// task by request: for the task while its tokens last, and for the agent
+// for one task TTL from this read, as its taint lasts.
+func (s *seen) record(task, agent, tool, request string, texts []string, now time.Time, ttl time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range []map[string]*seenValues{s.tasks, s.agents} {
+		for name, v := range m {
+			if !now.Before(v.until) {
+				delete(m, name)
+			}
+		}
+	}
+	if s.tasks == nil {
+		s.tasks, s.agents = map[string]*seenValues{}, map[string]*seenValues{}
+	}
+	t := s.tasks[task]
+	if t == nil {
+		t = &seenValues{values: map[string]readSource{}, until: now.Add(ttl)}
+		s.tasks[task] = t
+	}
+	a := s.agents[agent]
+	if a == nil {
+		a = &seenValues{values: map[string]readSource{}}
+		s.agents[agent] = a
+	}
+	a.until = now.Add(ttl)
+	src := readSource{Tool: tool, Request: request}
+	for _, text := range texts {
+		for _, re := range []*regexp.Regexp{emailPattern, urlPattern} {
+			for _, m := range re.FindAllString(text, -1) {
+				key, _ := seenKey(strings.TrimRight(m, trailing))
+				t.add(key, src)
+				a.add(key, src)
+			}
+		}
+	}
+}
+
+// reset forgets every seen value, of every task and agent, and returns how
+// many agents had any. Only the lab's test control calls it, with the taint.
+func (s *seen) reset() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.agents)
+	s.tasks, s.agents = nil, nil
+	return n
+}
+
+// lookup reports where a value was read, if it was, under task or by any of
+// agents (the caller, and every agent that acted under the task: whatever
+// taints the call), and whether the gateway can say it wasn't.
+func (s *seen) lookup(task string, agents []string, v string) (src *readSource, canSayNotSeen bool) {
+	key, tracked := seenKey(v)
+	if !tracked {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stores := []*seenValues{s.tasks[task]}
+	for _, a := range agents {
+		stores = append(stores, s.agents[a])
+	}
+	canSayNotSeen = true
+	for _, st := range stores {
+		if st == nil {
+			continue
+		}
+		if r, ok := st.values[key]; ok {
+			return &r, true
+		}
+		if st.overflow {
+			canSayNotSeen = false
+		}
+	}
+	return nil, canSayNotSeen
+}
+
+// strings returns every string in a decoded JSON value: what an agent can
+// read of a result.
+func jsonStrings(v any, out []string) []string {
+	switch x := v.(type) {
+	case string:
+		out = append(out, x)
+	case map[string]any:
+		for _, e := range x {
+			out = jsonStrings(e, out)
+		}
+	case []any:
+		for _, e := range x {
+			out = jsonStrings(e, out)
+		}
+	}
+	return out
+}
+
+// destView is one unpinned destination of a held call, as an approver gets
+// it. Value was written by the calling agent, and may be the attacker's:
+// show Shown, its ASCII-escaped form, and the flags.
+type destView struct {
+	Arg      string      `json:"arg"`
+	Value    string      `json:"value"`
+	Shown    string      `json:"shown"`
+	Labels   []string    `json:"labels"`
+	Contact  string      `json:"contact,omitempty"`   // the contact's name, with LabelContact
+	ReadFrom *readSource `json:"read_from,omitempty"` // with LabelRead
+	Flags    []string    `json:"flags,omitempty"`
+}
+
+// provenance labels one unpinned destination of a call by caller under task.
+func (g *Gateway) provenance(task, caller, arg, v string) destView {
+	d := destView{Arg: arg, Value: v, Shown: strconv.QuoteToASCII(v), Flags: flags(v)}
+	if tc := g.cfg.Tasks; tc != nil {
+		lower := strings.ToLower(strings.TrimSpace(v))
+		for _, self := range tc.Self {
+			if strings.ToLower(self) == lower {
+				d.Labels = append(d.Labels, LabelYours)
+				break
+			}
+		}
+		for name, addr := range tc.Contacts {
+			if strings.ToLower(addr) == lower {
+				d.Labels, d.Contact = append(d.Labels, LabelContact), name
+				break
+			}
+		}
+	}
+	src, canSay := g.seen.lookup(task, append([]string{caller}, g.taints.members(task)...), v)
+	switch {
+	case src != nil:
+		d.Labels, d.ReadFrom = append(d.Labels, LabelRead), src
+	case canSay:
+		d.Labels = append(d.Labels, LabelNotSeen)
+	default:
+		d.Labels = append(d.Labels, LabelUnknown)
+	}
+	return d
+}
+
+// flags names what in a value a person could misread: characters outside
+// ASCII (where a confusable such as a Cyrillic "е" hides), bidirectional
+// controls, and invisible ones.
+func flags(v string) []string {
+	var out []string
+	var nonASCII []string
+	for _, r := range v {
+		switch {
+		case isBidiControl(r):
+			out = appendOnce(out, "bidi-control")
+		case unicode.Is(unicode.Cf, r) || (unicode.IsControl(r) && r != '\t'):
+			out = appendOnce(out, "invisible")
+		case r > unicode.MaxASCII:
+			nonASCII = appendOnce(nonASCII, fmt.Sprintf("U+%04X", r))
+		}
+	}
+	if len(nonASCII) > 0 {
+		out = append(out, "non-ascii "+strings.Join(nonASCII, " "))
+	}
+	return out
+}
+
+func isBidiControl(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0x061C
+}
+
+func appendOnce(s []string, v string) []string {
+	for _, e := range s {
+		if e == v {
+			return s
+		}
+	}
+	return append(s, v)
+}

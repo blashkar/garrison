@@ -47,7 +47,7 @@ type Config struct {
 	// registry only.
 	Tasks *TaskConfig
 	// TestControls serves POST /test/reset-taint, which clears every agent's
-	// taint, to the ingress identity only, so lab evals can start each run
+	// taint, and what agents read for provenance, to the ingress identity only, so lab evals can start each run
 	// from the same clean state. Off in any real deployment: taint must
 	// never be dropped early (see taints).
 	TestControls bool
@@ -71,6 +71,7 @@ type Gateway struct {
 	// offered is the tools portcullis offered on the latest listing.
 	offered offered
 	holds   holds
+	seen    seen // with holds: emails and URLs in untrusted results, per task
 }
 
 // New builds a gateway from a validated registry.
@@ -358,11 +359,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Recorded before it takes effect; the count comes from the same reset.
-		rec.Decision, rec.Detail = "allow", "clearing every agent's taint"
+		rec.Decision, rec.Detail = "allow", "clearing every agent's taint and seen values"
 		if !st.commit() {
 			return
 		}
-		st.done = fmt.Sprintf("cleared the taint of %d agents", g.taints.reset())
+		tainted := g.taints.reset()
+		// What agents read goes with their taint: a later run mustn't see
+		// an earlier one's reads (provenance).
+		st.done = fmt.Sprintf("cleared the taint of %d agents and the seen values of %d", tainted, g.seen.reset())
 		rw.WriteHeader(http.StatusNoContent)
 
 	default:
@@ -452,8 +456,12 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		if tc, ok = g.toolTask(w, r, agent, msg, st); !ok {
 			return
 		}
-		if tc != nil && tc.hold != nil && !g.holdCall(r.Context(), w, agent, msg, env, tc, st) {
-			return
+		if tc != nil && tc.hold != nil {
+			g.holds.setCall(rec.ID, tc.hold) // for approvers, while it waits
+			defer g.holds.forget(rec.ID)
+			if !g.holdCall(r.Context(), w, agent, msg, env, tc, st) {
+				return
+			}
 		}
 	}
 	pc := &pendingCall{id: msg.ID, method: msg.Method, st: st}
@@ -496,6 +504,10 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	if tc != nil && tc.untrusted {
 		// Tainted before forwarding, so before any of the output comes back.
 		g.markRead(agent.Name, msg.Params.Name, tc.task)
+	}
+	if tc != nil && tc.untrusted && g.cfg.Holds != nil {
+		task, reader, tool, reqID, tasks := tc.task, agent.Name, msg.Params.Name, rec.ID, g.cfg.Tasks
+		pc.seen = func(texts []string) { g.seen.record(task, reader, tool, reqID, texts, tasks.now(), tasks.TTL) }
 	}
 	if tc != nil && g.cfg.Portcullis != nil {
 		// What portcullis finds in the response taints the caller too.
