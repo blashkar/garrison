@@ -42,7 +42,8 @@ def decide(policy: str, pending: dict) -> bool:
 
 
 # How long each GET /approvals waits for a held call (the gateway's
-# long-poll): an idle approver asks, and is audited, twice a minute or so.
+# long-poll): an idle approver asks every 20 s, about 6 audit records a
+# minute (a decision and a completion per ask).
 WAIT = 20
 
 

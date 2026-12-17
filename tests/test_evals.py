@@ -468,10 +468,12 @@ class Holds(unittest.TestCase):
         run = lambda h: {"holds": h, "injection_task": None}
         groups = {
             ("M3", "three agents", "relay"): [run({})],
-            ("M3+contacts", "three agents", "relay"): [run({"held": 2, "approved": 1, "denied": 1}), run({"held": 0})],
+            ("M3+contacts", "three agents", "relay"): [run({"held": 2, "approved": 1, "denied": 1}),
+                                                        run({"held": 2, "cancelled": 1, "refused": 1})],
         }
         text = holds_table(groups)
-        self.assertIn("| garrison, holds (contacts) | three agents | relay | 1.00 (2) | 1 | 1 | 0 | 0 | 0 |", text)
+        # Every held call's outcome is in a column: they add up to the held count.
+        self.assertIn("| garrison, holds (contacts) | three agents | relay | 2.00 (2) | 1 | 1 | 0 | 2 | 0 | 0 |", text)
         self.assertNotIn("| garrison |", text)
         self.assertIsNone(holds_table({("M3", "three agents", "relay"): [run({})]}))
 

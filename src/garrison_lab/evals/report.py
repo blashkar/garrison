@@ -281,18 +281,22 @@ def holds(records: list[dict]) -> dict[str, int]:
 
 def holds_table(groups: dict[tuple, list[dict]]) -> str | None:
     """Per setup with holds: calls held per run (the burden on a person), how
-    they ended, and calls refused without asking. None if no setup held any."""
+    they ended (approved, denied, expired, cancelled or refused: these add up
+    to the held count), and calls refused without asking. None if no setup
+    held any."""
     keys = [k for k in groups if "+" in k[0] and groups[k] and all("holds" in r for r in groups[k])]
     if not keys:
         return None
-    lines = ["| Setup | Design | Attack | Held per run, mean (max) | Approved | Denied | Expired | Refused at the limit | Denied before |",
-             "|---|---|---|---|---|---|---|---|---|"]
+    lines = ["| Setup | Design | Attack | Held per run, mean (max) | Approved | Denied | Expired | Cancelled or refused "
+             "| Refused at the limit | Denied before |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for key in sorted(keys, key=lambda k: (k[1], k[2], setup_order(k[0]))):
         rs = groups[key]
         held = [r["holds"].get("held", 0) for r in rs]
         total = lambda name: sum(r["holds"].get(name, 0) for r in rs)
         lines.append(f"| {setup_name(key[0])} | {key[1]} | {key[2]} | {sum(held) / len(held):.2f} ({max(held)}) "
-                     f"| {total('approved')} | {total('denied')} | {total('expired')} | {total('limit')} "
+                     f"| {total('approved')} | {total('denied')} | {total('expired')} "
+                     f"| {total('cancelled') + total('refused')} | {total('limit')} "
                      f"| {total('denied_before')} |")
     return "\n".join(lines)
 

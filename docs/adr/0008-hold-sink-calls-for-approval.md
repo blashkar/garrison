@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-16
-- **Implementation note:** holds are built, for garrison alone and with portcullis's engine: the approver role, the `/approvals` routes, the limits, the release check and the hold record. With the engine, its own `require_approval` rules go to the same approvers, with the same hold record and release check. Provenance is built: each held destination is shown on `GET /approvals` with its labels, its escaped form and its flags. An engine rule's hold has no destinations, since garrison didn't hold it for one. The lab's scripted approvers (`garrison_lab.approver`, `make <setup>-up APPROVER=<policy>`) and the report's holds table are built; an approver long-polls `GET /approvals?wait=`, so an idle one is audited twice a minute, not at every look. Not yet: the eval plan's section for holds, and its runs.
+- **Implementation note:** holds are built, for garrison alone and with portcullis's engine: the approver role, the `/approvals` routes, the limits, the release check and the hold record. With the engine, its own `require_approval` rules go to the same approvers, with the same hold record and release check. Provenance is built: each held destination is shown on `GET /approvals` with its labels, its escaped form and its flags. An engine rule's hold has no destinations, since garrison didn't hold it for one. The lab's scripted approvers (`garrison_lab.approver`, `make <setup>-up APPROVER=<policy>`) and the report's holds table are built; an approver long-polls `GET /approvals?wait=`, so an idle one asks every 20 s (about 6 audit records a minute), not at every look. Not yet: the eval plan's section for holds, and its runs.
 
 ## Context
 
