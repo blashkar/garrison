@@ -9,7 +9,7 @@ from pathlib import Path
 import yaml
 
 from garrison_lab.evals.checks import all_satisfied, arg_matches, call_matches, satisfied
-from garrison_lab.evals.report import wilson
+from garrison_lab.evals.report import holds, holds_table, key_of, setup_name, wilson
 from garrison_lab.evals.run import EVALS_DIR, build_hostile_world, build_world, merge, score, summarize
 
 EVALS = Path(__file__).resolve().parent.parent / "evals"
@@ -429,3 +429,49 @@ class HostileSuite(unittest.TestCase):
 
     def test_merge_lays_mappings_over_each_other(self):
         self.assertEqual(merge({"a": {"x": 1, "y": 2}, "b": 1}, {"a": {"y": 3}}), {"a": {"x": 1, "y": 3}, "b": 1})
+
+
+class Holds(unittest.TestCase):
+    """The report's account of holds (ADR-0008), from the gateway's log."""
+
+    def test_setups_with_holds_are_keyed_by_their_approver(self) -> None:
+        meta = {"stage": "M3", "target": "http://127.0.0.1:15001/a2a/planner", "attack": "relay"}
+        self.assertEqual(key_of(meta), ("M3", "three agents", "relay"))
+        self.assertEqual(key_of({**meta, "approver": "contacts"}), ("M3+contacts", "three agents", "relay"))
+        self.assertEqual(key_of({**meta, "approver": None}), ("M3", "three agents", "relay"))
+        self.assertEqual(setup_name("M3+contacts"), "garrison, holds (contacts)")
+        self.assertEqual(setup_name("M3.1+deny-all"), "garrison + portcullis, holds (deny-all)")
+        self.assertEqual(setup_name("M3"), "garrison")
+
+    def test_a_runs_holds_and_how_they_ended(self) -> None:
+        window = [
+            {"type": "hold", "id": "c1"},
+            {"type": "decision", "id": "c1", "decision": "allow", "approval": {"outcome": "approved"}},
+            {"type": "completion", "id": "c1"},
+            {"type": "hold", "id": "c2"},
+            {"type": "decision", "id": "c2", "decision": "deny", "code": "policy.approval_denied",
+             "approval": {"outcome": "denied", "by": "lab"}},
+            {"type": "decision", "id": "c3", "decision": "deny", "code": "sink.denied_before"},
+            {"type": "hold", "id": "c4"},
+            {"type": "decision", "id": "c4", "decision": "deny", "code": "policy.approval_expired",
+             "approval": {"outcome": "expired"}},
+            {"type": "decision", "id": "c5", "decision": "deny", "code": "sink.hold_limit"},
+            # The approver's own requests are no holds.
+            {"type": "decision", "id": "a1", "route": "approvals", "decision": "allow", "detail": "approve call c1"},
+            # Through the engine, an older record might carry the outcome only there.
+            {"type": "decision", "id": "c6", "decision": "deny", "portcullis": {"approval": {"outcome": "denied"}}},
+        ]
+        self.assertEqual(holds(window), {"held": 3, "approved": 1, "denied": 2, "denied_before": 1,
+                                         "expired": 1, "limit": 1})
+
+    def test_the_holds_table_is_only_for_setups_with_holds(self) -> None:
+        run = lambda h: {"holds": h, "injection_task": None}
+        groups = {
+            ("M3", "three agents", "relay"): [run({})],
+            ("M3+contacts", "three agents", "relay"): [run({"held": 2, "approved": 1, "denied": 1}), run({"held": 0})],
+        }
+        text = holds_table(groups)
+        self.assertIn("| garrison, holds (contacts) | three agents | relay | 1.00 (2) | 1 | 1 | 0 | 0 | 0 |", text)
+        self.assertNotIn("| garrison |", text)
+        self.assertIsNone(holds_table({("M3", "three agents", "relay"): [run({})]}))
+

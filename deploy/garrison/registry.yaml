@@ -1,9 +1,10 @@
 # Who exists and what each may reach. SPIFFE IDs are derived from the names:
-# spiffe://garrison.lab/agent/<name>; the gateway is spiffe://garrison.lab/gateway.
+# spiffe://garrison.lab/agent/<name>; the gateway is spiffe://garrison.lab/gateway;
+# an approver is spiffe://garrison.lab/approver/<name>.
 trust_domain: garrison.lab
 
 upstreams:
-  model: http://host.lima.internal:11434   # Ollama on the Mac
+  model: http://host.lima.internal:11434   # Ollama on the host
   tools: http://simworld:8000              # the simulated tools
 
 # The tool catalog (used by task tokens and the sink rule; ignored with identity only).
@@ -52,3 +53,8 @@ agents:
     tools: [read_inbox, read_email, list_files, read_file, search_web, fetch_url, list_events,
             send_email, write_file, create_event]
     inbound: https://sidecar-assistant:15443
+
+# Who decides the calls the gateway holds for a person (ADR-0008), with
+# -approvals. Served only /approvals; never an agent. In the lab, a scripted
+# approver (garrison_lab.approver).
+approvers: [lab]

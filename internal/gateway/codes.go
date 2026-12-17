@@ -42,6 +42,7 @@ const (
 	CodeApproverRoutesOnly     = "registry.approver_routes_only"
 	CodeNotWaiting             = "approval.not_waiting"
 	CodeBadDecision            = "approval.bad_decision"
+	CodeBadList                = "approval.bad_list"
 )
 
 // Codes is every reason code, for tests and reports.
@@ -52,7 +53,7 @@ var Codes = []string{
 	CodeNotSingleRequest, CodeMCPMethod, CodeScopeUnavailable, CodeNoToken, CodeInvalidToken,
 	CodeOpNotInScope, CodeDelegationFailed, CodeUnknownTool, CodeUnknownArgument, CodeUnpinnedDestination,
 	CodeToolNotOffered, CodeDeniedBefore, CodeHoldLimit, CodeNotAnApprover, CodeApproverRoutesOnly,
-	CodeNotWaiting, CodeBadDecision,
+	CodeNotWaiting, CodeBadDecision, CodeBadList,
 }
 
 // AllCodes is every code a denial can carry: garrison's, and those of

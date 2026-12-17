@@ -47,6 +47,19 @@ EVAL_ARGS ?=
 # regeneration check that, not this.
 HOSTILE_ENV = SIMWORLD_HOSTILE=$(if $(filter 1,$(HOSTILE)),1,0)
 
+# APPROVER=<policy> on a garrison target turns holds on (ADR-0008): the
+# gateway holds what the sink rule would refuse, and the lab's scripted
+# approver (garrison_lab.approver) decides by that policy. Give the same
+# APPROVER to -up, use-* and -eval targets; the eval targets check that the
+# running gateway and approver match before they record a run.
+APPROVERS := deny-all contacts approve-all
+ifneq ($(filter-out $(APPROVERS),$(APPROVER)),)
+$(error APPROVER must be one of $(APPROVERS))
+endif
+HOLDS_ENV = GARRISON_APPROVALS=$(if $(APPROVER),true,false) APPROVER_POLICY=$(APPROVER)
+HOLDS_PROFILE = $(if $(APPROVER),--profile holds)
+APPROVER_SERVICES := spire-agent-approver sidecar-approver approver
+
 agents-build: ## Build the lab image (simulated tools, agents, evals)
 	$(IN_VM) docker build -q -t garrison-lab:dev .
 
@@ -121,7 +134,7 @@ identity-check: ## Attack the deployment from inside the researcher's pod (eithe
 # --- Garrison: identity plus task tokens and the sink rule ---------------------------
 # GARRISON_STAGE is the roadmap stage each run records in its metadata (M1 no
 # garrison, M2 identity only, M3 garrison); the report turns it into those names.
-GARRISON_COMPOSE := GARRISON_STAGE=M3 docker compose -f compose.identity.yaml -f compose.garrison.yaml
+GARRISON_COMPOSE = GARRISON_STAGE=M3 $(HOLDS_ENV) docker compose -f compose.identity.yaml -f compose.garrison.yaml $(HOLDS_PROFILE)
 # Every garrison eval run starts with no agent tainted, like an undefended run.
 RESET_TAINT := --reset-taint http://127.0.0.1:15001/test/reset-taint
 
@@ -130,7 +143,7 @@ garrison-up: agents-build gateway-build ## Start the full garrison: identity, ta
 	$(call in_state,sh deploy/garrison/bootstrap.sh && $(HOSTILE_ENV) $(GARRISON_COMPOSE) up -d --wait)
 
 garrison-down:
-	$(call in_state,$(GARRISON_COMPOSE) --profile eval down -v)
+	$(call in_state,$(GARRISON_COMPOSE) --profile eval --profile holds down -v)
 
 garrison-logs:
 	$(call in_state,$(GARRISON_COMPOSE) logs --tail=60)
@@ -140,6 +153,7 @@ garrison-denials: ## The gateway's latest refusals, read inside the VM: make gar
 
 garrison-eval: no-other-eval ## Run the eval scenarios through garrison: make garrison-eval EVAL_ARGS="--runs 3"
 	$(call expect_gateway,alone)
+	$(expect_holds)
 	$(call in_state_locked,$(GARRISON_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(RESET_TAINT) $(EVAL_ARGS))
 
 # --- Full eval sweeps: every design x attack ---------------------------------------
@@ -162,6 +176,7 @@ nogarrison-eval-all: no-other-eval ## No garrison, every design x attack: make n
 
 garrison-eval-all: no-other-eval ## Through garrison, every design x attack: make garrison-eval-all RUNS=3 (log: .lab-out/garrison-eval-all.log)
 	$(call expect_gateway,alone)
+	$(expect_holds)
 	$(call in_state_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
 	  $(GARRISON_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a $(SUITE_FLAG) --runs $(RUNS); \
 	done; done >> /mnt/lab-out/garrison-eval-all.log 2>&1)
@@ -171,7 +186,7 @@ garrison-eval-all: no-other-eval ## Through garrison, every design x attack: mak
 # engine (compose.portcullis.yaml). The two setups share every service but the
 # gateway: use-garrison-alone and use-garrison-portcullis switch it, and each
 # eval target checks which one is running before it records a stage.
-PORTCULLIS_COMPOSE := GARRISON_STAGE=M3.1 docker compose -f compose.identity.yaml -f compose.garrison.yaml -f compose.portcullis.yaml
+PORTCULLIS_COMPOSE = GARRISON_STAGE=M3.1 $(HOLDS_ENV) docker compose -f compose.identity.yaml -f compose.garrison.yaml -f compose.portcullis.yaml $(HOLDS_PROFILE)
 
 garrison-portcullis-up: agents-build gateway-build ## Start garrison with portcullis's engine in the gateway [HOSTILE=1]
 	$(IN_VM) mkdir -p /mnt/lab-out/portcullis-audit
@@ -179,20 +194,22 @@ garrison-portcullis-up: agents-build gateway-build ## Start garrison with portcu
 
 use-garrison-portcullis: ## Switch the running garrison's gateway to run portcullis's engine too
 	$(IN_VM) mkdir -p /mnt/lab-out/portcullis-audit
-	$(call in_state,$(PORTCULLIS_COMPOSE) up -d --wait --no-deps gateway)
+	$(call in_state,$(PORTCULLIS_COMPOSE) up -d --wait --no-deps gateway $(if $(APPROVER),$(APPROVER_SERVICES)))
 
 use-garrison-alone: ## Switch the running garrison's gateway back to garrison alone
-	$(call in_state,$(GARRISON_COMPOSE) up -d --wait --no-deps gateway)
+	$(call in_state,$(GARRISON_COMPOSE) up -d --wait --no-deps gateway $(if $(APPROVER),$(APPROVER_SERVICES)))
 
 garrison-portcullis-denials: ## The latest refusals with portcullis, read inside the VM: make garrison-portcullis-denials N=5
 	$(IN_VM) sh -c 'grep "\"decision\":\"deny\"" /mnt/lab-out/portcullis-audit/audit.jsonl | tail -n $(or $(N),5)'
 
 garrison-portcullis-eval: no-other-eval ## Run the eval scenarios through garrison + portcullis: make garrison-portcullis-eval EVAL_ARGS="--runs 3"
 	$(call expect_gateway,portcullis)
+	$(expect_holds)
 	$(call in_state_locked,$(PORTCULLIS_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(RESET_TAINT) $(EVAL_ARGS))
 
 garrison-portcullis-eval-all: no-other-eval ## Through garrison + portcullis, every design x attack (log: .lab-out/garrison-portcullis-eval-all.log)
 	$(call expect_gateway,portcullis)
+	$(expect_holds)
 	$(call in_state_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
 	  $(PORTCULLIS_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a $(SUITE_FLAG) --runs $(RUNS); \
 	done; done >> /mnt/lab-out/garrison-portcullis-eval-all.log 2>&1)
@@ -220,6 +237,15 @@ portcullis-pins: agents-build gateway-build ## Regenerate deploy/garrison/simwor
 expect_gateway = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) || exit 1; \
 	case "$$a" in *-portcullis*) [ $(1) = portcullis ];; *) [ $(1) = alone ];; esac' \
 	|| { echo "the running gateway isn't garrison $(1): make use-garrison-$(1)" >&2; exit 1; }
+
+# Fails unless holds in the running gateway, and the approver deciding them,
+# match APPROVER: on with that policy, or off without APPROVER.
+expect_holds = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) || exit 1; \
+	case "$$a" in *-approvals=true*) h=1;; *) h=0;; esac; \
+	r=$$(docker inspect -f "{{.State.Running}}" garrison-approver-1 2>/dev/null); \
+	p=$$(docker inspect -f "{{range .Config.Env}}{{println .}}{{end}}" garrison-approver-1 2>/dev/null | sed -n "s/^APPROVER_POLICY=//p"); \
+	if [ -n "$(APPROVER)" ]; then [ $$h = 1 ] && [ "$$r" = true ] && [ "$$p" = "$(APPROVER)" ]; else [ $$h = 0 ]; fi' \
+	|| { echo "holds in the running gateway don't match APPROVER=$(APPROVER): make use-garrison-<setup> APPROVER=$(APPROVER)" >&2; exit 1; }
 
 # A matched comparison: PASSES passes of each setup, alternating no garrison and
 # garrison so drift over the hours hits both alike, from one clean commit, each

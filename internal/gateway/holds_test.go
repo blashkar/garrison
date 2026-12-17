@@ -618,3 +618,43 @@ func TestAnEngineHoldIsRefusedIfItCantBeRecorded(t *testing.T) { // I9
 	}
 	pe.waitPending(0)
 }
+
+func TestTheApprovalListWaitsForAHeldCall(t *testing.T) {
+	te := setupHolds(t, 5*time.Second, 0)
+	tok := te.tainted()
+	got := make(chan []pendingView, 1)
+	go func() {
+		req, _ := http.NewRequest("GET", te.gwURL+"/approvals?wait=10", nil)
+		resp, err := te.approver().Do(req)
+		if err != nil {
+			got <- nil
+			return
+		}
+		defer resp.Body.Close()
+		var v []pendingView
+		_ = json.NewDecoder(resp.Body).Decode(&v)
+		got <- v
+	}()
+	time.Sleep(200 * time.Millisecond) // the list is waiting, with nothing held
+	ch := te.heldTool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
+	select {
+	case v := <-got:
+		te.handled++
+		if len(v) != 1 {
+			t.Fatalf("the waiting list returned %d calls", len(v))
+		}
+		te.decide(v[0].ID, false)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the list didn't return when a call was held")
+	}
+	te.result(ch)
+	for _, q := range []string{"wait=31", "wait=-1", "wait=x", "wait=1&wait=2", "other=1"} {
+		if s, _ := te.do(te.approver(), "GET", "/approvals?"+q, ""); s != http.StatusBadRequest || te.lastAudit().Code != CodeBadList {
+			t.Errorf("?%s: %d", q, s)
+		}
+	}
+	start := time.Now()
+	if s, body := te.do(te.approver(), "GET", "/approvals?wait=1", ""); s != http.StatusOK || body != "[]\n" || time.Since(start) < time.Second {
+		t.Errorf("an empty wait: %d %q after %v", s, body, time.Since(start))
+	}
+}

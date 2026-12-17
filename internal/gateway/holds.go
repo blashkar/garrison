@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -353,6 +354,11 @@ type pendingView struct {
 // maxDecisionBody caps a decision's body: it's one small object.
 const maxDecisionBody = 1 << 10
 
+// maxListWait is the longest GET /approvals?wait= may wait for a held call:
+// an approver long-polls rather than asking (and being audited) every
+// moment.
+const maxListWait = 30 * time.Second
+
 // serveApprover serves an approver: the /approvals routes, and nothing else.
 func (g *Gateway) serveApprover(w http.ResponseWriter, r *http.Request, a *registry.Approver, st *recordState) {
 	rec := st.r
@@ -372,11 +378,24 @@ func (g *Gateway) serveApprover(w http.ResponseWriter, r *http.Request, a *regis
 			st.deny(http.StatusMethodNotAllowed, CodeRequestMethod, "GET only")
 			return
 		}
+		wait, err := listWait(r)
+		if err != nil {
+			st.deny(http.StatusBadRequest, CodeBadList, err.Error())
+			return
+		}
 		rec.Decision = "allow"
 		if !st.commit() {
 			return
 		}
 		pending := g.cfg.Holds.Approvals.Pending()
+		for deadline := time.Now().Add(wait); len(pending) == 0 && time.Now().Before(deadline); {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+			pending = g.cfg.Holds.Approvals.Pending()
+		}
 		out := make([]pendingView, 0, len(pending))
 		for _, p := range pending {
 			q := p.Request
@@ -439,6 +458,25 @@ func (g *Gateway) serveApprover(w http.ResponseWriter, r *http.Request, a *regis
 	}
 	st.done = map[bool]string{true: "approved", false: "denied"}[approve] + " call " + callID
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// listWait reads GET /approvals's only parameter, wait: whole seconds, at
+// most maxListWait, to wait for a held call if none is waiting.
+func listWait(r *http.Request) (time.Duration, error) {
+	q := r.URL.Query()
+	for k := range q {
+		if k != "wait" {
+			return 0, fmt.Errorf("unknown parameter %q", k)
+		}
+	}
+	if len(q["wait"]) == 0 {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(q.Get("wait"))
+	if err != nil || len(q["wait"]) > 1 || n < 0 || time.Duration(n)*time.Second > maxListWait {
+		return 0, fmt.Errorf("wait is whole seconds, 0 to %d", int(maxListWait/time.Second))
+	}
+	return time.Duration(n) * time.Second, nil
 }
 
 // readDecision reads {"approve": true|false}, and nothing else.

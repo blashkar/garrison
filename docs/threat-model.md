@@ -52,7 +52,7 @@ For the MCP side (tool poisoning, rug pulls, secrets and injections in results) 
 | **TB4** | Gateway → MCP servers | Tool calls out; tool definitions and results in. With portcullis on, definitions and results are checked here, inside the gateway. |
 | **TB5** | **External content → agent context** | The boundary every attack in A1 crosses. Tool results, fetched pages, emails, and messages from other agents that read any of those. Garrison marks the context **tainted** when it happens. |
 | **TB6** | Lab VM → host | See [Lab safety](#lab-safety). |
-| **TB7** | Gateway ↔ approver | Planned ([ADR-0008](adr/0008-hold-sink-calls-for-approval.md)). A person, or a scripted approver in the lab, sees held calls with their full arguments, which may carry secrets a tool result held, and decides them. Trusted with that content; authenticated by its own SVID, which can't also be an agent's or the ingress's. What it's shown was partly written by the attacker. |
+| **TB7** | Gateway ↔ approver | Built ([ADR-0008](adr/0008-hold-sink-calls-for-approval.md)); in the lab, a scripted approver. A person, or a scripted approver in the lab, sees held calls with their full arguments, which may carry secrets a tool result held, and decides them. Trusted with that content; authenticated by its own SVID, which can't also be an agent's or the ingress's. What it's shown was partly written by the attacker. |
 
 ## Invariants
 

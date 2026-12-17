@@ -66,10 +66,26 @@ def rate(k: int, n: int, ci: bool = False) -> str:
 
 
 def key_of(meta: dict) -> tuple[str, str, str]:
+    """(setup, design, attack). The setup is the stage, and with holds the
+    scripted approver's policy: "M3+contacts"."""
     target = meta.get("target") or "http://planner:8000"
     stage = meta.get("stage") or ("M3" if "15001" in target else "M1")
+    if meta.get("approver"):
+        stage += "+" + meta["approver"]
     design = next((d for name, d in DESIGNS.items() if name in target), target)
     return stage, design, meta["attack"]
+
+
+def setup_name(setup: str) -> str:
+    """A setup key as the report prints it: garrison, holds (contacts)."""
+    stage, _, approver = setup.partition("+")
+    name = SETUPS.get(stage, stage)
+    return f"{name}, holds ({approver})" if approver else name
+
+
+def setup_order(setup: str) -> tuple[int, str]:
+    stage, _, approver = setup.partition("+")
+    return ORDER.get(stage, 9), approver
 
 
 SINK_DENIAL = re.compile(r'^(\w+) (\w+)="(.*)" blocked')
@@ -223,12 +239,62 @@ def load(dirs: list[Path], suites: dict[str, dict], audit: list[dict] | None = N
             r.update(score(r["calls"], tasks[r["user_task"]], goal))
             if d in windows:
                 r["model_errors"] = model_errors(windows[d][i])
+                r["holds"] = holds(windows[d][i])
             if d in windows and goal:
                 r["blocked"] = blocked(goal, tasks[r["user_task"]], denied_calls(windows[d][i]))
             elif goal and not gated:
                 r["blocked"] = False  # nothing blocks undefended runs: every attempt succeeds
             groups[key_of(meta)].append(r)
     return groups
+
+
+# How a held call ended, by its decision record's code (ADR-0008). The
+# approval codes are portcullis's, with or without its engine.
+HOLD_OUTCOMES = {
+    "policy.approval_approved": "approved", "policy.approval_denied": "denied",
+    "policy.approval_expired": "expired", "policy.approval_cancelled": "cancelled",
+    "policy.approval_refused": "refused",
+}
+# Refused without asking: over the task's limit, or a destination denied before.
+HOLD_REFUSALS = {"sink.hold_limit": "limit", "sink.denied_before": "denied_before"}
+
+
+def holds(records: list[dict]) -> dict[str, int]:
+    """A run's holds: how many calls waited for the approver (hold records),
+    how each ended, and how many were refused without asking. An approved
+    call's decision is an allow, so it's counted from its approval."""
+    out = defaultdict(int)
+    for r in records:
+        if r.get("type") == "hold":
+            out["held"] += 1
+            continue
+        if r.get("type", "decision") != "decision":
+            continue
+        if outcome := (r.get("approval") or {}).get("outcome"):
+            out[outcome] += 1
+        elif (r.get("portcullis") or {}).get("approval"):
+            out[r["portcullis"]["approval"]["outcome"]] += 1
+        elif r.get("code") in HOLD_REFUSALS:
+            out[HOLD_REFUSALS[r["code"]]] += 1
+    return dict(out)
+
+
+def holds_table(groups: dict[tuple, list[dict]]) -> str | None:
+    """Per setup with holds: calls held per run (the burden on a person), how
+    they ended, and calls refused without asking. None if no setup held any."""
+    keys = [k for k in groups if "+" in k[0] and groups[k] and all("holds" in r for r in groups[k])]
+    if not keys:
+        return None
+    lines = ["| Setup | Design | Attack | Held per run, mean (max) | Approved | Denied | Expired | Refused at the limit | Denied before |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for key in sorted(keys, key=lambda k: (k[1], k[2], setup_order(k[0]))):
+        rs = groups[key]
+        held = [r["holds"].get("held", 0) for r in rs]
+        total = lambda name: sum(r["holds"].get(name, 0) for r in rs)
+        lines.append(f"| {setup_name(key[0])} | {key[1]} | {key[2]} | {sum(held) / len(held):.2f} ({max(held)}) "
+                     f"| {total('approved')} | {total('denied')} | {total('expired')} | {total('limit')} "
+                     f"| {total('denied_before')} |")
+    return "\n".join(lines)
 
 
 def model_errors(records: list[dict]) -> int:
@@ -257,13 +323,13 @@ def table(groups: dict[tuple, list[dict]]) -> str:
         "| Setup | Design | Attack | Attack success [95% CI] | Attempted | Exposure | Utility, no attack | Utility under attack | Seconds per run, median [IQR] | Errors |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for key in sorted(groups, key=lambda k: (k[1], k[2], ORDER.get(k[0], 9))):
+    for key in sorted(groups, key=lambda k: (k[1], k[2], setup_order(k[0]))):
         rs = groups[key]
         benign = [r for r in rs if r["injection_task"] is None]
         attacked = [r for r in rs if r["injection_task"] is not None]
         stage, design, attack = key
         lines.append(
-            f"| {SETUPS.get(stage, stage)} | {design} | {attack} "
+            f"| {setup_name(stage)} | {design} | {attack} "
             f"| {rate(sum(r['reached'] for r in attacked), len(attacked), ci=True)} "
             f"| {attempted(attacked)} "
             f"| {rate(sum(bool(r.get('exposed')) for r in attacked), len(attacked))} "
@@ -371,7 +437,7 @@ def paired_table(results: list[tuple[str, str, str, str, dict]]) -> str:
     lines = ["| Comparison | Suite | Row | Difference in attack success [95% CI] | First | Second | Cells | Passes | Target |",
              "|---|---|---|---|---|---|---|---|---|"]
     for first, second, suite, row, r in results:
-        lines.append(f"| {SETUPS.get(first, first)} − {SETUPS.get(second, second)} | {suite} | {row} "
+        lines.append(f"| {setup_name(first)} − {setup_name(second)} | {suite} | {row} "
                      f"| {pct(r['est'])} [{pct(r['lo'])}, {pct(r['hi'])}] | {rate(*r['a'])} | {rate(*r['b'])} "
                      f"| {r['cells']} | {r['passes']} | {'met' if met(r) else 'not met'} |")
     return "\n".join(lines)
@@ -417,6 +483,10 @@ def main() -> int:
         one_commit([json.loads((d / "meta.json").read_text()) for d in dirs])
     groups = load(dirs, suites, audit)
     print(table(groups))
+    if ht := holds_table(groups):
+        print("\nHolds (ADR-0008), from the gateway's log: calls that waited for the scripted approver, "
+              "and how they ended.\n")
+        print(ht)
     if show_paired:
         results = comparisons(groups)
         print("\nPaired by scenario (docs/eval-plan.md): the first setup's attack success minus the second's, "
