@@ -47,7 +47,7 @@ type Config struct {
 	// registry only.
 	Tasks *TaskConfig
 	// TestControls serves POST /test/reset-taint, which clears every agent's
-	// taint, to the ingress identity only, so lab evals can start each run
+	// taint, and what agents read for provenance, to the ingress identity only, so lab evals can start each run
 	// from the same clean state. Off in any real deployment: taint must
 	// never be dropped early (see taints).
 	TestControls bool
@@ -359,11 +359,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Recorded before it takes effect; the count comes from the same reset.
-		rec.Decision, rec.Detail = "allow", "clearing every agent's taint"
+		rec.Decision, rec.Detail = "allow", "clearing every agent's taint and seen values"
 		if !st.commit() {
 			return
 		}
-		st.done = fmt.Sprintf("cleared the taint of %d agents", g.taints.reset())
+		tainted := g.taints.reset()
+		// What agents read goes with their taint: a later run mustn't see
+		// an earlier one's reads (provenance).
+		st.done = fmt.Sprintf("cleared the taint of %d agents and the seen values of %d", tainted, g.seen.reset())
 		rw.WriteHeader(http.StatusNoContent)
 
 	default:

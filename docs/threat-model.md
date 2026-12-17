@@ -126,7 +126,7 @@ Developing garrison means running agents that are meant to be hijacked, against 
 - forwards only ports 8080–8099, for dashboards;
 - runs Docker rootless.
 
-The lab's gateway runs with `-test-controls`, which lets the evals identity, and no agent, clear all taint between eval runs (`POST /test/reset-taint`, audited), so each run starts clean. That breaks I6's "never dropped early" on purpose, for measurement: a real deployment must not set it, and the gateway logs a warning when it's on.
+The lab's gateway runs with `-test-controls`, which lets the evals identity, and no agent, clear all taint between eval runs, with the values agents read that provenance keeps (`POST /test/reset-taint`, audited), so each run starts clean. That breaks I6's "never dropped early" on purpose, for measurement: a real deployment must not set it, and the gateway logs a warning when it's on.
 
 Inside the VM, the tools agents use are simulated and do nothing real ([ADR-0006](adr/0006-simulated-tools-for-evals.md)), agents hold no keys (I3), and agents have no network route but the gateway (I1). Model API keys, where used, are project-only keys held by the gateway alone. Every input sent to a model is synthetic test data, so no real data reaches a provider.
 

@@ -55,7 +55,7 @@ func run() error {
 	approvals := flag.Bool("approvals", false, "hold a sink call the sink rule would refuse for an approver's decision instead (ADR-0008; needs -tasks)")
 	holdTimeout := flag.Duration("hold-timeout", 2*time.Minute, "how long a held call waits for a decision; keep it under the agents' tool-call timeout")
 	holdsPerTask := flag.Int("holds-per-task", gateway.DefaultHoldsPerTask, "the most calls one task may hold; after that they're refused")
-	testControls := flag.Bool("test-controls", false, "lab evals only: let the ingress identity clear all taint (POST /test/reset-taint)")
+	testControls := flag.Bool("test-controls", false, "lab evals only: let the ingress identity clear all taint and seen values (POST /test/reset-taint)")
 	flag.Parse()
 
 	reg, err := registry.Load(*regPath)

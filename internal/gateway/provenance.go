@@ -125,6 +125,16 @@ func (s *seen) record(task, agent, tool, request string, texts []string, now tim
 	}
 }
 
+// reset forgets every seen value, of every task and agent, and returns how
+// many agents had any. Only the lab's test control calls it, with the taint.
+func (s *seen) reset() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.agents)
+	s.tasks, s.agents = nil, nil
+	return n
+}
+
 // lookup reports where a value was read, if it was, under task or by any of
 // agents (the caller, and every agent that acted under the task: whatever
 // taints the call), and whether the gateway can say it wasn't.
