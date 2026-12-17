@@ -128,7 +128,9 @@ type toolContext struct {
 	tainted     bool
 	taintSource string // tool:<name> that started the taint
 	destPinned  map[string]bool
-	untrusted   bool // the tool's output is untrusted: forwarding it taints the caller
+	untrusted   bool      // the tool's output is untrusted: forwarding it taints the caller
+	token       string    // the task token presented, to check again when a held call is released
+	hold        *heldCall // with holds on: the sink rule holds this call for a person
 }
 
 // engineCall builds the engine's view of a tool call.

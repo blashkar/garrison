@@ -1,7 +1,8 @@
 # ADR-0008: Hold a tainted sink call for a person, on portcullis's approval flow
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-16
+- **Implementation note:** holds are built for garrison alone: the approver role, the `/approvals` routes, the limits, the release check and the hold record. Not yet: holds with portcullis's engine (the gateway refuses both at startup until then), provenance, and the lab's scripted approvers.
 
 ## Context
 
@@ -30,7 +31,7 @@ portcullis v0.4.1, already in the gateway, has the pieces: `engine.Call.Hold` as
 - With portcullis's engine, the gateway sets `Call.Hold` and passes the broker as the engine's `Approver`. The engine asks only after its own checks pass, so a person is never asked about a call the policy would block, and what's approved is exactly what's forwarded (`Decision.Forward`).
 - Garrison alone calls the same broker's `Ask` after its own checks, with the same guarantee: the `Args` in the request are the bytes that will be forwarded, encoded once from the decode that was checked, and nothing is rebuilt from the incoming request after the decision.
 
-Both record the outcome the same way, with portcullis's codes (`approval.approved`, `.denied`, `.expired`, `.cancelled`, `.refused`), so reports count holds identically in every setup.
+Both record the outcome the same way, with portcullis's codes (`policy.approval_approved`, `_denied`, `_expired`, `_cancelled`, `_refused`), so reports count holds identically in every setup.
 
 **An approval is for one call.** It doesn't pin the destination: the next call to it is held again.
 

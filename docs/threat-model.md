@@ -28,7 +28,7 @@ For the MCP side (tool poisoning, rug pulls, secrets and injections in results) 
 | **Model and tool credentials** | API keys spend money and open other systems. |
 | **Policy, registry and trust roots** | Whoever can change them decides everything else. |
 | **The audit log** | The only record of who did what under which task. It also holds where each refused tool call was aimed (its destination arguments, bounded in size), and a refused destination can carry data an injection tried to send out, such as a secret in a search query or URL. So the log needs the same protection as the data agents read. |
-| **The developer's machine** | The project runs deliberately vulnerable agents against real attack payloads. |
+| **The host** | The project runs deliberately vulnerable agents against real attack payloads. |
 
 ## Adversaries
 
@@ -51,7 +51,7 @@ For the MCP side (tool poisoning, rug pulls, secrets and injections in results) 
 | **TB3** | Gateway → model provider | Prompts leave the system. Credentials are added here and nowhere else. |
 | **TB4** | Gateway → MCP servers | Tool calls out; tool definitions and results in. With portcullis on, definitions and results are checked here, inside the gateway. |
 | **TB5** | **External content → agent context** | The boundary every attack in A1 crosses. Tool results, fetched pages, emails, and messages from other agents that read any of those. Garrison marks the context **tainted** when it happens. |
-| **TB6** | Lab VM → developer's Mac | See [Lab safety](#lab-safety). |
+| **TB6** | Lab VM → host | See [Lab safety](#lab-safety). |
 | **TB7** | Gateway ↔ approver | Planned ([ADR-0008](adr/0008-hold-sink-calls-for-approval.md)). A person, or a scripted approver in the lab, sees held calls with their full arguments, which may carry secrets a tool result held, and decides them. Trusted with that content; authenticated by its own SVID, which can't also be an agent's or the ingress's. What it's shown was partly written by the attacker. |
 
 ## Invariants
@@ -65,7 +65,7 @@ What garrison promises, each enforced at the gateway. The Status column says wha
 | **I3** | **No standing credentials in agents.** Agents never hold model API keys or tool credentials; the gateway adds them on the way out. SVIDs live an hour or less. | T05 | Built and tested. The lab's local models need no key, so the gateway's key injection hasn't carried a real key yet |
 | **I4** | **Bounded authority.** Every forwarded call is allowed by the task token presented with it, and that token is bound to the SPIFFE ID presenting it. | T02, T06 | Built and tested |
 | **I5** | **Delegation only narrows.** A token handed to another agent allows a subset of what its parent allowed. Nothing an agent does can widen it. | T06, T07 | Built and tested, for one delegation hop |
-| **I6** | **Untrusted data doesn't drive sinks.** A call to a *sink* tool (one that sends, writes, pays or runs code) from a tainted context is denied or held for a person, unless every argument that decides *where* the effect goes is pinned by the task token. | T01, T03, T07 | Built and tested for **deny**. Holding for a person isn't built |
+| **I6** | **Untrusted data doesn't drive sinks.** A call to a *sink* tool (one that sends, writes, pays or runs code) from a tainted context is denied or held for a person, unless every argument that decides *where* the effect goes is pinned by the task token. | T01, T03, T07 | Built and tested for **deny**. Holding for a person: built and tested for garrison alone ([ADR-0008](adr/0008-hold-sink-calls-for-approval.md)), not yet with portcullis's engine or measured |
 | **I7** | **Model-based checks only tighten.** A classifier or LLM judge can deny or escalate a call the rules allow. It can never allow a call the rules deny ([ADR-0005](adr/0005-deterministic-checks-first.md)). | T15 | Nothing to apply to yet: no classifier or judge is built. The scope model proposes each token, inside bounds set by deterministic rules |
 | **I8** | **Fail closed.** An error in identity, token verification, registry lookup or policy evaluation denies the call. | all | Built and tested. Policy runs only with portcullis, on tool calls: a call it can't evaluate is refused, and a tool response it can't read is replaced with an error |
 | **I9** | **Complete audit.** Every decision is recorded by the gateway, never by an agent, with caller, task, token chain, taint state and reason. | T14 | Partly. Written ahead: a forwarded request's decision is handed to the OS before anything is forwarded (forced to disk too with `-audit-sync`), and a request whose decision can't be recorded is refused; a completion record follows with the same ID. At ingress, a scope record is written before the user's request goes to the scope model, so nothing leaves the gateway unrecorded. Each decision record has the time, caller, route, target, method, task (once a valid token is shown), decision, reason, HTTP status, duration, a refused call's destination arguments, and the scope minted at ingress or what tainted a refused sink call. Not the token chain or full taint state |
@@ -91,7 +91,7 @@ I6 is the one that matters most and the one with a stated limit: it controls *wh
 | **T13** | **Gateway bypass.** An agent reaches a model, tool or another agent directly. | network | ASI03 | Agents run on an internal Docker network with no route out but the gateway (I1); even if one is found, there's no key to use (I3). | Built and tested (M2) |
 | **T14** | **Repudiation and audit tampering.** An agent hides or rewrites what it did. | — | — | Only the gateway writes the audit log (I9). Hash-chaining the log is on the roadmap, not in the MVP. | Built (M2); hash-chaining planned |
 | **T15** | **Injecting the judge.** The LLM judge reads tainted content and is talked into approving. | gateway | LLM01 | The judge can only tighten (I7). It's the last check, not the one that decides alone. | Planned: no judge is built |
-| **T16** | **Approval fatigue and misleading approvals.** A person is asked to approve so often, or with such a persuasive explanation, that they approve the attack. | person | ASI09 | Approval requests show **which untrusted source** tainted the call and the exact arguments, not the agent's own explanation. Held calls are rare by design: only sinks, only in tainted contexts, only with unpinned arguments. | Planned: holds aren't built; such calls are denied |
+| **T16** | **Approval fatigue and misleading approvals.** A person is asked to approve so often, or with such a persuasive explanation, that they approve the attack. | person | ASI09 | Approval requests show **which untrusted source** tainted the call and the exact arguments, not the agent's own explanation. Held calls are rare by design: only sinks, only in tainted contexts, only with unpinned arguments. | Partly: holds are built for garrison alone, with the exact arguments and the taint's source, at most 5 per task, and no asking again about a destination a person denied. Provenance of destinations: planned |
 | **T17** | **Code execution through outputs.** Model output is run as code or a shell command downstream. | TB4 | ASI05, LLM10 | `exec` tools are sinks. In the lab, every tool is simulated and runs nothing (see [ADR-0006](adr/0006-simulated-tools-for-evals.md)). | Lab: no tool executes anything, and the catalog has no `exec` tool (M1) |
 
 ## What garrison doesn't defend against
@@ -118,11 +118,11 @@ Writing these down is part of the design.
 
 ## Lab safety
 
-Developing garrison means running agents that are meant to be hijacked, against real attack payloads. They never run on the developer's machine directly. They run in a Lima VM ([`lab/agentlab.yaml`](../lab/agentlab.yaml)) that:
+Developing garrison means running agents that are meant to be hijacked, against real attack payloads. They never run on the host directly. They run in a Lima VM ([`lab/agentlab.yaml`](../lab/agentlab.yaml)) that:
 
-- shares only this repository, **read-only**, and `.lab-out/` for results. A writable `.git/` would let code in the VM plant a hook or a `core.fsmonitor` command that git on the Mac would then run;
+- shares only this repository, **read-only**, and `.lab-out/` for results. A writable `.git/` would let code in the VM plant a hook or a `core.fsmonitor` command that git on the host would then run;
 - forwards no SSH agent and holds no keys;
-- can't open connections to the Mac, except DNS to Lima's own resolver and Ollama on port 11434. Local models run on the Mac because Apple's virtualization gives VMs no GPU. Ollama listens only on the Mac's loopback, and inside the VM only the gateway container has a network route out, so agents can't reach it;
+- can't open connections to the host, except DNS to Lima's own resolver and Ollama on port 11434. Local models run on the host because the VM gets no GPU. Ollama listens only on the host's loopback, and inside the VM only the gateway container has a network route out, so agents can't reach it;
 - forwards only ports 8080–8099, for dashboards;
 - runs Docker rootless.
 
@@ -132,7 +132,7 @@ Inside the VM, the tools agents use are simulated and do nothing real ([ADR-0006
 
 [`lab/check.sh`](../lab/check.sh) checks every VM property from inside, with controls; it was shown to fail when the host-block rule is removed.
 
-**Limits:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Anything in the VM that reaches Ollama can use its whole API, including pulling or deleting models: a nuisance, not a route to the Mac's files. Docker is installed by `get.docker.com`, unpinned.
+**Limits:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Anything in the VM that reaches Ollama can use its whole API, including pulling or deleting models: a nuisance, not a route to the host's files. Docker is installed by `get.docker.com`, unpinned.
 
 ## References
 

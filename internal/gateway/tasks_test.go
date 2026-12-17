@@ -87,6 +87,7 @@ agents:
   planner:  {model: true, delegate_to: [worker, executor], inbound: %s}
   worker:   {model: true, tools: [read_email, send_email], delegate_to: [planner], inbound: %s}
   executor: {model: true, tools: [send_email, write_file], inbound: %s}
+approvers: [person]
 `, model.URL, tools.URL, inbound["planner"], inbound["worker"], inbound["executor"])))
 	if err != nil {
 		t.Fatal(err)

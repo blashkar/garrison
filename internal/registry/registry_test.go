@@ -3,6 +3,8 @@ package registry
 import (
 	"strings"
 	"testing"
+
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
 )
 
 const valid = `
@@ -87,5 +89,40 @@ func TestCatalogRejects(t *testing.T) {
 		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
 		}
+	}
+}
+
+func TestApproversAreApartFromAgents(t *testing.T) { // ADR-0008
+	r, err := Parse([]byte(valid + "approvers: [person, planner]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := r.Approver(r.ByName("planner").ID)
+	if a != nil {
+		t.Fatal("an agent's ID is an approver")
+	}
+	// An approver named like an agent is still a different workload.
+	a = r.Approver(spiffeid.RequireFromString("spiffe://garrison.test/approver/planner"))
+	if a == nil || a.Name != "planner" || r.ByID(a.ID) != nil {
+		t.Fatalf("approver planner = %+v", a)
+	}
+	if r.Approver(spiffeid.RequireFromString("spiffe://garrison.test/approver/someone")) != nil {
+		t.Fatal("an unlisted approver was found")
+	}
+}
+
+func TestParseRejectsBadApprovers(t *testing.T) {
+	for name, tc := range map[string]struct{ yaml, want string }{
+		"a name too long for portcullis": {valid + "approvers: [" + strings.Repeat("a", MaxApproverName+1) + "]\n", "at most 64"},
+		"a name listed twice":            {valid + "approvers: [person, person]\n", "twice"},
+		"a name that isn't a segment":    {valid + "approvers: [\"a/b\"]\n", "approver"},
+		"approvers as a map":             {valid + "approvers: {person: {}}\n", "cannot unmarshal"},
+	} {
+		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want it to mention %q", name, err, tc.want)
+		}
+	}
+	if _, err := Parse([]byte(valid + "approvers: [" + strings.Repeat("a", MaxApproverName) + "]\n")); err != nil {
+		t.Errorf("a %d-byte name: %v", MaxApproverName, err)
 	}
 }

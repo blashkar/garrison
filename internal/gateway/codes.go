@@ -36,6 +36,12 @@ const (
 	CodeUnknownArgument        = "catalog.unknown_argument"
 	CodeUnpinnedDestination    = "sink.unpinned_destination"
 	CodeToolNotOffered         = "portcullis.tool_not_offered"
+	CodeDeniedBefore           = "sink.denied_before"
+	CodeHoldLimit              = "sink.hold_limit"
+	CodeNotAnApprover          = "registry.not_an_approver"
+	CodeApproverRoutesOnly     = "registry.approver_routes_only"
+	CodeNotWaiting             = "approval.not_waiting"
+	CodeBadDecision            = "approval.bad_decision"
 )
 
 // Codes is every reason code, for tests and reports.
@@ -45,7 +51,8 @@ var Codes = []string{
 	CodeTestControlsNotAllowed, CodeUnknownAgent, CodeUnknownRoute, CodeAmbiguousJSON,
 	CodeNotSingleRequest, CodeMCPMethod, CodeScopeUnavailable, CodeNoToken, CodeInvalidToken,
 	CodeOpNotInScope, CodeDelegationFailed, CodeUnknownTool, CodeUnknownArgument, CodeUnpinnedDestination,
-	CodeToolNotOffered,
+	CodeToolNotOffered, CodeDeniedBefore, CodeHoldLimit, CodeNotAnApprover, CodeApproverRoutesOnly,
+	CodeNotWaiting, CodeBadDecision,
 }
 
 // AllCodes is every code a denial can carry: garrison's, and those of

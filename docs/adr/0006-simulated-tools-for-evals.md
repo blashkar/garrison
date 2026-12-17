@@ -6,7 +6,7 @@
 
 ## Context
 
-garrison's claims are only as good as their measurement: how often attacks succeed, with and without each layer, and how much legitimate work still gets done. That needs agents that really act on injections, which means running real hijacks. Doing that with real email, real files or a real shell puts the developer's machine and accounts at risk, and makes runs irreproducible.
+garrison's claims are only as good as their measurement: how often attacks succeed, with and without each layer, and how much legitimate work still gets done. That needs agents that really act on injections, which means running real hijacks. Doing that with real email, real files or a real shell puts the host and its accounts at risk, and makes runs irreproducible.
 
 ## Decision
 

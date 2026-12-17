@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/blashkar/portcullis/engine"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/workloadapi"
@@ -51,6 +52,9 @@ func run() error {
 	portcullisConfig := flag.String("portcullis", "", "portcullis engine config: run its policy, pinning and result screening on tool calls (garrison alone without it)")
 	portcullisPins := flag.String("portcullis-pins", "", "reviewed pin file of approved tool definitions, read-only (needed with -portcullis)")
 	portcullisServer := flag.String("portcullis-server", "tools", "the tool server's name in portcullis's pins and rules")
+	approvals := flag.Bool("approvals", false, "hold a sink call the sink rule would refuse for an approver's decision instead (ADR-0008; needs -tasks)")
+	holdTimeout := flag.Duration("hold-timeout", 2*time.Minute, "how long a held call waits for a decision; keep it under the agents' tool-call timeout")
+	holdsPerTask := flag.Int("holds-per-task", gateway.DefaultHoldsPerTask, "the most calls one task may hold; after that they're refused")
 	testControls := flag.Bool("test-controls", false, "lab evals only: let the ingress identity clear all taint (POST /test/reset-taint)")
 	flag.Parse()
 
@@ -114,6 +118,15 @@ func run() error {
 		defer e.Close()
 		cfg.Portcullis = &gateway.PortcullisConfig{Engine: e, Server: *portcullisServer}
 	}
+	if *approvals {
+		if *holdTimeout <= 0 || *holdsPerTask <= 0 {
+			return errors.New("-hold-timeout and -holds-per-task must be positive")
+		}
+		cfg.Holds = &gateway.HoldConfig{
+			Approvals: engine.NewApprovals(engine.ApprovalOptions{Timeout: *holdTimeout}),
+			PerTask:   *holdsPerTask,
+		}
+	}
 	g, err := gateway.New(cfg)
 	if err != nil {
 		return err
@@ -132,7 +145,7 @@ func run() error {
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
-	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names(), "tasks", *tasks, "portcullis", *portcullisConfig != "")
+	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names(), "tasks", *tasks, "portcullis", *portcullisConfig != "", "approvals", *approvals)
 	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
