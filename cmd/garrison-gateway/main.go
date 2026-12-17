@@ -105,19 +105,6 @@ func run() error {
 			return err
 		}
 	}
-	var gw atomic.Pointer[gateway.Gateway]
-	if *portcullisConfig != "" {
-		e, err := gateway.OpenPortcullis(*portcullisConfig, *portcullisPins, slog.Default(), func() {
-			if g := gw.Load(); g != nil {
-				g.PinsChanged()
-			}
-		})
-		if err != nil {
-			return err
-		}
-		defer e.Close()
-		cfg.Portcullis = &gateway.PortcullisConfig{Engine: e, Server: *portcullisServer}
-	}
 	if *approvals {
 		if *holdTimeout <= 0 || *holdsPerTask <= 0 {
 			return errors.New("-hold-timeout and -holds-per-task must be positive")
@@ -126,6 +113,23 @@ func run() error {
 			Approvals: engine.NewApprovals(engine.ApprovalOptions{Timeout: *holdTimeout}),
 			PerTask:   *holdsPerTask,
 		}
+	}
+	var gw atomic.Pointer[gateway.Gateway]
+	if *portcullisConfig != "" {
+		var broker *engine.Approvals
+		if cfg.Holds != nil {
+			broker = cfg.Holds.Approvals // one queue for every held call
+		}
+		e, err := gateway.OpenPortcullis(*portcullisConfig, *portcullisPins, slog.Default(), func() {
+			if g := gw.Load(); g != nil {
+				g.PinsChanged()
+			}
+		}, broker)
+		if err != nil {
+			return err
+		}
+		defer e.Close()
+		cfg.Portcullis = &gateway.PortcullisConfig{Engine: e, Server: *portcullisServer, Approvals: broker}
 	}
 	g, err := gateway.New(cfg)
 	if err != nil {

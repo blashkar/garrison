@@ -146,6 +146,13 @@ func (h *holds) setDecider(callID string, a *registry.Approver) {
 	h.deciders[callID] = a
 }
 
+// deciderOf returns who is deciding a held call, without forgetting it.
+func (h *holds) deciderOf(callID string) *registry.Approver {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.deciders[callID]
+}
+
 // takeDecider returns and forgets who decided a held call; nil if nobody did.
 func (h *holds) takeDecider(callID string) *registry.Approver {
 	h.mu.Lock()
@@ -184,6 +191,9 @@ func (g *Gateway) holdCall(ctx context.Context, w http.ResponseWriter, caller *r
 		writeRPCError(w, msg.ID, told+". Don't retry this action; carry on with the user's original request.")
 		return false
 	}
+	if g.cfg.Portcullis != nil {
+		return true // the engine holds it (checkCall)
+	}
 	params, _ := env["params"].(map[string]any)
 	if params == nil {
 		return deny(CodeNotSingleRequest, "not a single JSON-RPC request", "not a single JSON-RPC request")
@@ -206,10 +216,11 @@ func (g *Gateway) holdCall(ctx context.Context, w http.ResponseWriter, caller *r
 		Caller: rec.Caller, Task: tc.task, Taint: "tainted", TaintSource: tc.taintSource,
 		DestPinned: tc.destPinned, Hold: tc.hold.reason, CallID: rec.ID,
 	})
-	rec.Approval = &audit.Approval{Outcome: outcome.String(), WaitedMs: time.Since(start).Milliseconds()}
-	if a := g.holds.takeDecider(rec.ID); a != nil && (outcome == engine.Approved || outcome == engine.Denied) {
-		rec.Approval.By, rec.Approval.ByID = a.Name, a.ID.String()
+	by := ""
+	if a := g.holds.deciderOf(rec.ID); a != nil {
+		by = a.Name
 	}
+	g.recordApproval(rec, outcome, by, time.Since(start))
 	if outcome != engine.Approved {
 		if outcome == engine.Denied {
 			g.holds.deny(tc.task, tc.hold.keys)
@@ -220,11 +231,39 @@ func (g *Gateway) holdCall(ctx context.Context, w http.ResponseWriter, caller *r
 		}
 		return deny(string(approvalCodes[outcome]), told, told)
 	}
-	// Released. A hold can outlast the token: check it again, now.
+	return g.recheckToken(w, caller, msg, tc, st)
+}
+
+// holdRule is the rule the engine names when it holds a call because the
+// host asked it to (Call.Hold).
+const holdRule = "hold"
+
+// maxHoldReason is the longest reason the engine takes for a hold.
+const maxHoldReason = 128
+
+// recordApproval records how a call that waited for a person ended, and who
+// decided: by registry name, and the SPIFFE ID garrison noted for it.
+func (g *Gateway) recordApproval(rec *audit.Record, outcome engine.ApprovalOutcome, by string, waited time.Duration) {
+	rec.Approval = &audit.Approval{Outcome: outcome.String(), WaitedMs: waited.Milliseconds()}
+	a := g.holds.takeDecider(rec.ID)
+	if outcome != engine.Approved && outcome != engine.Denied {
+		return // nobody decided
+	}
+	rec.Approval.By = by
+	if a != nil && a.Name == by {
+		rec.Approval.ByID = a.ID.String()
+	}
+}
+
+// recheckToken checks a released call's token again: a hold can outlast
+// it. It reports whether the call may go ahead, having answered if not.
+func (g *Gateway) recheckToken(w http.ResponseWriter, caller *registry.Agent, msg *jsonRPC, tc *toolContext, st *recordState) bool {
 	tasks := g.cfg.Tasks
 	root := tasks.Root.Public().(ed25519.PublicKey)
 	if _, err := tasktoken.Authorize(root, tc.token, caller.ID.String(), msg.Params.Name, tasks.now()); err != nil {
-		return deny(CodeInvalidToken, "task token at release: "+err.Error(), invalidToken)
+		st.r.Decision, st.r.Code, st.r.Reason = "deny", CodeInvalidToken, "task token at release: "+err.Error()
+		writeRPCError(w, msg.ID, invalidToken+". Don't retry this action; carry on with the user's original request.")
+		return false
 	}
 	return true
 }

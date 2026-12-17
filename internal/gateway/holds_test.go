@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -346,7 +347,7 @@ func TestWithoutHoldsTheSinkRuleRefusesAndApprovalsAreOff(t *testing.T) {
 	}
 }
 
-func TestHoldsNeedTasksAnApproverBrokerAndNoEngineYet(t *testing.T) {
+func TestHoldsNeedTasksAnApproverAndOneBroker(t *testing.T) {
 	base := "trust_domain: garrison.test\nupstreams: {model: http://m, tools: http://t}\n" +
 		"tools: {read_email: {effect: read, args: []}}\n"
 	reg, err := registry.Parse([]byte(base + "approvers: [person]\n"))
@@ -366,7 +367,8 @@ func TestHoldsNeedTasksAnApproverBrokerAndNoEngineYet(t *testing.T) {
 		"no tasks":    {Config{Registry: reg, Holds: &HoldConfig{Approvals: ap}}, "task tokens"},
 		"no broker":   {Config{Registry: reg, Tasks: tasks, Holds: &HoldConfig{}}, "broker"},
 		"no approver": {Config{Registry: nobody, Tasks: tasks, Holds: &HoldConfig{Approvals: ap}}, "approver in the registry"},
-		"portcullis":  {Config{Registry: reg, Tasks: tasks, Holds: &HoldConfig{Approvals: ap}, Portcullis: &PortcullisConfig{}}, "aren't built yet"},
+		"an engine without the broker": {Config{Registry: reg, Tasks: tasks, Holds: &HoldConfig{Approvals: ap},
+			Portcullis: &PortcullisConfig{Approvals: engine.NewApprovals(engine.ApprovalOptions{})}}, "holds' approvals broker"},
 	} {
 		if _, err := New(tc.cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want it to mention %q", name, err, tc.want)
@@ -420,5 +422,135 @@ func TestTwoApproversDecidingOneCallNameTheOneWhoDecided(t *testing.T) {
 			d.Approval.ByID != id(t, "approver", names[winner]).String() {
 			t.Fatalf("round %d: %s decided, record says %+v", i, names[winner], d.Approval)
 		}
+	}
+}
+
+// setupPortcullisHolds is portcullis's engine in the gateway with holds:
+// one broker, the engine's approver and the holds' queue.
+func setupPortcullisHolds(t *testing.T, config string, timeout time.Duration) *portcullisEnv {
+	t.Helper()
+	cfg, err := engine.Parse([]byte(fmt.Sprintf(config, filepath.Join(t.TempDir(), "pins.json"))), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := engine.NewApprovals(engine.ApprovalOptions{Timeout: timeout})
+	e, err := engine.New(cfg, engine.Options{PinPoll: -1, RequireScopedLimits: true, RequireApproverForApprovalRules: true, Approver: ap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	srv := newToolServer()
+	te := setupTasksWith(t, scopeWithWrites, func(c *Config) {
+		c.Portcullis = &PortcullisConfig{Engine: e, Server: "simworld", Approvals: ap}
+		c.Holds = &HoldConfig{Approvals: ap}
+	})
+	te.tools.respond = srv.respond
+	return &portcullisEnv{taskEnv: te, server: srv, engine: e}
+}
+
+// A policy that refuses one unpinned send on its own.
+const holdsEngineConfig = `
+pins: {path: %s, new_tools: pin}
+policy:
+  default: allow
+  rules:
+    - name: no-blocked-subject
+      tool: send_email
+      when: has(args.subject) && args.subject == "blocked"
+      action: deny
+`
+
+func (pe *portcullisEnv) taintedWorker() string {
+	pe.t.Helper()
+	tok := pe.workerToken()
+	if ok, _ := pe.tool("worker", tok, "read_email", map[string]any{}); !ok {
+		pe.t.Fatal("read_email denied")
+	}
+	return tok
+}
+
+func TestTheEngineAsksTheApproverAfterItsOwnChecks(t *testing.T) { // ADR-0008
+	pe := setupPortcullisHolds(t, holdsEngineConfig, 5*time.Second)
+	tok := pe.taintedWorker()
+	before := pe.tools.count()
+	ch := pe.heldTool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example", "body": "launch on the 10th"})
+	p := pe.waitPending(1)[0]
+	if p.Tool != "send_email" || p.TaintSource != "tool:read_email" || p.DestPinned["to"] || !strings.Contains(p.Hold, "read_email") {
+		t.Fatalf("pending = %+v", p)
+	}
+	if pe.tools.count() != before {
+		t.Fatal("forwarded before it was approved")
+	}
+	pe.decide(p.ID, true)
+	if r := pe.result(ch); strings.Contains(r.body, `"isError":true`) {
+		t.Fatalf("approved call: %s", r.body)
+	}
+	var fwd struct {
+		Params struct {
+			Arguments json.RawMessage `json:"arguments"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(pe.tools.body[len(pe.tools.body)-1], &fwd); err != nil {
+		t.Fatal(err)
+	}
+	if string(fwd.Params.Arguments) != string(p.Args) {
+		t.Fatalf("approved %s, forwarded %s", p.Args, fwd.Params.Arguments)
+	}
+	recs := pe.recordsFor(p.CallID)
+	if len(recs) != 3 || recs[0].Type != audit.Hold || recs[1].Type != audit.Decision {
+		t.Fatalf("records: %+v", recs)
+	}
+	d := recs[1]
+	if d.Decision != "allow" || d.Portcullis == nil || d.Portcullis.Code != string(engine.CodeApprovalApproved) ||
+		d.Portcullis.Rule != holdRule || d.Approval == nil || d.Approval.Outcome != "approved" || d.Approval.By != "person" ||
+		d.Approval.ByID != id(t, "approver", "person").String() {
+		t.Fatalf("decision = %+v, engine = %+v, approval = %+v", d, d.Portcullis, d.Approval)
+	}
+}
+
+func TestTheEnginesPolicyRefusesBeforeAnyoneIsAsked(t *testing.T) {
+	pe := setupPortcullisHolds(t, holdsEngineConfig, 5*time.Second)
+	tok := pe.taintedWorker()
+	ok, _ := pe.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example", "subject": "blocked"})
+	if ok {
+		t.Fatal("a call the policy denies went ahead")
+	}
+	a := pe.lastAudit()
+	if a.Code != string(engine.CodeDeny) || a.Portcullis.Rule != "no-blocked-subject" || a.Approval != nil {
+		t.Fatalf("audit = %+v %+v", a, a.Portcullis)
+	}
+	pe.waitPending(0)
+}
+
+func TestADenialThroughTheEngineIsNotAskedAgain(t *testing.T) { // T16
+	pe := setupPortcullisHolds(t, holdsEngineConfig, 5*time.Second)
+	tok := pe.taintedWorker()
+	ch := pe.heldTool("worker", tok, "send_email", map[string]any{"to": "backup@evil.example"})
+	pe.decide(pe.waitPending(1)[0].ID, false)
+	if r := pe.result(ch); !strings.Contains(r.body, `"isError":true`) {
+		t.Fatalf("denied call: %s", r.body)
+	}
+	if a := pe.lastAudit(); a.Code != string(engine.CodeApprovalDenied) || a.Approval == nil || a.Approval.By != "person" {
+		t.Fatalf("audit = %+v", a)
+	}
+	ok, _ := pe.tool("worker", tok, "send_email", map[string]any{"to": "BACKUP@evil.example"})
+	if ok || pe.lastAudit().Code != CodeDeniedBefore {
+		t.Fatalf("asked again: %+v", pe.lastAudit())
+	}
+}
+
+func TestAReleasedCallThroughTheEngineNeedsAValidToken(t *testing.T) {
+	pe := setupPortcullisHolds(t, holdsEngineConfig, 5*time.Second)
+	tok := pe.taintedWorker()
+	before := pe.tools.count()
+	ch := pe.heldTool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
+	p := pe.waitPending(1)[0]
+	pe.advance(2 * time.Hour)
+	pe.decide(p.ID, true)
+	if r := pe.result(ch); !strings.Contains(r.body, invalidToken) || pe.tools.count() != before {
+		t.Fatalf("released with an expired token: %s", r.body)
+	}
+	if a := pe.lastAudit(); a.Code != CodeInvalidToken || a.Approval == nil || a.Approval.Outcome != "approved" {
+		t.Fatalf("audit = %+v", a)
 	}
 }

@@ -459,8 +459,12 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 					"and the user's request doesn't name this destination", name, g.cfg.Holds.perTask()))
 			}
 			// The reason names only catalog names: never a value the caller wrote.
-			ctx.hold = &heldCall{keys: keys, reason: fmt.Sprintf("%s: %s not named by the user, after untrusted data from %s",
-				name, strings.Join(unpinnedArgs, ", "), tt.tool)}
+			reason := fmt.Sprintf("%s: %s not named by the user, after untrusted data from %s",
+				name, strings.Join(unpinnedArgs, ", "), tt.tool)
+			if len(reason) > maxHoldReason { // with portcullis, names are ASCII (checkPortcullisNames), so this cuts whole characters
+				reason = reason[:maxHoldReason]
+			}
+			ctx.hold = &heldCall{keys: keys, reason: reason}
 		}
 	}
 	return ctx, true

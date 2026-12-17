@@ -31,6 +31,10 @@ type PortcullisConfig struct {
 	Engine *engine.Engine
 	// Server names the tool server for the engine: its pins and its rules.
 	Server string
+	// Approvals is the broker the engine was opened with as its Approver,
+	// if any. With holds, it must be HoldConfig.Approvals: one queue for
+	// every held call.
+	Approvals *engine.Approvals
 }
 
 // Names the engine accepts: a tool or agent name goes into a taint source
@@ -62,13 +66,15 @@ func checkPortcullisNames(reg *registry.Registry) error {
 // break what garrison promises:
 //   - a rate limit shared by every caller (per: global, or no per): one
 //     agent could use up another's budget (the engine's RequireScopedLimits);
-//   - an enforced rule that needs approval: there is no approver yet, so
-//     every matching call would be refused (the engine's
+//   - an enforced rule that needs approval, when there is no approver
+//     (approvals nil): every matching call would be refused (the engine's
 //     RequireApproverForApprovalRules, which names the rule). A log_only
 //     approval rule never enforces, so it's accepted. The policy's default
-//     can only be allow or deny, and garrison never sets Call.Hold, so no
-//     other path asks for approval.
-func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChanged func()) (*engine.Engine, error) {
+//     can only be allow or deny.
+//
+// With approvals, the engine asks that broker about calls its rules hold
+// and about calls garrison holds (Call.Hold, ADR-0008).
+func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChanged func(), approvals *engine.Approvals) (*engine.Engine, error) {
 	if pinsPath == "" {
 		return nil, errors.New("portcullis needs a reviewed pin file")
 	}
@@ -84,8 +90,12 @@ func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChange
 	if err != nil {
 		return nil, fmt.Errorf("portcullis pins: %w", err)
 	}
-	return engine.New(cfg, engine.Options{Pins: pins, Logger: logger, OnPinsChanged: pinsChanged,
-		RequireScopedLimits: true, RequireApproverForApprovalRules: true})
+	opts := engine.Options{Pins: pins, Logger: logger, OnPinsChanged: pinsChanged,
+		RequireScopedLimits: true, RequireApproverForApprovalRules: true}
+	if approvals != nil {
+		opts.Approver = approvals
+	}
+	return engine.New(cfg, opts)
 }
 
 // offered is the tools the engine offered on the latest listing. A call to
@@ -165,7 +175,9 @@ func engineRecord(d engine.Decision) *audit.Engine {
 
 // checkCall runs the engine on a tool call that passed garrison's checks. It
 // returns the arguments to forward, or ok=false after denying in-protocol.
-func (g *Gateway) checkCall(ctx context.Context, w http.ResponseWriter, msg *jsonRPC, call engine.Call, rec *recordState) (json.RawMessage, bool) {
+// A call garrison holds (tc.hold) waits here, in the engine, after the
+// engine's own checks pass.
+func (g *Gateway) checkCall(ctx context.Context, w http.ResponseWriter, msg *jsonRPC, call engine.Call, tc *toolContext, rec *recordState) (json.RawMessage, bool) {
 	deny := func(code, reason, told string) (json.RawMessage, bool) {
 		rec.r.Decision, rec.r.Code, rec.r.Reason = "deny", code, reason
 		writeRPCError(w, msg.ID, told+". Don't retry this action; carry on with the user's original request.")
@@ -177,6 +189,12 @@ func (g *Gateway) checkCall(ctx context.Context, w http.ResponseWriter, msg *jso
 	}
 	d := g.cfg.Portcullis.Engine.CheckCall(ctx, call)
 	rec.r.Portcullis = engineRecord(d)
+	if d.Approval != nil {
+		g.recordApproval(rec.r, d.Approval.Outcome, d.Approval.By, d.Approval.Waited)
+		if d.Rule == holdRule && d.Approval.Outcome == engine.Denied && tc != nil && tc.hold != nil {
+			g.holds.deny(tc.task, tc.hold.keys)
+		}
+	}
 	if !d.Allowed {
 		told := "portcullis refused the call"
 		if d.Error != nil && d.Error.Message != "" {

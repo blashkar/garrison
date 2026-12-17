@@ -92,8 +92,8 @@ func New(cfg Config) (*Gateway, error) {
 		if !cfg.Registry.HasApprovers() {
 			return nil, errors.New("holds need an approver in the registry: nobody could decide a held call")
 		}
-		if cfg.Portcullis != nil {
-			return nil, errors.New("holds with portcullis's engine aren't built yet; run one or the other")
+		if cfg.Portcullis != nil && cfg.Portcullis.Approvals != h.Approvals {
+			return nil, errors.New("with holds, portcullis's engine must be opened with the holds' approvals broker as its approver")
 		}
 	}
 	if p := cfg.Portcullis; p != nil {
@@ -456,8 +456,20 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	pc := &pendingCall{id: msg.ID, method: msg.Method, st: st}
 	if g.cfg.Portcullis != nil && msg.Method == "tools/call" {
 		call := g.engineCall(rec.Caller, msg, tc, rec.ID)
-		args, ok := g.checkCall(r.Context(), w, msg, call, st)
+		if tc != nil && tc.hold != nil {
+			// The engine asks the approver after its own checks pass. The
+			// hold is recorded before (I9); if the engine refuses the call
+			// first, the decision after it says so.
+			call.Hold = tc.hold.reason
+			if !st.beforeHold() {
+				return
+			}
+		}
+		args, ok := g.checkCall(r.Context(), w, msg, call, tc, st)
 		if !ok {
+			return
+		}
+		if tc != nil && tc.hold != nil && !g.recheckToken(w, agent, msg, tc, st) {
 			return
 		}
 		// What's forwarded is exactly what the engine checked.

@@ -2,7 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-12-16
-- **Implementation note:** holds are built for garrison alone: the approver role, the `/approvals` routes, the limits, the release check and the hold record. Not yet: holds with portcullis's engine (the gateway refuses both at startup until then), provenance, and the lab's scripted approvers.
+- **Implementation note:** holds are built, for garrison alone and with portcullis's engine: the approver role, the `/approvals` routes, the limits, the release check and the hold record. Not yet: provenance, and the lab's scripted approvers.
 
 ## Context
 
