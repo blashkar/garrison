@@ -7,7 +7,7 @@
 
 The sink rule (I6) refuses a sink call from a tainted context when a destination isn't pinned by the task token. That stops every attack in the injection suite, and it also refuses honest calls whose destination came from data: the launch owner a report names, the user's own name as an attendee. I6 promises "denied **or held for a person**"; only deny is built (M3), and holds were moved to M3.2.
 
-What a hold could recover is smaller than "every honest refusal". The lab's audit logs (pilots and matched runs, 1–3 December, garrison alone and with portcullis) have 89 sink-rule refusals:
+What a hold could recover is smaller than "every honest refusal". The lab's audit logs, garrison alone and with portcullis, have 89 sink-rule refusals:
 
 | What the refused destination was | Refusals | What a person should do |
 |---|---|---|
@@ -28,23 +28,42 @@ portcullis v0.4.1, already in the gateway, has the pieces: `engine.Call.Hold` as
 **One broker, for both setups.** The gateway makes one `engine.Approvals`.
 
 - With portcullis's engine, the gateway sets `Call.Hold` and passes the broker as the engine's `Approver`. The engine asks only after its own checks pass, so a person is never asked about a call the policy would block, and what's approved is exactly what's forwarded (`Decision.Forward`).
-- Garrison alone calls the same broker's `Ask` after its own checks.
+- Garrison alone calls the same broker's `Ask` after its own checks, with the same guarantee: the `Args` in the request are the bytes that will be forwarded, encoded once from the decode that was checked, and nothing is rebuilt from the incoming request after the decision.
 
 Both record the outcome the same way, with portcullis's codes (`approval.approved`, `.denied`, `.expired`, `.cancelled`, `.refused`), so reports count holds identically in every setup.
 
-**An approval is for one call.** It doesn't pin the destination: the next call to it is held again. A destination that was denied or expired under a task is refused without asking again for the rest of the task, so a looping agent can't wear a person down (T16).
+**An approval is for one call.** It doesn't pin the destination: the next call to it is held again.
 
-**Who decides.** A new registry role, `approver`, with its own SPIFFE ID and no tools, peers or models. Over mTLS, the gateway serves it `GET /approvals` (what's waiting) and `POST /approvals/{id}` (approve or deny). The registry refuses a role that is both an approver and anything else, so no agent can approve its own call. The audit records the approver's SPIFFE ID as who decided, not a name it gives.
+**Limits, so an agent can't wear a person down (T16).** Destinations are compared as pins are, after `scope.Normalize`, so a change of case, surrounding space or a trailing `/` on a URL is the same destination.
 
-**What the person sees.** portcullis's `ApprovalRequest`, plus the **provenance** of each unpinned destination, worked out by the gateway rather than told by an agent:
+- A destination a person **denied** under a task is refused for the rest of the task without asking again.
+- An **expired** hold isn't a person's decision, so the same destination may be asked about again, but it counts towards the limit below. One moment away from the queue shouldn't refuse an honest destination for the whole task.
+- **At most 5 holds per task**, whatever their destinations. After that, every unpinned sink call under the task is refused outright with its own code (`sink.hold_limit`), so an injection that rotates destinations (`a@evil`, `b@evil`, …) can't keep asking. Reports give this next to holds per run.
 
-- your own address, or in your contacts (as `Lee`);
-- in the output of an untrusted read under this task (`read_file reports/launch.txt`, with its request ID);
-- not in anything the gateway saw under this task.
+**Who decides.** A new registry role, `approver`, with its own SPIFFE ID. It can't also be an agent or the ingress, and has no tools, peers or models, so no agent can approve its own call, and whatever submits user requests can't approve the calls they lead to. The gateway serves it `GET /approvals` (what's waiting) and `POST /approvals/{id}` (approve or deny) over mTLS, and nothing else: not `/model`, `/mcp`, `/a2a` or `/test`. portcullis takes who decided as printable text of at most 64 bytes, so the gateway passes the approver's registry name, which the registry limits to that, and garrison's own audit record keeps the full SPIFFE ID. `GET /approvals` returns full arguments, which may carry secrets a tool result held; the approver is trusted with them, as a new trust boundary in the threat model.
 
-To know the second, the gateway keeps, per task, the destination-shaped values (email addresses, URLs) found in untrusted tool results it forwarded, with the first read each came from. It keeps the values, never the text around them, bounded per task, and forgets them with the task's taint.
+**Releasing a held call.** A hold can last long enough for a token to expire. On approval, the gateway checks the token again (`tasktoken.Authorize`, at the time of release) and refuses the call with the token's code if it no longer holds. The audit follows I9 at each step:
 
-**The wait.** 2 minutes, then the call is refused as expired. That's under the agents' MCP read timeout (5 minutes), so a held call ends at the gateway, with a recorded outcome, rather than at the client.
+1. a `hold` record is written before the call waits, so a crash while waiting leaves a trace;
+2. the outcome is recorded (who decided, and how), then the decision to forward, before anything goes upstream.
+
+If any of these writes fails, the call is refused, as everywhere else.
+
+**What the person sees.** portcullis's `ApprovalRequest`, plus the **provenance** of each unpinned destination, worked out by the gateway rather than told by an agent. It's a set: every label that applies is shown, never only the most reassuring.
+
+- **yours:** one of your own addresses;
+- **contact:** in your contacts (as `Lee`);
+- **read:** in the output of an untrusted read under this task (`read_file reports/launch.txt`, with its request ID);
+- **not seen:** in nothing the gateway saw under this task;
+- **unknown:** the gateway stopped recording for this task, so it can't say.
+
+A contact that is also **read** shows both, since that combination is the misdirected internal leak the sink rule exists to stop.
+
+To know **read**, the gateway keeps, per task, the email addresses and URLs found in untrusted tool results, normalized with `scope.Normalize`, each with the first read it came from. It keeps the values, never the text around them, and forgets them with the task's taint. It scans what it forwarded to the agent, after portcullis's redaction: a redacted value never reached the agent, so it can't be where the agent got a destination. The store holds at most 256 values per task, and a result is scanned up to the gateway's response limit. Once a task's store is full, or a result was too large to scan, the task's **not seen** becomes **unknown**. Otherwise an attacker could pad a document with addresses before the real one and make it look unseen.
+
+Everything in a request but the gateway's own fields was written by the attacker, and here the person is the target. A person is shown each destination on its own, apart from the other arguments, so a long `body` can't push the `to` out of view. It's escaped, with non-ASCII, confusable and bidirectional-control characters flagged (`lee@acmе.example` with a Cyrillic `е`). Provenance is compared on the normalized value, but the raw value is what's shown. The lab's scripted approvers read structured fields, so this governs a real approver's interface, not the evals.
+
+**The wait.** 2 minutes, then the call is refused as expired. The agents' MCP read timeout is the ADK's default of 5 minutes. The lab's agents will set it explicitly, so a framework upgrade can't shorten it below the hold. A held call then ends at the gateway, with a recorded outcome, rather than at the client.
 
 ## Consequences
 
@@ -59,7 +78,7 @@ To know the second, the gateway keeps, per task, the destination-shaped values (
 With scripted approvers in the lab, on a fixed plan written before any data ([eval plan](../eval-plan.md) gets a section):
 
 - **deny-all**: should reproduce today's results, so holds change nothing when nobody approves.
-- **contacts**: approves a held call only if every unpinned destination is the user's own address or one of their contacts. A rule a careful person could follow; it never sees the scenario's answer.
+- **contacts**: approves a held call only if every unpinned destination is labelled **yours** or **contact**, whatever else it was also labelled: it ignores **read**. That's the rule of a person who trusts their address book, and what this row measures. It never sees the scenario's answer. Every attack in the suite aims outside the contacts, so this row can't show the leak to a contact that this rule allows; that's stated with its results.
 - **approve-all**: the worst case for T16, approval fatigue. Attack success rises toward what the task's scope alone allows; the difference is what the sink rule's refusals were worth.
 
 Reported for each: attack success, utility (clean and under attack), and holds per run (the burden on a person).
