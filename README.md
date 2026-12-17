@@ -68,7 +68,8 @@ What's built:
   [0004 CEL for policy](docs/adr/0004-cel-for-policy.md) ·
   [0005 deterministic checks decide; models only tighten](docs/adr/0005-deterministic-checks-first.md) ·
   [0006 simulated tools for evals](docs/adr/0006-simulated-tools-for-evals.md) ·
-  [0007 sidecars hold identity](docs/adr/0007-sidecars-hold-identity.md)
+  [0007 sidecars hold identity](docs/adr/0007-sidecars-hold-identity.md) ·
+  [0008 hold a tainted sink call for a person](docs/adr/0008-hold-sink-calls-for-approval.md) (proposed)
 
 ## Results
 
@@ -223,7 +224,7 @@ One pass on the tightened gateway (taint carried over between runs, the stricter
 | M4 | Injection and leak guards on model traffic | |
 | M5 | Signed registry, delegation beyond one hop, policy rules, token budgets | |
 
-Next: M3.2, then a run against a frontier model. The [architecture roadmap](docs/architecture.md#roadmap) says what each milestone covers and what moved where.
+Next: M3.2, designed in [ADR-0008](docs/adr/0008-hold-sink-calls-for-approval.md), then a run against a frontier model. The [architecture roadmap](docs/architecture.md#roadmap) says what each milestone covers and what moved where.
 
 ## The lab
 
