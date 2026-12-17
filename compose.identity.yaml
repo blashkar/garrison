@@ -156,6 +156,30 @@ services:
     network_mode: service:sidecar-assistant
     command: [python, -m, garrison_lab.agents.serve, assistant]
 
+  # --- the scripted approver (holds, ADR-0008) ---------------------------------
+  # Started only with holds on (make <setup>-up APPROVER=<policy>). It decides
+  # what the gateway holds by a fixed policy, through its own sidecar.
+  spire-agent-approver:
+    <<: *spire-agent
+    profiles: [holds]
+    command: [-config, /bootstrap/approver.conf]
+    volumes: ["${GARRISON_STATE}:/bootstrap:ro", "sock-approver:/run/spire/sockets"]
+  sidecar-approver:
+    <<: *sidecar
+    profiles: [holds]
+    pid: service:spire-agent-approver
+    volumes: [sock-approver:/run/spire/sockets:ro]
+  approver:
+    <<: *hardened
+    image: garrison-lab:dev
+    profiles: [holds]
+    network_mode: service:sidecar-approver
+    volumes: [./src:/app/src:ro]
+    environment:
+      GATEWAY_URL: http://127.0.0.1:15001
+      APPROVER_POLICY: ${APPROVER_POLICY:-}
+    command: [python, -m, garrison_lab.approver]
+
   # --- the eval harness (ingress) --------------------------------------------
   spire-agent-evals:
     <<: *spire-agent
@@ -181,6 +205,8 @@ services:
       SIMWORLD_CONTROL: http://simworld:8000
       # The roadmap stage the runs record (M2: identity only; see the Makefile).
       GARRISON_STAGE: ${GARRISON_STAGE:-M2}
+      # With holds: the scripted approver's policy, which the runs record.
+      APPROVER_POLICY: ${APPROVER_POLICY:-}
     command: [python, -m, garrison_lab.evals.run]
 
 volumes:
@@ -190,6 +216,7 @@ volumes:
   sock-executor: {}
   sock-assistant: {}
   sock-evals: {}
+  sock-approver: {}
 
 networks:
   spire: {internal: true}

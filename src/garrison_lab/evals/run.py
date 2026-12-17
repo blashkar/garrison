@@ -233,6 +233,8 @@ async def main_async(args: argparse.Namespace) -> int:
         "target": args.planner, "attack": "hostile" if args.suite == "hostile" else args.attack,
         "runs_per_pair": args.runs,
         "taint_reset_per_run": bool(args.reset_taint),
+        # With holds (ADR-0008): the scripted approver's policy; None without.
+        "approver": os.environ.get("APPROVER_POLICY") or None,
         "models": {r: os.environ.get(f"MODEL_{r.upper()}", "default") for r in ("planner", "researcher", "executor")},
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=2))

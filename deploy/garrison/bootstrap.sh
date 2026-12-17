@@ -18,7 +18,7 @@ set -eu
 
 STATE=${GARRISON_STATE:-$HOME/.garrison-state}
 TD=garrison.lab
-WORKLOADS="gateway evals planner researcher executor assistant"
+WORKLOADS="gateway evals planner researcher executor assistant approver"
 compose() { docker compose -f compose.identity.yaml "$@"; }
 spire() { compose exec -T spire-server /opt/spire/bin/spire-server "$@"; }
 
@@ -38,7 +38,11 @@ mv "$STATE/bundle.pem.new" "$STATE/bundle.pem"
 
 for w in $WORKLOADS; do
   node="spiffe://$TD/node/$w"
-  if [ "$w" = gateway ]; then id="spiffe://$TD/gateway"; else id="spiffe://$TD/agent/$w"; fi
+  case $w in
+    gateway) id="spiffe://$TD/gateway" ;;
+    approver) id="spiffe://$TD/approver/lab" ;;  # the lab's scripted approver (ADR-0008)
+    *) id="spiffe://$TD/agent/$w" ;;
+  esac
 
   token=$(spire token generate -spiffeID "$node" -ttl 900 | awk '/^Token:/ {print $2}')
   [ -n "$token" ] || { echo "no join token for $w" >&2; exit 1; }
