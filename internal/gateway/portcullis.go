@@ -67,14 +67,14 @@ func checkPortcullisNames(reg *registry.Registry) error {
 //   - a rate limit shared by every caller (per: global, or no per): one
 //     agent could use up another's budget (the engine's RequireScopedLimits);
 //   - an enforced rule that needs approval, when there is no approver
-//     (approvals nil): every matching call would be refused (the engine's
+//     (approver nil): every matching call would be refused (the engine's
 //     RequireApproverForApprovalRules, which names the rule). A log_only
 //     approval rule never enforces, so it's accepted. The policy's default
 //     can only be allow or deny.
 //
-// With approvals, the engine asks that broker about calls its rules hold
-// and about calls garrison holds (Call.Hold, ADR-0008).
-func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChanged func(), approvals *engine.Approvals) (*engine.Engine, error) {
+// With an approver (HoldApprover), the engine asks it about calls its rules
+// hold and about calls garrison holds (Call.Hold, ADR-0008).
+func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChanged func(), approver engine.Approver) (*engine.Engine, error) {
 	if pinsPath == "" {
 		return nil, errors.New("portcullis needs a reviewed pin file")
 	}
@@ -92,8 +92,8 @@ func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChange
 	}
 	opts := engine.Options{Pins: pins, Logger: logger, OnPinsChanged: pinsChanged,
 		RequireScopedLimits: true, RequireApproverForApprovalRules: true}
-	if approvals != nil {
-		opts.Approver = approvals
+	if approver != nil {
+		opts.Approver = approver
 	}
 	return engine.New(cfg, opts)
 }
@@ -177,11 +177,13 @@ func engineRecord(d engine.Decision) *audit.Engine {
 // returns the arguments to forward, or ok=false after denying in-protocol.
 // A call garrison holds (tc.hold) waits here, in the engine, after the
 // engine's own checks pass.
-func (g *Gateway) checkCall(ctx context.Context, w http.ResponseWriter, msg *jsonRPC, call engine.Call, tc *toolContext, rec *recordState) (json.RawMessage, bool) {
-	deny := func(code, reason, told string) (json.RawMessage, bool) {
+//
+// approved reports whether the call waited for a person and was approved.
+func (g *Gateway) checkCall(ctx context.Context, w http.ResponseWriter, msg *jsonRPC, call engine.Call, tc *toolContext, rec *recordState) (forward json.RawMessage, approved, ok bool) {
+	deny := func(code, reason, told string) (json.RawMessage, bool, bool) {
 		rec.r.Decision, rec.r.Code, rec.r.Reason = "deny", code, reason
 		writeRPCError(w, msg.ID, told+". Don't retry this action; carry on with the user's original request.")
-		return nil, false
+		return nil, false, false
 	}
 	if !g.offered.has(call.Tool) {
 		return deny(CodeToolNotOffered, call.Tool+" was not offered: its definition is held or was never checked",
@@ -202,7 +204,7 @@ func (g *Gateway) checkCall(ctx context.Context, w http.ResponseWriter, msg *jso
 		}
 		return deny(string(d.Code), d.Reason, told)
 	}
-	return d.Forward, true
+	return d.Forward, d.Approval != nil && d.Approval.Outcome == engine.Approved, true
 }
 
 // allowedContent refuses a tool result with content the engine doesn't

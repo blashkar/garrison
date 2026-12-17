@@ -117,14 +117,16 @@ func run() error {
 	var gw atomic.Pointer[gateway.Gateway]
 	if *portcullisConfig != "" {
 		var broker *engine.Approvals
+		var approver engine.Approver
 		if cfg.Holds != nil {
 			broker = cfg.Holds.Approvals // one queue for every held call
+			approver = gateway.HoldApprover(broker)
 		}
 		e, err := gateway.OpenPortcullis(*portcullisConfig, *portcullisPins, slog.Default(), func() {
 			if g := gw.Load(); g != nil {
 				g.PinsChanged()
 			}
-		}, broker)
+		}, approver)
 		if err != nil {
 			return err
 		}

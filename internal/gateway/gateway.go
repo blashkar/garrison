@@ -165,8 +165,9 @@ type recordState struct {
 	// the scope model, and reports whether it may go.
 	beforeScope func() bool
 	// beforeHold writes a hold record before a call waits for a person,
-	// and reports whether it may wait.
-	beforeHold func() bool
+	// with detail if given. If it fails, the call mustn't wait; the caller
+	// answers.
+	beforeHold func(detail string) error
 	// done is added to the completion record: what a forwarded request did.
 	done string
 	// engine is portcullis's decision on the response, for the completion.
@@ -237,15 +238,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return true
 	}
-	st.beforeHold = func() bool {
+	st.beforeHold = func(detail string) error {
+		if detail == "" {
+			detail = rec.Detail
+		}
 		r := audit.Record{ID: rec.ID, Type: audit.Hold, Time: time.Now().UTC(), Caller: rec.Caller,
-			Route: rec.Route, Target: rec.Target, Method: rec.Method, Task: rec.Task, Detail: rec.Detail}
+			Route: rec.Route, Target: rec.Target, Method: rec.Method, Task: rec.Task, Detail: detail}
 		if err := g.cfg.Audit.Write(r); err != nil {
 			slog.Error("audit write failed; not holding the call", "err", err)
-			http.Error(rw, "garrison: audit unavailable", http.StatusServiceUnavailable)
-			return false
+			return err
 		}
-		return true
+		return nil
 	}
 	defer func() {
 		if !st.committed {
@@ -457,19 +460,18 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	if g.cfg.Portcullis != nil && msg.Method == "tools/call" {
 		call := g.engineCall(rec.Caller, msg, tc, rec.ID)
 		if tc != nil && tc.hold != nil {
-			// The engine asks the approver after its own checks pass. The
-			// hold is recorded before (I9); if the engine refuses the call
-			// first, the decision after it says so.
+			// The engine asks the approver after its own checks pass.
 			call.Hold = tc.hold.reason
-			if !st.beforeHold() {
-				return
-			}
 		}
-		args, ok := g.checkCall(r.Context(), w, msg, call, tc, st)
+		// Whoever the engine asks (for garrison's hold or one of its own
+		// rules), the hold is recorded first (HoldApprover).
+		ctx := context.WithValue(r.Context(), holdRecordKey{}, st)
+		args, approved, ok := g.checkCall(ctx, w, msg, call, tc, st)
 		if !ok {
 			return
 		}
-		if tc != nil && tc.hold != nil && !g.recheckToken(w, agent, msg, tc, st) {
+		// A call that waited for a person can outlast its token.
+		if approved && tc != nil && !g.recheckToken(w, agent, msg, tc, st) {
 			return
 		}
 		// What's forwarded is exactly what the engine checked.

@@ -434,7 +434,7 @@ func setupPortcullisHolds(t *testing.T, config string, timeout time.Duration) *p
 		t.Fatal(err)
 	}
 	ap := engine.NewApprovals(engine.ApprovalOptions{Timeout: timeout})
-	e, err := engine.New(cfg, engine.Options{PinPoll: -1, RequireScopedLimits: true, RequireApproverForApprovalRules: true, Approver: ap})
+	e, err := engine.New(cfg, engine.Options{PinPoll: -1, RequireScopedLimits: true, RequireApproverForApprovalRules: true, Approver: HoldApprover(ap)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,4 +553,68 @@ func TestAReleasedCallThroughTheEngineNeedsAValidToken(t *testing.T) {
 	if a := pe.lastAudit(); a.Code != CodeInvalidToken || a.Approval == nil || a.Approval.Outcome != "approved" {
 		t.Fatalf("audit = %+v", a)
 	}
+}
+
+const ruleApprovalConfig = `
+pins: {path: %s, new_tools: pin}
+policy:
+  default: allow
+  rules:
+    - name: sends-need-approval
+      tool: send_email
+      action: require_approval
+`
+
+func TestAnEngineRuleApprovalIsHeldLikeAHold(t *testing.T) { // I9
+	pe := setupPortcullisHolds(t, ruleApprovalConfig, 5*time.Second)
+	tok := pe.workerToken() // clean task: garrison doesn't hold this call
+	before := pe.tools.count()
+	ch := pe.heldTool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"})
+	p := pe.waitPending(1)[0]
+	if p.Rule != "sends-need-approval" {
+		t.Fatalf("pending rule = %q", p.Rule)
+	}
+	pe.advance(2 * time.Hour)
+	pe.decide(p.ID, true)
+	pe.result(ch)
+	if pe.tools.count() != before {
+		t.Error("forwarded with an expired token after an engine-rule approval")
+	}
+	recs := pe.recordsFor(p.CallID)
+	if len(recs) < 2 || recs[0].Type != audit.Hold || !strings.Contains(recs[0].Detail, "sends-need-approval") {
+		t.Fatalf("records: %+v", recs)
+	}
+	if d := recs[1]; d.Code != CodeInvalidToken || d.Approval == nil || d.Approval.By != "person" ||
+		d.Approval.ByID != id(t, "approver", "person").String() {
+		t.Fatalf("decision = %+v %+v", d, d.Approval)
+	}
+}
+
+func TestACallTheEngineRefusesOutrightGetsNoHoldRecord(t *testing.T) {
+	pe := setupPortcullisHolds(t, holdsEngineConfig, 5*time.Second)
+	tok := pe.taintedWorker()
+	pe.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example", "subject": "blocked"})
+	a := pe.lastAudit()
+	for _, r := range pe.recordsFor(a.ID) {
+		if r.Type == audit.Hold {
+			t.Fatalf("a hold record for a call nobody was asked about: %+v", r)
+		}
+	}
+}
+
+func TestAnEngineHoldIsRefusedIfItCantBeRecorded(t *testing.T) { // I9
+	pe := setupPortcullisHolds(t, ruleApprovalConfig, 5*time.Second)
+	tok := pe.workerToken()
+	before := pe.tools.count()
+	pe.auditFail.Store(true)
+	start := time.Now()
+	pe.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"})
+	pe.auditFail.Store(false)
+	if pe.tools.count() != before {
+		t.Fatal("forwarded without a hold record")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("the call waited for a person with no hold record")
+	}
+	pe.waitPending(0)
 }
