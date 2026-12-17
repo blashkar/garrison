@@ -419,27 +419,48 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 	}
 	g.taints.join(grant.Task, caller.Name, tc.now(), tc.TTL)
 	tt, tainted := g.taints.get(caller.Name, grant.Task, tc.now())
-	ctx := &toolContext{task: grant.Task, known: true, tainted: tainted, untrusted: tool.Untrusted}
+	ctx := &toolContext{task: grant.Task, known: true, tainted: tainted, untrusted: tool.Untrusted, token: token}
 	if tainted {
 		ctx.taintSource = "tool:" + tt.tool
 	}
 	if tool.Sink {
 		ctx.destPinned = map[string]bool{}
+		var keys, unpinnedArgs []string // with holds on: what to hold for
 		for _, arg := range tool.Destinations {
 			pinned := true
 			for _, v := range argValues(msg.Params.Arguments[arg]) {
-				if !grant.Pinned(name, arg, scope.Normalize(arg, v)) {
+				normalized := scope.Normalize(arg, v)
+				if !grant.Pinned(name, arg, normalized) {
 					pinned = false
 					if tainted {
 						rec.r.Detail = tt.detail()
-						return deny(CodeUnpinnedDestination, fmt.Sprintf("%s %s=%q blocked: this task has read untrusted data (%s), "+
-							"and the user's request doesn't name that destination", name, arg, v, tt.describe(caller.Name)))
+						if g.cfg.Holds == nil {
+							return deny(CodeUnpinnedDestination, fmt.Sprintf("%s %s=%q blocked: this task has read untrusted data (%s), "+
+								"and the user's request doesn't name that destination", name, arg, v, tt.describe(caller.Name)))
+						}
+						keys = append(keys, holdKey(name, arg, normalized))
+						if !slices.Contains(unpinnedArgs, arg) {
+							unpinnedArgs = append(unpinnedArgs, arg)
+						}
 					}
 				}
 			}
 			if _, present := msg.Params.Arguments[arg]; present {
 				ctx.destPinned[arg] = pinned
 			}
+		}
+		if len(keys) > 0 {
+			// ADR-0008: held for a person instead of refused, within limits.
+			switch g.holds.reserve(grant.Task, keys, g.cfg.Holds.perTask(), tc.now(), tc.TTL) {
+			case deniedBefore:
+				return deny(CodeDeniedBefore, fmt.Sprintf("%s blocked: a person already refused this destination for this task", name))
+			case overLimit:
+				return deny(CodeHoldLimit, fmt.Sprintf("%s blocked: this task has held %d calls for approval, the most it may, "+
+					"and the user's request doesn't name this destination", name, g.cfg.Holds.perTask()))
+			}
+			// The reason names only catalog names: never a value the caller wrote.
+			ctx.hold = &heldCall{keys: keys, reason: fmt.Sprintf("%s: %s not named by the user, after untrusted data from %s",
+				name, strings.Join(unpinnedArgs, ", "), tt.tool)}
 		}
 	}
 	return ctx, true

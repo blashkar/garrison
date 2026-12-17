@@ -183,7 +183,7 @@ flowchart LR
         ss["SPIRE server"]
         sa --> ss
     end
-    gw -- "only route out" --> ollama["Ollama on the Mac"]
+    gw -- "only route out" --> ollama["Ollama on the host"]
 ```
 
 Docker Compose ([`compose.identity.yaml`](../compose.identity.yaml), with [`compose.garrison.yaml`](../compose.garrison.yaml) for task tokens and taint, and [`compose.portcullis.yaml`](../compose.portcullis.yaml) for portcullis's engine) inside the [lab VM](threat-model.md#lab-safety). Each agent is a pod of three containers: a SPIRE agent, a garrison sidecar that holds the agent's SVID, and the agent itself, which shares the sidecar's network namespace and listens on loopback only ([ADR-0007](adr/0007-sidecars-hold-identity.md)). Four networks:
@@ -193,7 +193,7 @@ Docker Compose ([`compose.identity.yaml`](../compose.identity.yaml), with [`comp
 | `agents` | sidecars, gateway | none (internal) |
 | `tools` | gateway, simworld | none (internal) |
 | `spire` | SPIRE server and agents | none (internal) |
-| `egress` | gateway only | to Ollama on the Mac |
+| `egress` | gateway only | to Ollama on the host |
 
 So no agent has a route to a model, a tool, another agent or the internet except through the gateway (I1), and the only credential that exists for the model is the gateway's (I3). [`deploy/garrison/probe.py`](../deploy/garrison/probe.py) attacks this from inside the researcher's own container (`make identity-check`).
 
@@ -210,7 +210,7 @@ So no agent has a route to a model, a tool, another agent or the internet except
 | Deterministic checks before models | Predictable, testable, not injectable | [ADR-0005](adr/0005-deterministic-checks-first.md) |
 | Simulated tools for evals | Honest measurement with nothing real to damage | [ADR-0006](adr/0006-simulated-tools-for-evals.md) |
 | Sidecars hold identity | The agent never holds a key; no framework needs to speak SPIFFE | [ADR-0007](adr/0007-sidecars-hold-identity.md) |
-| Holds on portcullis's approval flow (proposed) | One broker and one audit shape with or without portcullis; a person sees where a destination came from | [ADR-0008](adr/0008-hold-sink-calls-for-approval.md) |
+| Holds on portcullis's approval flow | One broker and one audit shape with or without portcullis; a person sees where a destination came from | [ADR-0008](adr/0008-hold-sink-calls-for-approval.md) |
 
 ## Roadmap
 
@@ -221,7 +221,7 @@ So no agent has a route to a model, a tool, another agent or the internet except
 | **M2** | Identity and the gateway | SPIRE issues SVIDs; agents reach only the gateway, by mTLS; the gateway holds the only model credential. I1–I3, I8 tested; I9 in part. (Moved: portcullis accepting caller identity → M3.1.) |
 | **M3** | Task tokens and taint | Scope model, Biscuit minting and one-hop attenuation, context taint, the sink rule. I4–I6 tested (I6 as deny); evals re-run. (Moved: holds and argument provenance → M3.2; budgets and CEL policy → M5.) |
 | **M3.1** | portcullis in the gateway | portcullis's engine, a Go package with each call's caller, task and taint (changes made in the portcullis project), runs inside the gateway on tool calls, results and listings; a reviewed, read-only pin file; a hostile-tools eval suite; evals reported for garrison alone and with portcullis. (Changed from portcullis as a separate proxy behind the gateway: one process, one parse, one audit log.) |
-| **M3.2** | Holds | A sink call from a tainted context with an unpinned destination is held for a person, on portcullis's approval flow, with argument provenance; measured with scripted approvers ([ADR-0008](adr/0008-hold-sink-calls-for-approval.md), proposed). |
+| **M3.2** | Holds | A sink call from a tainted context with an unpinned destination is held for a person, on portcullis's approval flow, with argument provenance; measured with scripted approvers ([ADR-0008](adr/0008-hold-sink-calls-for-approval.md)). |
 | **M4** | Model-traffic guards | Injection and leak classifiers on model traffic, egress redaction, Model Armor adapter. Evals re-run. |
 | **M5** | Registry, delegation and policy | Signed registry, agent card pinning, delegation beyond one hop, CEL policy beyond tool calls, token budgets. (Who-may-call-whom is already built.) Evals re-run. |
 

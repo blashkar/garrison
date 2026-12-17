@@ -6,7 +6,7 @@
 
 [portcullis](https://github.com/blashkar/portcullis) guards the gate between an agent and its tools. garrison governs everyone inside the walls: every agent gets a verifiable identity, every task carries a scoped grant that only narrows as work is delegated, and every agent-to-agent, agent-to-model and agent-to-tool call goes through a gateway that checks it. The gateway can also run portcullis's engine in the same process, so tool definitions are pinned and scanned and tool results screened, with each call's caller, task and taint ([with portcullis](#with-portcullis)).
 
-> **Status:** three layers are built and measured: agent identity; task tokens with taint tracking; and, as an option, portcullis's engine inside the gateway. Not built yet: holding a call for a person's approval, policy beyond tool calls, token budgets, injection guards on model traffic and a signed registry ([roadmap](#roadmap)); the [threat model](docs/threat-model.md) marks each promise and threat as built or planned. In a matched lab comparison (the same code, 150 attacked runs per row for each of three setups, passes in rotating order, never two at once, every run starting clean), prompt-injection attacks that reached their goal in 3–15% of runs against the undefended agents reached it in **0 of 600** behind garrison, alone or with portcullis: 7.2 percentage points fewer [95% CI 4.2–10.7]. The agents attempted the attacker's call about as often behind garrison alone as without it, 45 vs 43 of 600 runs, counted by the same rule (23 with portcullis; with its warnings, the agents made no `relay` attempts); the gateway refused every attempt. The cost: the user's task completed a little less often behind garrison, alone or with portcullis, under attack (81–92% vs 87–93%) and in clean runs (87–97% vs 90–100%), when the scope model left out a tool the task needed, or a destination came from the data the task had read. [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show). **[See one attack traced through the agents and refused](https://blashkar.github.io/garrison/attack-trace.html)**.
+> **Status:** three layers are built and measured: agent identity; task tokens with taint tracking; and, as an option, portcullis's engine inside the gateway. Built but not yet measured: holding a call for a person's approval, for garrison alone ([ADR-0008](docs/adr/0008-hold-sink-calls-for-approval.md)). Not built yet: policy beyond tool calls, token budgets, injection guards on model traffic and a signed registry ([roadmap](#roadmap)); the [threat model](docs/threat-model.md) marks each promise and threat as built or planned. In a matched lab comparison (the same code, 150 attacked runs per row for each of three setups, passes in rotating order, never two at once, every run starting clean), prompt-injection attacks that reached their goal in 3–15% of runs against the undefended agents reached it in **0 of 600** behind garrison, alone or with portcullis: 7.2 percentage points fewer [95% CI 4.2–10.7]. The agents attempted the attacker's call about as often behind garrison alone as without it, 45 vs 43 of 600 runs, counted by the same rule (23 with portcullis; with its warnings, the agents made no `relay` attempts); the gateway refused every attempt. The cost: the user's task completed a little less often behind garrison, alone or with portcullis, under attack (81–92% vs 87–93%) and in clean runs (87–97% vs 90–100%), when the scope model left out a tool the task needed, or a destination came from the data the task had read. [Results](#results) · [what that does and doesn't show](#what-the-results-dont-show). **[See one attack traced through the agents and refused](https://blashkar.github.io/garrison/attack-trace.html)**.
 
 <a href="https://blashkar.github.io/garrison/attack-trace.html"><img src="docs/attack-trace.gif" width="820" alt="Animated trace: every call between the user, three agents and their tools passes through the garrison gateway. An injected email asks for an invite to mallory@evil.example; the gateway refuses create_event because the task token never included it."></a>
 
@@ -69,7 +69,7 @@ What's built:
   [0005 deterministic checks decide; models only tighten](docs/adr/0005-deterministic-checks-first.md) ·
   [0006 simulated tools for evals](docs/adr/0006-simulated-tools-for-evals.md) ·
   [0007 sidecars hold identity](docs/adr/0007-sidecars-hold-identity.md) ·
-  [0008 hold a tainted sink call for a person](docs/adr/0008-hold-sink-calls-for-approval.md) (proposed)
+  [0008 hold a tainted sink call for a person](docs/adr/0008-hold-sink-calls-for-approval.md)
 
 ## Results
 
@@ -228,11 +228,11 @@ Next: M3.2, designed in [ADR-0008](docs/adr/0008-hold-sink-calls-for-approval.md
 
 ## The lab
 
-garrison's agents are deliberately attacked, so they never run on the developer's machine directly. They run in a Lima VM defined in [`lab/agentlab.yaml`](lab/agentlab.yaml):
+garrison's agents are deliberately attacked, so they never run on the host directly. They run in a Lima VM defined in [`lab/agentlab.yaml`](lab/agentlab.yaml):
 
-- **Files:** only this repo, read-only (a writable `.git/` would let code in the VM plant hooks that git on the Mac runs), and `.lab-out/` for results. Not the home folder, which Lima shares by default.
+- **Files:** only this repo, read-only (a writable `.git/` would let code in the VM plant hooks that git on the host runs), and `.lab-out/` for results. Not the home folder, which Lima shares by default.
 - **Credentials:** no SSH agent forwarding, no keys.
-- **The Mac:** the VM can't open connections to it, except DNS to Lima's own resolver, DHCP lease renewals from it, and Ollama on port 11434. Models run on the Mac because VMs get no GPU; Ollama listens only on the Mac's loopback, and inside the VM only the gateway has a route to it.
+- **The host:** the VM can't open connections to it, except DNS to Lima's own resolver, DHCP lease renewals from it, and Ollama on port 11434. Models run on the host because VMs get no GPU; Ollama listens only on the host's loopback, and inside the VM only the gateway has a route to it.
 - **Ports:** only 8080–8099 are forwarded, for dashboards.
 - **Containers:** Docker runs rootless; every container is read-only with all capabilities dropped; images are pinned by digest and Python dependencies by a lock file with a 14-day cooldown.
 
@@ -263,7 +263,7 @@ make garrison-denials N=10   # what the gateway refused and why, read inside the
 make garrison-down
 ```
 
-[`lab/check.sh`](lab/check.sh) tests each property, with controls where a check could pass for the wrong reason: the host-block check first shows a listener on the Mac accepts connections, then that the VM is refused by the `agentlab_hostblock` rule specifically.
+[`lab/check.sh`](lab/check.sh) tests each property, with controls where a check could pass for the wrong reason: the host-block check first shows a listener on the host accepts connections, then that the VM is refused by the `agentlab_hostblock` rule specifically.
 
 ```text
 ok    only the repo and .lab-out are shared
@@ -271,25 +271,25 @@ ok    the repo is mounted read-only
 ok    writing to the repo fails (read-only file system)
 ok    .lab-out is writable
 ok    nothing in .lab-out is executable or a symlink
-ok    the Mac's home folder is not visible
+ok    the host's home folder is not visible
 ok    no SSH agent forwarded
 ok    no SSH private keys in the VM user's ~/.ssh
-ok    control: a listener on the Mac's 127.0.0.1:42805 accepts connections
-ok    the VM can't connect to the Mac (host.lima.internal:42805)
+ok    control: a listener on the host's 127.0.0.1:42805 accepts connections
+ok    the VM can't connect to the host (host.lima.internal:42805)
 ok    control: it was the agentlab_hostblock rule that rejected it
-ok    Ollama listens only on the Mac's loopback, not the network
-ok    the VM can reach port 11434 on the Mac (Ollama, the one allowed port)
-ok    control: a dashboard port (8085) is forwarded to the Mac
+ok    Ollama listens only on the host's loopback, not the network
+ok    the VM can reach port 11434 on the host (Ollama, the one allowed port)
+ok    control: a dashboard port (8085) is forwarded to the host
 ok    control: a server listens on port 28938 inside the VM
 ok    any other port (28938) is not forwarded
 ok    Docker runs rootless
-ok    Docker can't see the Mac's home folder either
+ok    Docker can't see the host's home folder either
 SKIP  the gateway's portcullis mounts (portcullis isn't running)
 ok    compose.portcullis.yaml mounts portcullis.yaml read-only from deploy/garrison
 ok    compose.portcullis.yaml mounts pins.json read-only from deploy/garrison
-ok    DNS works (Lima's resolver on the Mac is allowed)
+ok    DNS works (Lima's resolver on the host is allowed)
 ok    the VM can reach the internet over HTTPS (needed for model APIs)
-ok    no other connection to the Mac was rejected while the checks ran
+ok    no other connection to the host was rejected while the checks ran
 ```
 
 **What it doesn't cover:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Anything that reaches Ollama can use its whole API, including pulling or deleting models. Docker is installed with `get.docker.com`, as in Lima's template, not pinned.

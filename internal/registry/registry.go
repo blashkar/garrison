@@ -42,6 +42,19 @@ func (a *Agent) MayCallTool(name string) bool { return slices.Contains(a.Tools, 
 // MayDelegateTo reports whether the agent may send A2A messages to the named agent.
 func (a *Agent) MayDelegateTo(name string) bool { return slices.Contains(a.DelegateTo, name) }
 
+// Approver is a workload that decides calls held for a person's approval
+// (ADR-0008): spiffe://<trust domain>/approver/<name>. It is nothing else:
+// not an agent, not the ingress, with no model, tools or peers, so no agent
+// can approve its own call.
+type Approver struct {
+	Name string // at most MaxApproverName bytes: portcullis records it as who decided
+	ID   spiffeid.ID
+}
+
+// MaxApproverName is the longest approver name: portcullis takes who decided
+// as at most 64 bytes of printable text.
+const MaxApproverName = 64
+
 // Registry is the loaded, validated registry. It is read-only after Load.
 type Registry struct {
 	TrustDomain spiffeid.TrustDomain
@@ -51,6 +64,7 @@ type Registry struct {
 	byID        map[spiffeid.ID]*Agent
 	byName      map[string]*Agent
 	tools       map[string]*Tool
+	approvers   map[spiffeid.ID]*Approver
 }
 
 type file struct {
@@ -73,6 +87,7 @@ type file struct {
 		Inbound    string   `yaml:"inbound"`
 		Ingress    bool     `yaml:"ingress"`
 	} `yaml:"agents"`
+	Approvers []string `yaml:"approvers"`
 }
 
 // Load reads and validates a registry file. Unknown fields are errors, so a
@@ -113,6 +128,7 @@ func build(raw file) (*Registry, error) {
 		TrustDomain: td, GatewayID: gw,
 		ModelURL: raw.Upstreams.Model, ToolsURL: raw.Upstreams.Tools,
 		byID: map[spiffeid.ID]*Agent{}, byName: map[string]*Agent{}, tools: map[string]*Tool{},
+		approvers: map[spiffeid.ID]*Approver{},
 	}
 	for name, t := range raw.Tools {
 		switch t.Effect {
@@ -164,8 +180,29 @@ func build(raw file) (*Registry, error) {
 			}
 		}
 	}
+	for _, name := range raw.Approvers {
+		// The path segment keeps an approver apart from every agent: an
+		// agent's ID is under /agent/, an approver's under /approver/.
+		id, err := spiffeid.FromSegments(td, "approver", name)
+		if err != nil {
+			return nil, fmt.Errorf("approver %q: %w", name, err)
+		}
+		if len(name) > MaxApproverName {
+			return nil, fmt.Errorf("approver %q: a name is at most %d bytes", name, MaxApproverName)
+		}
+		if r.approvers[id] != nil {
+			return nil, fmt.Errorf("approver %q is listed twice", name)
+		}
+		r.approvers[id] = &Approver{Name: name, ID: id}
+	}
 	return r, nil
 }
+
+// HasApprovers reports whether any approver is registered.
+func (r *Registry) HasApprovers() bool { return len(r.approvers) > 0 }
+
+// Approver returns the approver with this SPIFFE ID, or nil.
+func (r *Registry) Approver(id spiffeid.ID) *Approver { return r.approvers[id] }
 
 // ByID returns the agent with this SPIFFE ID, or nil.
 func (r *Registry) ByID(id spiffeid.ID) *Agent { return r.byID[id] }

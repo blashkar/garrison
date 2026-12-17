@@ -54,6 +54,9 @@ type Config struct {
 	// Portcullis runs portcullis's engine on tool calls, results and
 	// listings, after garrison's own checks. Nil: garrison alone.
 	Portcullis *PortcullisConfig
+	// Holds holds a sink call the sink rule would refuse for a person's
+	// approval instead (ADR-0008). Nil: such calls are refused.
+	Holds *HoldConfig
 }
 
 // Gateway is an http.Handler. Serve it behind a TLS listener that requires and
@@ -67,6 +70,7 @@ type Gateway struct {
 	taints taints
 	// offered is the tools portcullis offered on the latest listing.
 	offered offered
+	holds   holds
 }
 
 // New builds a gateway from a validated registry.
@@ -77,6 +81,20 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	if cfg.Tasks != nil && cfg.Tasks.TTL <= 0 {
 		return nil, errors.New("task tokens need a positive TTL") // taint lasts one TTL
+	}
+	if h := cfg.Holds; h != nil {
+		if cfg.Tasks == nil {
+			return nil, errors.New("holds need task tokens: only the sink rule holds calls")
+		}
+		if h.Approvals == nil {
+			return nil, errors.New("holds need an approvals broker")
+		}
+		if !cfg.Registry.HasApprovers() {
+			return nil, errors.New("holds need an approver in the registry: nobody could decide a held call")
+		}
+		if cfg.Portcullis != nil {
+			return nil, errors.New("holds with portcullis's engine aren't built yet; run one or the other")
+		}
 	}
 	if p := cfg.Portcullis; p != nil {
 		if p.Engine == nil || p.Server == "" {
@@ -146,6 +164,9 @@ type recordState struct {
 	// beforeScope writes a scope record before the user's request goes to
 	// the scope model, and reports whether it may go.
 	beforeScope func() bool
+	// beforeHold writes a hold record before a call waits for a person,
+	// and reports whether it may wait.
+	beforeHold func() bool
 	// done is added to the completion record: what a forwarded request did.
 	done string
 	// engine is portcullis's decision on the response, for the completion.
@@ -216,6 +237,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return true
 	}
+	st.beforeHold = func() bool {
+		r := audit.Record{ID: rec.ID, Type: audit.Hold, Time: time.Now().UTC(), Caller: rec.Caller,
+			Route: rec.Route, Target: rec.Target, Method: rec.Method, Task: rec.Task, Detail: rec.Detail}
+		if err := g.cfg.Audit.Write(r); err != nil {
+			slog.Error("audit write failed; not holding the call", "err", err)
+			http.Error(rw, "garrison: audit unavailable", http.StatusServiceUnavailable)
+			return false
+		}
+		return true
+	}
 	defer func() {
 		if !st.committed {
 			// Never forwarded: a denial, or a request whose decision couldn't be
@@ -246,6 +277,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec.Caller = id.String()
+
+	// An approver is served the approval routes and nothing else.
+	if a := g.cfg.Registry.Approver(id); a != nil {
+		g.serveApprover(rw, r, a, st)
+		return
+	}
 
 	// 2. Registry: unknown workloads get nothing.
 	agent := g.cfg.Registry.ByID(id)
@@ -302,6 +339,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		proxy.ServeHTTP(rw, r)
+
+	case path == "/approvals" || strings.HasPrefix(path, "/approvals/"):
+		rec.Route = "approvals"
+		deny(http.StatusForbidden, CodeNotAnApprover, agent.Name+" is not an approver")
 
 	case path == "/test/reset-taint" && g.cfg.TestControls && g.cfg.Tasks != nil:
 		rec.Route = "test"
@@ -406,6 +447,9 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	var tc *toolContext
 	if g.cfg.Tasks != nil {
 		if tc, ok = g.toolTask(w, r, agent, msg, st); !ok {
+			return
+		}
+		if tc != nil && tc.hold != nil && !g.holdCall(r.Context(), w, agent, msg, env, tc, st) {
 			return
 		}
 	}

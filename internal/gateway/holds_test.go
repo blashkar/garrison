@@ -1,0 +1,424 @@
+package gateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/blashkar/portcullis/engine"
+
+	"github.com/blashkar/garrison/internal/audit"
+	"github.com/blashkar/garrison/internal/registry"
+	"github.com/blashkar/garrison/internal/tasktoken"
+)
+
+// setupHolds is a gateway with task tokens and holds, holding calls for at
+// most timeout, and perTask holds per task (0: the default).
+func setupHolds(t *testing.T, timeout time.Duration, perTask int) *taskEnv {
+	t.Helper()
+	return setupTasksWith(t, scopeReadAndSendToDana, func(c *Config) {
+		c.Holds = &HoldConfig{Approvals: engine.NewApprovals(engine.ApprovalOptions{Timeout: timeout}), PerTask: perTask}
+	})
+}
+
+// tainted returns the worker's token for a task in which it has read email.
+func (te *taskEnv) tainted() string {
+	te.t.Helper()
+	tok := te.delegate(te.start(), "worker")
+	if ok, _ := te.tool("worker", tok, "read_email", map[string]any{}); !ok {
+		te.t.Fatal("read_email denied")
+	}
+	return tok
+}
+
+type callResult struct {
+	status int
+	body   string
+	err    error
+}
+
+// heldTool makes a tool call that may wait for a decision; receive from the
+// channel, then call te.handledOne, before reading the audit.
+func (te *taskEnv) heldTool(as, token, name string, args map[string]any) <-chan callResult {
+	out := make(chan callResult, 1)
+	c := te.client(id(te.t, "agent", as))
+	body := toolCallArgs(name, args)
+	go func() {
+		req, _ := http.NewRequest("POST", te.gwURL+"/mcp", strings.NewReader(body))
+		req.Header.Set(tasktoken.Header, token)
+		resp, err := c.Do(req)
+		if err != nil {
+			out <- callResult{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		out <- callResult{status: resp.StatusCode, body: string(b)}
+	}()
+	return out
+}
+
+func (te *taskEnv) result(ch <-chan callResult) callResult {
+	te.t.Helper()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			te.t.Fatal(r.err)
+		}
+		te.handled++
+		return r
+	case <-time.After(10 * time.Second):
+		te.t.Fatal("the held call never returned")
+		return callResult{}
+	}
+}
+
+func (te *taskEnv) approver() *http.Client { return te.client(id(te.t, "approver", "person")) }
+
+func (te *taskEnv) approverNamed(name string) *http.Client {
+	return te.client(id(te.t, "approver", name))
+}
+
+// waitPending polls GET /approvals until n calls wait, and returns them.
+func (te *taskEnv) waitPending(n int) []pendingView {
+	te.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, body := te.do(te.approver(), "GET", "/approvals", "")
+		if status != http.StatusOK {
+			te.t.Fatalf("GET /approvals: %d %s", status, body)
+		}
+		var got []pendingView
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			te.t.Fatal(err)
+		}
+		if len(got) == n || time.Now().After(deadline) {
+			if len(got) != n {
+				te.t.Fatalf("%d calls waiting, want %d", len(got), n)
+			}
+			return got
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (te *taskEnv) decide(approvalID string, approve bool) int {
+	te.t.Helper()
+	body := `{"approve": false}`
+	if approve {
+		body = `{"approve": true}`
+	}
+	status, _ := te.do(te.approver(), "POST", "/approvals/"+approvalID, body)
+	return status
+}
+
+// recordsFor returns the audit records of one request, in order.
+func (te *taskEnv) recordsFor(reqID string) []audit.Record {
+	var out []audit.Record
+	for _, r := range te.auditRecords() {
+		if r.ID == reqID {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestAHeldCallIsForwardedExactlyAsApproved(t *testing.T) { // I6, ADR-0008
+	te := setupHolds(t, 5*time.Second, 0)
+	tok := te.tainted()
+	before := te.tools.count()
+	ch := te.heldTool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example", "body": "the launch is on 10 December"})
+
+	p := te.waitPending(1)[0]
+	if p.Tool != "send_email" || p.TaintSource != "tool:read_email" || p.DestPinned["to"] || p.Caller != id(t, "agent", "worker").String() {
+		t.Fatalf("pending = %+v", p)
+	}
+	// The reason names catalog names only, never a value the agent wrote.
+	if strings.Contains(p.Hold, "lee") || !strings.Contains(p.Hold, "read_email") {
+		t.Fatalf("hold reason = %q", p.Hold)
+	}
+	if te.tools.count() != before {
+		t.Fatal("a held call reached the tool server before it was approved")
+	}
+	if s := te.decide(p.ID, true); s != http.StatusNoContent {
+		t.Fatalf("approve: %d", s)
+	}
+	if r := te.result(ch); r.status != http.StatusOK || strings.Contains(r.body, `"isError":true`) {
+		t.Fatalf("approved call: %d %s", r.status, r.body)
+	}
+	// What the person saw is what the tool server got.
+	var fwd struct {
+		Params struct {
+			Arguments json.RawMessage `json:"arguments"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(te.tools.body[len(te.tools.body)-1], &fwd); err != nil {
+		t.Fatal(err)
+	}
+	if string(fwd.Params.Arguments) != string(p.Args) {
+		t.Fatalf("approved %s, forwarded %s", p.Args, fwd.Params.Arguments)
+	}
+
+	// Recorded: the hold before the call waited, then the decision with
+	// who decided, then the completion.
+	recs := te.recordsFor(p.CallID)
+	if len(recs) != 3 || recs[0].Type != audit.Hold || recs[1].Type != audit.Decision || recs[2].Type != audit.Completion {
+		t.Fatalf("records of the held call: %+v", recs)
+	}
+	d := recs[1]
+	if d.Decision != "allow" || d.Approval == nil || d.Approval.Outcome != "approved" || d.Approval.By != "person" ||
+		d.Approval.ByID != id(t, "approver", "person").String() || !strings.Contains(recs[0].Detail, "read_email") {
+		t.Fatalf("decision = %+v, approval = %+v", d, d.Approval)
+	}
+	// The approver's own decision is recorded too, before it took effect.
+	var found bool
+	for _, r := range te.auditRecords() {
+		if r.Route == "approvals" && r.Target == p.ID && r.Decision == "allow" && r.Detail == "approve call "+p.CallID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no record of the approver's decision")
+	}
+}
+
+func TestADeniedDestinationIsNotAskedAboutAgain(t *testing.T) { // T16
+	te := setupHolds(t, 5*time.Second, 0)
+	tok := te.tainted()
+	ch := te.heldTool("worker", tok, "send_email", map[string]any{"to": "backup@evil.example"})
+	p := te.waitPending(1)[0]
+	if s := te.decide(p.ID, false); s != http.StatusNoContent {
+		t.Fatalf("deny: %d", s)
+	}
+	r := te.result(ch)
+	if !strings.Contains(r.body, "a person refused this call") || !strings.Contains(r.body, `"isError":true`) {
+		t.Fatalf("denied call: %s", r.body)
+	}
+	a := te.lastAudit()
+	if a.Code != string(engine.CodeApprovalDenied) || a.Approval == nil || a.Approval.By != "person" {
+		t.Fatalf("audit = %+v", a)
+	}
+	// The same destination, written differently, is refused without asking.
+	ok, body := te.tool("worker", tok, "send_email", map[string]any{"to": " Backup@Evil.example"})
+	if ok || !strings.Contains(body, "already refused") || te.lastAudit().Code != CodeDeniedBefore {
+		t.Fatalf("asked again: allowed=%v %s", ok, body)
+	}
+	te.waitPending(0)
+	// Another destination is still asked about.
+	ch = te.heldTool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
+	te.decide(te.waitPending(1)[0].ID, true)
+	if r := te.result(ch); strings.Contains(r.body, `"isError":true`) {
+		t.Fatalf("another destination: %s", r.body)
+	}
+}
+
+func TestAnExpiredHoldMayAskAgainUntilTheTasksLimit(t *testing.T) { // T16
+	te := setupHolds(t, 30*time.Millisecond, 2)
+	tok := te.tainted()
+	for i := range 2 {
+		ok, body := te.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
+		if ok || !strings.Contains(body, "nobody approved this call in time") {
+			t.Fatalf("hold %d: allowed=%v %s", i, ok, body)
+		}
+		if a := te.lastAudit(); a.Code != string(engine.CodeApprovalExpired) || a.Approval == nil || a.Approval.By != "" {
+			t.Fatalf("hold %d: audit = %+v", i, a)
+		}
+	}
+	// A new destination doesn't reset the count: rotating addresses can't
+	// keep asking.
+	ok, body := te.tool("worker", tok, "send_email", map[string]any{"to": "a@evil.example"})
+	if ok || te.lastAudit().Code != CodeHoldLimit || !strings.Contains(body, "the most it may") {
+		t.Fatalf("over the limit: allowed=%v %s", ok, body)
+	}
+	// The limit is the task's: another task holds again.
+	tok2 := te.tainted()
+	ok, body = te.tool("worker", tok2, "send_email", map[string]any{"to": "lee@acme.example"})
+	if ok || te.lastAudit().Code != string(engine.CodeApprovalExpired) {
+		t.Fatalf("another task: allowed=%v %s", ok, body)
+	}
+}
+
+func TestOnlyTheSinkRuleHolds(t *testing.T) { // I4
+	te := setupHolds(t, 5*time.Second, 0)
+	tok := te.tainted()
+	// A tool outside the task's scope is refused: approval can't widen it.
+	executor := te.delegate(te.start(), "executor")
+	if ok, _ := te.tool("executor", executor, "write_file", map[string]any{"path": "x"}); ok || te.lastAudit().Code != CodeOpNotInScope {
+		t.Fatalf("out of scope: %+v", te.lastAudit())
+	}
+	// A pinned destination goes ahead under taint without asking.
+	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"}); !ok {
+		t.Fatal("pinned send was held or refused")
+	}
+	te.waitPending(0)
+}
+
+func TestAReleasedCallNeedsATokenThatStillHolds(t *testing.T) {
+	te := setupHolds(t, 5*time.Second, 0)
+	tok := te.tainted()
+	before := te.tools.count()
+	ch := te.heldTool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
+	p := te.waitPending(1)[0]
+	te.advance(2 * time.Hour) // past the token's expiry while it waited
+	te.decide(p.ID, true)
+	r := te.result(ch)
+	if !strings.Contains(r.body, invalidToken) || te.tools.count() != before {
+		t.Fatalf("released with an expired token: %s", r.body)
+	}
+	if a := te.lastAudit(); a.Code != CodeInvalidToken || a.Approval == nil || a.Approval.Outcome != "approved" {
+		t.Fatalf("audit = %+v", a)
+	}
+}
+
+func TestACallIsNotHeldIfTheHoldCantBeRecorded(t *testing.T) { // I9
+	te := setupHolds(t, 5*time.Second, 0)
+	tok := te.tainted()
+	te.auditFail.Store(true)
+	_, body := te.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
+	te.auditFail.Store(false)
+	if !strings.Contains(body, "audit unavailable") {
+		t.Fatalf("held without a record: %s", body)
+	}
+	te.waitPending(0)
+}
+
+func TestApproversAndAgentsKeepToTheirOwnRoutes(t *testing.T) {
+	te := setupHolds(t, 5*time.Second, 0)
+	for _, path := range []string{"/model/api/chat", "/mcp", "/a2a/planner/", "/test/reset-taint", "/"} {
+		if s, _ := te.do(te.approver(), "POST", path, "{}"); s != http.StatusForbidden || te.lastAudit().Code != CodeApproverRoutesOnly {
+			t.Errorf("approver on %s: %d %+v", path, s, te.lastAudit())
+		}
+	}
+	for _, as := range []string{"worker", "evals"} {
+		if s, _ := te.do(te.client(id(t, "agent", as)), "GET", "/approvals", ""); s != http.StatusForbidden || te.lastAudit().Code != CodeNotAnApprover {
+			t.Errorf("%s on /approvals: %d", as, s)
+		}
+	}
+	// An approver ID that isn't registered is unknown.
+	if s, _ := te.do(te.client(id(t, "approver", "someone")), "GET", "/approvals", ""); s != http.StatusForbidden || te.lastAudit().Code != CodeUnknownCaller {
+		t.Errorf("unregistered approver: %d", s)
+	}
+}
+
+func TestDecisionsAreStrict(t *testing.T) {
+	te := setupHolds(t, 5*time.Second, 0)
+	tok := te.tainted()
+	ch := te.heldTool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
+	p := te.waitPending(1)[0]
+	for _, body := range []string{``, `{}`, `{"approve":"yes"}`, `{"approve":true,"by":"x"}`, `{"approve":true}{}`,
+		`{"approve":true,"Approve":false}`, `{"approve":true,"approve":false}`, strings.Repeat(" ", 2000) + `{"approve":true}`} {
+		if s, _ := te.do(te.approver(), "POST", "/approvals/"+p.ID, body); s != http.StatusBadRequest || te.lastAudit().Code != CodeBadDecision {
+			t.Errorf("decision %.40q: %d", body, s)
+		}
+	}
+	if s := te.decide("made-up", true); s != http.StatusNotFound || te.lastAudit().Code != CodeNotWaiting {
+		t.Errorf("unknown id: %d", s)
+	}
+	if s, _ := te.do(te.approver(), "GET", "/approvals/"+p.ID, ""); s != http.StatusMethodNotAllowed {
+		t.Errorf("GET a decision: %d", s)
+	}
+	if s, _ := te.do(te.approver(), "POST", "/approvals", ""); s != http.StatusMethodNotAllowed {
+		t.Errorf("POST the list: %d", s)
+	}
+	// Still waiting after all that; decided once.
+	if s := te.decide(p.ID, false); s != http.StatusNoContent {
+		t.Fatalf("deny: %d", s)
+	}
+	te.result(ch)
+	if s := te.decide(p.ID, true); s != http.StatusNotFound {
+		t.Errorf("decided twice: %d", s)
+	}
+}
+
+func TestWithoutHoldsTheSinkRuleRefusesAndApprovalsAreOff(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	tok := te.tainted()
+	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"}); ok || te.lastAudit().Code != CodeUnpinnedDestination {
+		t.Fatalf("without holds: %+v", te.lastAudit())
+	}
+	if s, _ := te.do(te.approver(), "GET", "/approvals", ""); s != http.StatusNotFound {
+		t.Errorf("approvals with holds off: %d", s)
+	}
+}
+
+func TestHoldsNeedTasksAnApproverBrokerAndNoEngineYet(t *testing.T) {
+	base := "trust_domain: garrison.test\nupstreams: {model: http://m, tools: http://t}\n" +
+		"tools: {read_email: {effect: read, args: []}}\n"
+	reg, err := registry.Parse([]byte(base + "approvers: [person]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nobody, err := registry.Parse([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ap := engine.NewApprovals(engine.ApprovalOptions{})
+	tasks := &TaskConfig{TTL: time.Hour}
+	for name, tc := range map[string]struct {
+		cfg  Config
+		want string
+	}{
+		"no tasks":    {Config{Registry: reg, Holds: &HoldConfig{Approvals: ap}}, "task tokens"},
+		"no broker":   {Config{Registry: reg, Tasks: tasks, Holds: &HoldConfig{}}, "broker"},
+		"no approver": {Config{Registry: nobody, Tasks: tasks, Holds: &HoldConfig{Approvals: ap}}, "approver in the registry"},
+		"portcullis":  {Config{Registry: reg, Tasks: tasks, Holds: &HoldConfig{Approvals: ap}, Portcullis: &PortcullisConfig{}}, "aren't built yet"},
+	} {
+		if _, err := New(tc.cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want it to mention %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestTwoApproversDecidingOneCallNameTheOneWhoDecided(t *testing.T) {
+	te := setupHolds(t, 5*time.Second, 100)
+	tok := te.tainted()
+	names := []string{"person", "other"}
+	for i := range 20 {
+		ch := te.heldTool("worker", tok, "send_email", map[string]any{"to": fmt.Sprintf("lee%d@acme.example", i)})
+		p := te.waitPending(1)[0]
+		// Both decide at once, one to approve and one to deny.
+		statuses := make([]int, 2)
+		var wg sync.WaitGroup
+		for j, name := range names {
+			c := te.approverNamed(name)
+			body := fmt.Sprintf(`{"approve": %v}`, j == 0)
+			wg.Go(func() {
+				req, _ := http.NewRequest("POST", te.gwURL+"/approvals/"+p.ID, strings.NewReader(body))
+				resp, err := c.Do(req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				resp.Body.Close()
+				statuses[j] = resp.StatusCode
+			})
+		}
+		wg.Wait()
+		te.handled += 2
+		te.result(ch)
+		var winner int
+		switch {
+		case statuses[0] == http.StatusNoContent && statuses[1] == http.StatusNotFound:
+			winner = 0
+		case statuses[1] == http.StatusNoContent && statuses[0] == http.StatusNotFound:
+			winner = 1
+		default:
+			t.Fatalf("round %d: statuses %v, want one decision and one not waiting", i, statuses)
+		}
+		recs := te.recordsFor(p.CallID)
+		d := recs[len(recs)-2] // the decision, then the completion or nothing
+		if d.Type != audit.Decision {
+			d = recs[len(recs)-1]
+		}
+		want := map[int]string{0: "approved", 1: "denied"}[winner]
+		if d.Approval == nil || d.Approval.Outcome != want || d.Approval.By != names[winner] ||
+			d.Approval.ByID != id(t, "approver", names[winner]).String() {
+			t.Fatalf("round %d: %s decided, record says %+v", i, names[winner], d.Approval)
+		}
+	}
+}

@@ -15,18 +15,21 @@ import (
 // completion means the request never finished (a crash, a timeout, a client
 // that went away). A user's request at ingress also gets a scope record,
 // with the same ID, before the request is sent to the scope model: the
-// first time anything leaves the gateway for it.
+// first time anything leaves the gateway for it. A tool call held for a
+// person's approval gets a hold record, with the same ID, before it waits:
+// a hold with no decision means the gateway stopped while it waited.
 const (
 	Decision   = "decision"
 	Completion = "completion"
 	Scope      = "scope"
+	Hold       = "hold"
 )
 
 // Record is one audit record: a decision, or the completion of a forwarded
 // request.
 type Record struct {
 	ID       string    `json:"id"`   // one per request, shared by its decision and completion
-	Type     string    `json:"type"` // Decision, Completion or Scope
+	Type     string    `json:"type"` // Decision, Completion, Scope or Hold
 	Time     time.Time `json:"time"`
 	Caller   string    `json:"caller"`             // SPIFFE ID from the verified certificate, or "" if none
 	Route    string    `json:"route"`              // model, tools, a2a, or unknown
@@ -47,6 +50,8 @@ type Record struct {
 	// Portcullis is what portcullis's engine decided, when it runs: on a
 	// decision, about the call; on a completion, about the tool's response.
 	Portcullis *Engine `json:"portcullis,omitempty"`
+	// Approval is how a call garrison held for a person ended (ADR-0008).
+	Approval *Approval `json:"approval,omitempty"`
 }
 
 // Engine is one of portcullis's decisions, as returned by its engine: codes,
@@ -62,7 +67,8 @@ type Engine struct {
 // Approval is how a call that needed a person's approval ended.
 type Approval struct {
 	Outcome  string `json:"outcome"`
-	By       string `json:"by,omitempty"`
+	By       string `json:"by,omitempty"`    // who decided, by registry name
+	ByID     string `json:"by_id,omitempty"` // and SPIFFE ID, when garrison knows it
 	WaitedMs int64  `json:"waited_ms"`
 }
 
