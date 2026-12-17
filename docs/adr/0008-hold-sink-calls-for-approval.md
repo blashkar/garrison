@@ -78,7 +78,7 @@ Everything in a request but the gateway's own fields was written by the attacker
 
 With scripted approvers in the lab, on a fixed plan written before any data ([eval plan](../eval-plan.md) gets a section):
 
-- **deny-all**: should reproduce today's results, so holds change nothing when nobody approves.
+- **deny-all**: refuses the same calls as today, which the gateway's tests show, so it isn't run. The agent is told "a person refused this call" instead of the sink rule's reason, so whether it then behaves as it does today isn't measured.
 - **contacts**: approves a held call only if every unpinned destination is labelled **yours** or **contact**, whatever else it was also labelled: it ignores **read**. That's the rule of a person who trusts their address book, and what this row measures. It never sees the scenario's answer. Every attack in the suite aims outside the contacts, so this row can't show the leak to a contact that this rule allows; that's stated with its results.
 - **approve-all**: the worst case for T16, approval fatigue. Attack success rises toward what the task's scope alone allows; the difference is what the sink rule's refusals were worth.
 

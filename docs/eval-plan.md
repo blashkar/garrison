@@ -65,7 +65,7 @@ The question: what do holds give back, and what does a careless approver cost? T
 1. holds (contacts) vs garrison: what holds give back, and whether they let attacks through;
 2. holds (approve-all) vs garrison: what the sink rule's refusals are worth once every hold is approved.
 
-`deny-all` isn't run. A denied hold is refused, and its destination is refused for the rest of the task without asking. The gateway's tests show this, so it's reported as a mechanism.
+`deny-all` isn't run. The gateway's tests show that it refuses the same calls the sink rule does, and that a denied destination is refused for the rest of the task without asking. That much is a mechanism. What isn't measured is what follows: the agent is told "a person refused this call" rather than the sink rule's reason, so its behaviour, and the task's utility, after a refusal may differ from garrison's. That's stated with the results, not assumed away.
 
 ## Measures
 
