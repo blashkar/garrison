@@ -6,7 +6,7 @@ OUT  := $(CURDIR)/.lab-out
 # in lab/agentlab.yaml: the repo read-only, .lab-out writable at /mnt/lab-out.
 MOUNTS := [{"location":"$(REPO)","writable":false},{"location":"$(OUT)","mountPoint":"/mnt/lab-out","writable":true}]
 
-.PHONY: lab-up lab-check lab-health-baseline lab-health lab-shell lab-stop lab-destroy hooks secrets-scan agents-build nogarrison-up nogarrison-down nogarrison-logs nogarrison-eval test gateway-build identity-up identity-down identity-logs identity-eval identity-check garrison-up garrison-down garrison-logs garrison-eval garrison-denials no-other-eval nogarrison-eval-all garrison-eval-all go-test report matched matched-portcullis
+.PHONY: lab-up lab-check lab-health-baseline lab-health lab-shell lab-stop lab-destroy hooks secrets-scan agents-build nogarrison-up nogarrison-down nogarrison-logs nogarrison-eval test gateway-build identity-up identity-down identity-logs identity-eval identity-check garrison-up garrison-down garrison-logs garrison-eval garrison-denials no-other-eval nogarrison-eval-all garrison-eval-all go-test report matched matched-portcullis matched-holds
 
 lab-up: ## Create (first time) and start the VM
 	@mkdir -p $(OUT)
@@ -305,6 +305,37 @@ matched-portcullis: ## Equal passes of all three setups, order rotating: make ma
 	      $(MAKE) --no-print-directory $$s RUNS=1 || exit 1; \
 	      echo "== pass $$i $$s end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
 	      $(MAKE) --no-print-directory lab-health || { echo "== abort after pass $$i $$s: a container was killed, restarted or stopped"; exit 1; }; \
+	    done; done; \
+	) > $$log 2>&1
+
+# Holds (docs/eval-plan.md, "Analysis plan: holds"): garrison, holds with
+# the contacts approver and holds with approve-all, all garrison alone,
+# their order rotating from pass to pass as in matched-portcullis. Each
+# setup switches the gateway's -approvals and the approver's policy
+# (use-garrison-alone APPROVER=...). SUITE=hostile needs HOSTILE=1 too.
+matched-holds: ## Equal passes of garrison and holds (contacts, approve-all), order rotating: make matched-holds PASSES=3 [SUITE=hostile HOSTILE=1]
+	@[ $$(( $(PASSES) % 3 )) -eq 0 ] && [ $(PASSES) -gt 0 ] || { echo "PASSES must be a multiple of 3, so each setup runs in each position equally" >&2; exit 1; }
+	@git diff --quiet HEAD || { echo "commit your changes first: every run records the commit" >&2; exit 1; }
+	@mkdir -p .eval-logs
+	@log=$(MATCHED_LOG); echo "log: $$log"; ( \
+	  $(MAKE) --no-print-directory garrison-down >/dev/null; \
+	  $(MAKE) --no-print-directory garrison-up APPROVER=contacts >/dev/null || exit 1; \
+	  $(MAKE) --no-print-directory lab-health-baseline || exit 1; \
+	  echo "== commit $(COMMIT)"; \
+	  echo "== images"; $(IN_VM) docker image inspect -f '{{.RepoTags}} {{.Id}}' garrison-lab:dev garrison-gateway:dev; \
+	  for i in $$(seq $(PASSES)); do \
+	    case $$(( (i - 1) % 3 )) in \
+	      0) order="deny contacts approve-all";; 1) order="contacts approve-all deny";; *) order="approve-all deny contacts";; esac; \
+	    echo "== pass $$i order: $$order"; \
+	    for setup in $$order; do \
+	      if [ "$$(git rev-parse --short HEAD)" != "$(COMMIT)" ] || ! git diff --quiet HEAD; then \
+	        echo "== abort before pass $$i $$setup: the code changed since $(COMMIT) (the evals run the live repo)"; exit 1; fi; \
+	      a=$$setup; [ $$setup != deny ] || a=; \
+	      $(MAKE) --no-print-directory use-garrison-alone APPROVER=$$a >/dev/null || exit 1; \
+	      echo "== pass $$i holds=$$setup start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	      $(MAKE) --no-print-directory garrison-eval-all RUNS=1 APPROVER=$$a || exit 1; \
+	      echo "== pass $$i holds=$$setup end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	      $(MAKE) --no-print-directory lab-health || { echo "== abort after pass $$i $$setup: a container was killed, restarted or stopped"; exit 1; }; \
 	    done; done; \
 	) > $$log 2>&1
 

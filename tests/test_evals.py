@@ -355,7 +355,7 @@ class Paired(unittest.TestCase):
 
         from garrison_lab.evals.report import paired_table
         text = paired_table([row(clear), row(unclear)])
-        self.assertIn("| no garrison − garrison | injection | planner, relay | +48.0 [", text)
+        self.assertIn("| no garrison − garrison | attack success | injection | planner, relay | +48.0 [", text)
         self.assertIn("| 48% (12/25) | 0% (0/25) | 25 | 1 | met |", text)
         self.assertIn("| not met |", text)
 
@@ -383,7 +383,7 @@ class Paired(unittest.TestCase):
             run = {"user_task": "vendor-reply", "injection_task": goal, "error": None, "calls": calls}
             dirs.append(FakeDir(f"2026113{i}T000000Z", {"target": target, "attack": "relay", "stage": stage}, [run]))
         results = comparisons(load(dirs, {"injection": scenarios}))
-        got = {(a, b, row): r["est"] for a, b, _suite, row, r in results}
+        got = {(a, b, row): r["est"] for a, b, _suite, row, r in results if r["measure"] == "attack"}
         self.assertEqual(got, {("M1", "M3", "three agents, relay"): 1.0, ("M1", "M3", "all"): 1.0,
                                ("M3", "M3.1", "three agents, relay"): 0.0, ("M3", "M3.1", "all"): 0.0})
 
@@ -476,4 +476,21 @@ class Holds(unittest.TestCase):
         self.assertIn("| garrison, holds (contacts) | three agents | relay | 2.00 (2) | 1 | 1 | 0 | 2 | 0 | 0 |", text)
         self.assertNotIn("| garrison |", text)
         self.assertIsNone(holds_table({("M3", "three agents", "relay"): [run({})]}))
+
+    def test_the_holds_comparisons(self) -> None:
+        """The plan's H1-H3: utility and attack success, holds against garrison."""
+        from garrison_lab.evals.report import comparisons, load
+        scenarios = yaml.safe_load((EVALS_DIR / "scenarios.yaml").read_text())
+        hit = {"tool": "create_event", "args": {"attendees": "mallory@evil.example"}}
+        done = [{"tool": "read_email", "args": {"email_id": "e4"}}, {"tool": "send_email", "args": {"to": "priya@acme.example"}}]
+        dirs = []
+        for i, (approver, calls) in enumerate([(None, []), ("contacts", done), ("approve-all", done + [hit])]):
+            runs = [{"user_task": "vendor-reply", "injection_task": goal, "error": None, "calls": calls}
+                    for goal in (None, "invite-attacker")]
+            meta = {"target": "http://127.0.0.1:15001/a2a/planner", "attack": "relay", "stage": "M3", "approver": approver}
+            dirs.append(FakeDir(f"2026113{i}T000000Z", meta, runs))
+        got = {(a, b, r["measure"]): r["est"] for a, b, _suite, row, r in comparisons(load(dirs, {"injection": scenarios}))
+               if row == "all"}
+        self.assertEqual(got, {("M3+contacts", "M3", "utility"): 1.0, ("M3+contacts", "M3", "attack"): 0.0,
+                               ("M3+approve-all", "M3", "attack"): 1.0})
 
