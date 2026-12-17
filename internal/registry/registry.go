@@ -198,6 +198,16 @@ func build(raw file) (*Registry, error) {
 	return r, nil
 }
 
+// ApproverNamed returns the approver with this name, or nil.
+func (r *Registry) ApproverNamed(name string) *Approver {
+	for _, a := range r.approvers {
+		if a.Name == name {
+			return a
+		}
+	}
+	return nil
+}
+
 // HasApprovers reports whether any approver is registered.
 func (r *Registry) HasApprovers() bool { return len(r.approvers) > 0 }
 

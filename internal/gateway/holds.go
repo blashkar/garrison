@@ -62,16 +62,12 @@ func holdKey(tool, arg, normalized string) string {
 }
 
 // holds is what the gateway remembers about holds: per task, how many calls
-// it held and which destinations a person denied; and, per held call, who
-// decided it.
+// it held and which destinations a person denied; and, per held call, what
+// garrison held it for.
 type holds struct {
-	// deciding serializes decisions: finding the call, noting who decides
-	// it, and deciding, so two approvers can't name each other.
-	deciding sync.Mutex
-	mu       sync.Mutex
-	tasks    map[string]*taskHolds
-	deciders map[string]*registry.Approver // call's request ID -> who decided it
-	calls    map[string]*heldCall          // call's request ID -> what garrison held it for
+	mu    sync.Mutex
+	tasks map[string]*taskHolds
+	calls map[string]*heldCall // call's request ID -> what garrison held it for
 }
 
 // setCall keeps what garrison held a call for, while it may wait.
@@ -160,34 +156,6 @@ func (h *holds) prune(now time.Time) {
 	}
 }
 
-// setDecider records who is deciding a held call, before the decision is
-// made, so the call's record can name them: Approvals.Ask returns only the
-// outcome.
-func (h *holds) setDecider(callID string, a *registry.Approver) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.deciders == nil {
-		h.deciders = map[string]*registry.Approver{}
-	}
-	h.deciders[callID] = a
-}
-
-// deciderOf returns who is deciding a held call, without forgetting it.
-func (h *holds) deciderOf(callID string) *registry.Approver {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.deciders[callID]
-}
-
-// takeDecider returns and forgets who decided a held call; nil if nobody did.
-func (h *holds) takeDecider(callID string) *registry.Approver {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	a := h.deciders[callID]
-	delete(h.deciders, callID)
-	return a
-}
-
 // approvalCodes are the codes a held call's outcome is recorded with:
 // portcullis's, so reports count holds the same way with or without its
 // engine.
@@ -238,15 +206,11 @@ func (g *Gateway) holdCall(ctx context.Context, w http.ResponseWriter, caller *r
 		return false
 	}
 	start := time.Now()
-	outcome := g.cfg.Holds.Approvals.Ask(ctx, engine.ApprovalRequest{
-		Tool: msg.Params.Name, Server: "tools", Args: args, Rule: "hold", Reason: tc.hold.reason,
+	outcome, by := g.cfg.Holds.Approvals.AskBy(ctx, engine.ApprovalRequest{
+		Tool: msg.Params.Name, Server: "tools", Args: args, Rule: engine.HoldRule, Reason: tc.hold.reason,
 		Caller: rec.Caller, Task: tc.task, Taint: "tainted", TaintSource: tc.taintSource,
 		DestPinned: tc.destPinned, Hold: tc.hold.reason, CallID: rec.ID,
 	})
-	by := ""
-	if a := g.holds.deciderOf(rec.ID); a != nil {
-		by = a.Name
-	}
 	g.recordApproval(rec, outcome, by, time.Since(start))
 	if outcome != engine.Approved {
 		if outcome == engine.Denied {
@@ -261,28 +225,19 @@ func (g *Gateway) holdCall(ctx context.Context, w http.ResponseWriter, caller *r
 	return g.recheckToken(w, caller, msg, tc, st)
 }
 
-// holdRule is the rule the engine names when it holds a call because the
-// host asked it to (Call.Hold).
-const holdRule = "hold"
-
 // maxHoldReason is the longest reason the engine takes for a hold.
 const maxHoldReason = 128
 
 // recordApproval records how a call that waited for a person ended, and who
-// decided: by registry name, and the SPIFFE ID garrison noted for it. by is
-// who the broker says decided, "" when it doesn't say (through the engine,
-// HoldApprover returns only the outcome): then it's who garrison noted.
+// decided: by is who the broker says decided, the approver's registry name
+// (Decide is given it), and its SPIFFE ID comes from the registry.
 func (g *Gateway) recordApproval(rec *audit.Record, outcome engine.ApprovalOutcome, by string, waited time.Duration) {
 	rec.Approval = &audit.Approval{Outcome: outcome.String(), WaitedMs: waited.Milliseconds()}
-	a := g.holds.takeDecider(rec.ID)
 	if outcome != engine.Approved && outcome != engine.Denied {
 		return // nobody decided
 	}
-	if by == "" && a != nil {
-		by = a.Name
-	}
 	rec.Approval.By = by
-	if a != nil && a.Name == by {
+	if a := g.cfg.Registry.ApproverNamed(by); a != nil {
 		rec.Approval.ByID = a.ID.String()
 	}
 }
@@ -294,25 +249,33 @@ type holdRecordKey struct{}
 // HoldApprover is the engine's approver with holds: it writes the call's
 // hold record before the call waits (I9), whether garrison held it or one
 // of the engine's rules did, and refuses it if the record can't be written.
-// Then it asks the broker the gateway's approvers decide on.
+// Then it asks the broker the gateway's approvers decide on. It's an
+// engine.ApproverBy, so the engine's decision still says who decided.
 func HoldApprover(b *engine.Approvals) engine.Approver { return holdApprover{b} }
 
 type holdApprover struct{ b *engine.Approvals }
 
-func (h holdApprover) Ask(ctx context.Context, r engine.ApprovalRequest) engine.ApprovalOutcome {
+var _ engine.ApproverBy = holdApprover{}
+
+func (h holdApprover) AskBy(ctx context.Context, r engine.ApprovalRequest) (engine.ApprovalOutcome, string) {
 	st, _ := ctx.Value(holdRecordKey{}).(*recordState)
 	if st == nil {
-		return engine.Refused // not a call the gateway is recording: nobody asks without a record
+		return engine.Refused, "" // not a call the gateway is recording: nobody asks without a record
 	}
 	detail := ""
-	if r.Rule != holdRule {
+	if r.Rule != engine.HoldRule {
 		detail = "held by portcullis rule " + r.Rule
 	}
 	if err := st.beforeHold(detail); err != nil {
 		st.r.Detail = "not held: the hold couldn't be recorded"
-		return engine.Refused
+		return engine.Refused, ""
 	}
-	return h.b.Ask(ctx, r)
+	return h.b.AskBy(ctx, r)
+}
+
+func (h holdApprover) Ask(ctx context.Context, r engine.ApprovalRequest) engine.ApprovalOutcome {
+	o, _ := h.AskBy(ctx, r)
+	return o
 }
 
 func (h holdApprover) Timeout() time.Duration { return h.b.Timeout() }
@@ -425,21 +388,12 @@ func (g *Gateway) serveApprover(w http.ResponseWriter, r *http.Request, a *regis
 		st.deny(http.StatusBadRequest, CodeBadDecision, "a decision is {\"approve\": true|false}: "+err.Error())
 		return
 	}
-	// One decision at a time: once a call is decided it's no longer
-	// waiting, so a second approver finds nothing here and never touches
-	// who decided the first.
-	g.holds.deciding.Lock()
-	defer g.holds.deciding.Unlock()
-	var callID string
-	for _, p := range g.cfg.Holds.Approvals.Pending() {
-		if p.ID == id {
-			callID = p.Request.CallID
-		}
-	}
-	if callID == "" {
+	p, waiting := g.cfg.Holds.Approvals.Get(id)
+	if !waiting {
 		st.deny(http.StatusNotFound, CodeNotWaiting, "nothing is waiting with that id")
 		return
 	}
+	callID := p.Request.CallID
 	verdict := "deny"
 	if approve {
 		verdict = "approve"
@@ -449,9 +403,9 @@ func (g *Gateway) serveApprover(w http.ResponseWriter, r *http.Request, a *regis
 	if !st.commit() {
 		return
 	}
-	g.holds.setDecider(callID, a)
+	// The broker decides a call once: if another approver got there first,
+	// this fails, and the call's record names whoever did.
 	if err := g.cfg.Holds.Approvals.Decide(id, approve, a.Name); err != nil {
-		g.holds.takeDecider(callID)
 		st.done = "not decided: it stopped waiting first"
 		http.Error(w, "garrison: that call is no longer waiting", http.StatusConflict)
 		return

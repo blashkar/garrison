@@ -106,7 +106,7 @@ IDENTITY_COMPOSE := docker compose -f compose.identity.yaml
 # Go tests run in the VM. Their module and build cache is a Docker volume that
 # no agent or eval container mounts (not .lab-out, which the evals container
 # can write), and modules are verified against go.sum before every run.
-GO_IMAGE := golang@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34
+GO_IMAGE := golang@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
 go-test: ## Run the Go tests (with -race) in a read-only container
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL --tmpfs /tmp:exec -e GOTOOLCHAIN=local \
 		-e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -v garrison-gocache:/cache -v $(REPO):/src:ro -w /src \
