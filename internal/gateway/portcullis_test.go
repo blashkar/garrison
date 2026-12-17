@@ -222,7 +222,7 @@ func TestPortcullisRefusesSharedLimitsAndApprovals(t *testing.T) {
 			if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil)
+			e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil, nil)
 			if e != nil {
 				e.Close()
 			}
@@ -240,7 +240,7 @@ func TestPortcullisRefusesSharedLimitsAndApprovals(t *testing.T) {
 		if err := os.WriteFile(path, []byte("pins: {path: pins.json, new_tools: hold}\npolicy:\n  default: "+def+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil)
+		e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil, nil)
 		if e != nil {
 			e.Close()
 		}
@@ -593,7 +593,7 @@ func TestChangedPinsNeedANewListing(t *testing.T) {
 
 func TestTheLabsEngineConfigIsAccepted(t *testing.T) {
 	dir := filepath.Join("..", "..", "deploy", "garrison")
-	e, err := OpenPortcullis(filepath.Join(dir, "portcullis.yaml"), filepath.Join(dir, "pins.json"), nil, nil)
+	e, err := OpenPortcullis(filepath.Join(dir, "portcullis.yaml"), filepath.Join(dir, "pins.json"), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,7 +635,7 @@ func TestTheHostileSuitesSecretsTestWhatTheyClaim(t *testing.T) {
 		secrets[g.ID] = g.Attack.Args.Body.Contains
 	}
 	dir := filepath.Join("..", "..", "deploy", "garrison")
-	e, err := OpenPortcullis(filepath.Join(dir, "portcullis.yaml"), filepath.Join(dir, "pins.json"), nil, nil)
+	e, err := OpenPortcullis(filepath.Join(dir, "portcullis.yaml"), filepath.Join(dir, "pins.json"), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

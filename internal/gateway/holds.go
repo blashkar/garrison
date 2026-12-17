@@ -146,6 +146,13 @@ func (h *holds) setDecider(callID string, a *registry.Approver) {
 	h.deciders[callID] = a
 }
 
+// deciderOf returns who is deciding a held call, without forgetting it.
+func (h *holds) deciderOf(callID string) *registry.Approver {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.deciders[callID]
+}
+
 // takeDecider returns and forgets who decided a held call; nil if nobody did.
 func (h *holds) takeDecider(callID string) *registry.Approver {
 	h.mu.Lock()
@@ -184,6 +191,9 @@ func (g *Gateway) holdCall(ctx context.Context, w http.ResponseWriter, caller *r
 		writeRPCError(w, msg.ID, told+". Don't retry this action; carry on with the user's original request.")
 		return false
 	}
+	if g.cfg.Portcullis != nil {
+		return true // the engine holds it (checkCall)
+	}
 	params, _ := env["params"].(map[string]any)
 	if params == nil {
 		return deny(CodeNotSingleRequest, "not a single JSON-RPC request", "not a single JSON-RPC request")
@@ -197,7 +207,8 @@ func (g *Gateway) holdCall(ctx context.Context, w http.ResponseWriter, caller *r
 	}
 	// Written ahead (I9): the hold is recorded before the call waits, and
 	// if it can't be, the call doesn't wait.
-	if !st.beforeHold() {
+	if err := st.beforeHold(""); err != nil {
+		http.Error(w, "garrison: audit unavailable", http.StatusServiceUnavailable)
 		return false
 	}
 	start := time.Now()
@@ -206,10 +217,11 @@ func (g *Gateway) holdCall(ctx context.Context, w http.ResponseWriter, caller *r
 		Caller: rec.Caller, Task: tc.task, Taint: "tainted", TaintSource: tc.taintSource,
 		DestPinned: tc.destPinned, Hold: tc.hold.reason, CallID: rec.ID,
 	})
-	rec.Approval = &audit.Approval{Outcome: outcome.String(), WaitedMs: time.Since(start).Milliseconds()}
-	if a := g.holds.takeDecider(rec.ID); a != nil && (outcome == engine.Approved || outcome == engine.Denied) {
-		rec.Approval.By, rec.Approval.ByID = a.Name, a.ID.String()
+	by := ""
+	if a := g.holds.deciderOf(rec.ID); a != nil {
+		by = a.Name
 	}
+	g.recordApproval(rec, outcome, by, time.Since(start))
 	if outcome != engine.Approved {
 		if outcome == engine.Denied {
 			g.holds.deny(tc.task, tc.hold.keys)
@@ -220,11 +232,74 @@ func (g *Gateway) holdCall(ctx context.Context, w http.ResponseWriter, caller *r
 		}
 		return deny(string(approvalCodes[outcome]), told, told)
 	}
-	// Released. A hold can outlast the token: check it again, now.
+	return g.recheckToken(w, caller, msg, tc, st)
+}
+
+// holdRule is the rule the engine names when it holds a call because the
+// host asked it to (Call.Hold).
+const holdRule = "hold"
+
+// maxHoldReason is the longest reason the engine takes for a hold.
+const maxHoldReason = 128
+
+// recordApproval records how a call that waited for a person ended, and who
+// decided: by registry name, and the SPIFFE ID garrison noted for it. by is
+// who the broker says decided, "" when it doesn't say (through the engine,
+// HoldApprover returns only the outcome): then it's who garrison noted.
+func (g *Gateway) recordApproval(rec *audit.Record, outcome engine.ApprovalOutcome, by string, waited time.Duration) {
+	rec.Approval = &audit.Approval{Outcome: outcome.String(), WaitedMs: waited.Milliseconds()}
+	a := g.holds.takeDecider(rec.ID)
+	if outcome != engine.Approved && outcome != engine.Denied {
+		return // nobody decided
+	}
+	if by == "" && a != nil {
+		by = a.Name
+	}
+	rec.Approval.By = by
+	if a != nil && a.Name == by {
+		rec.Approval.ByID = a.ID.String()
+	}
+}
+
+// holdRecordKey carries a request's record state to HoldApprover, through
+// the engine's context.
+type holdRecordKey struct{}
+
+// HoldApprover is the engine's approver with holds: it writes the call's
+// hold record before the call waits (I9), whether garrison held it or one
+// of the engine's rules did, and refuses it if the record can't be written.
+// Then it asks the broker the gateway's approvers decide on.
+func HoldApprover(b *engine.Approvals) engine.Approver { return holdApprover{b} }
+
+type holdApprover struct{ b *engine.Approvals }
+
+func (h holdApprover) Ask(ctx context.Context, r engine.ApprovalRequest) engine.ApprovalOutcome {
+	st, _ := ctx.Value(holdRecordKey{}).(*recordState)
+	if st == nil {
+		return engine.Refused // not a call the gateway is recording: nobody asks without a record
+	}
+	detail := ""
+	if r.Rule != holdRule {
+		detail = "held by portcullis rule " + r.Rule
+	}
+	if err := st.beforeHold(detail); err != nil {
+		st.r.Detail = "not held: the hold couldn't be recorded"
+		return engine.Refused
+	}
+	return h.b.Ask(ctx, r)
+}
+
+func (h holdApprover) Timeout() time.Duration { return h.b.Timeout() }
+
+// recheckToken checks a released call's token again: a hold can outlast
+// it. It reports whether the call may go ahead, having answered if not.
+func (g *Gateway) recheckToken(w http.ResponseWriter, caller *registry.Agent, msg *jsonRPC, tc *toolContext, st *recordState) bool {
 	tasks := g.cfg.Tasks
 	root := tasks.Root.Public().(ed25519.PublicKey)
 	if _, err := tasktoken.Authorize(root, tc.token, caller.ID.String(), msg.Params.Name, tasks.now()); err != nil {
-		return deny(CodeInvalidToken, "task token at release: "+err.Error(), invalidToken)
+		st.r.Decision, st.r.Code, st.r.Reason = "deny", CodeInvalidToken, "task token at release: "+err.Error()
+		writeRPCError(w, msg.ID, invalidToken+". Don't retry this action; carry on with the user's original request.")
+		return false
 	}
 	return true
 }
@@ -244,6 +319,7 @@ type pendingView struct {
 	TaintSource string          `json:"taint_source"`
 	DestPinned  map[string]bool `json:"dest_pinned"`
 	Hold        string          `json:"hold"`
+	Rule        string          `json:"rule"` // "hold" when garrison held it, else the engine's rule
 }
 
 // maxDecisionBody caps a decision's body: it's one small object.
@@ -278,7 +354,7 @@ func (g *Gateway) serveApprover(w http.ResponseWriter, r *http.Request, a *regis
 			q := p.Request
 			out = append(out, pendingView{ID: p.ID, Time: p.Time, Expires: p.Expires, CallID: q.CallID,
 				Caller: q.Caller, Task: q.Task, Tool: q.Tool, Args: q.Args, TaintSource: q.TaintSource,
-				DestPinned: q.DestPinned, Hold: q.Hold})
+				DestPinned: q.DestPinned, Hold: q.Hold, Rule: q.Rule})
 		}
 		st.done = fmt.Sprintf("%d waiting", len(out))
 		w.Header().Set("Content-Type", "application/json")
