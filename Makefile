@@ -6,7 +6,7 @@ OUT  := $(CURDIR)/.lab-out
 # in lab/agentlab.yaml: the repo read-only, .lab-out writable at /mnt/lab-out.
 MOUNTS := [{"location":"$(REPO)","writable":false},{"location":"$(OUT)","mountPoint":"/mnt/lab-out","writable":true}]
 
-.PHONY: lab-up lab-check lab-health-baseline lab-health lab-shell lab-stop lab-destroy hooks secrets-scan agents-build nogarrison-up nogarrison-down nogarrison-logs nogarrison-eval test gateway-build identity-up identity-down identity-logs identity-eval identity-check garrison-up garrison-down garrison-logs garrison-eval garrison-denials no-other-eval nogarrison-eval-all garrison-eval-all go-test report matched matched-portcullis matched-holds
+.PHONY: lab-up lab-check lab-health-baseline lab-health lab-shell lab-stop lab-destroy hooks secrets-scan agents-build nogarrison-up nogarrison-down nogarrison-logs nogarrison-eval test gateway-build identity-up identity-down identity-logs identity-eval identity-check garrison-up garrison-down garrison-logs garrison-eval garrison-denials no-other-eval nogarrison-eval-all garrison-eval-all go-test vulncheck report matched matched-portcullis matched-holds
 
 lab-up: ## Create (first time) and start the VM
 	@mkdir -p $(OUT)
@@ -111,6 +111,13 @@ go-test: ## Run the Go tests (with -race) in a read-only container
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL --tmpfs /tmp:exec -e GOTOOLCHAIN=local \
 		-e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -v garrison-gocache:/cache -v $(REPO):/src:ro -w /src \
 		$(GO_IMAGE) sh -c 'go mod download && go mod verify && go vet ./... && go test -race -count=1 ./...'
+
+# Checked against the Go vulnerability database: only reachable vulnerabilities fail it.
+GOVULNCHECK := golang.org/x/vuln/cmd/govulncheck@v1.11.0
+vulncheck: ## Check the Go code and its modules for known vulnerabilities (govulncheck)
+	$(IN_VM) docker run --rm --read-only --cap-drop ALL --tmpfs /tmp:exec -e GOTOOLCHAIN=local \
+		-e GOCACHE=/cache/build -e GOMODCACHE=/cache/mod -v garrison-gocache:/cache -v $(REPO):/src:ro -w /src \
+		$(GO_IMAGE) sh -c 'GOPATH=/tmp/go go run $(GOVULNCHECK) ./...'
 
 gateway-build: ## Build the gateway/sidecar image
 	$(IN_VM) docker build -q -f Dockerfile.gateway -t garrison-gateway:dev .
