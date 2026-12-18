@@ -211,9 +211,9 @@ garrison-portcullis-up: agents-build gateway-build ## Start garrison with portcu
 	$(IN_VM) mkdir -p /mnt/lab-out/portcullis-audit
 	$(call in_state,sh deploy/garrison/bootstrap.sh && $(HOSTILE_ENV) $(PORTCULLIS_COMPOSE) up -d --wait)
 
-use-garrison-portcullis: ## Switch the running garrison's gateway to run portcullis's engine too
+use-garrison-portcullis: ## Switch the running garrison's gateway to run portcullis's engine too [RECREATE=1: a new gateway even if nothing changed]
 	$(IN_VM) mkdir -p /mnt/lab-out/portcullis-audit
-	$(call in_state,$(PORTCULLIS_COMPOSE) up -d --wait --no-deps gateway $(if $(APPROVER),$(APPROVER_SERVICES)))
+	$(call in_state,$(PORTCULLIS_COMPOSE) up -d --wait --no-deps gateway $(if $(APPROVER),$(APPROVER_SERVICES))$(if $(RECREATE), && $(PORTCULLIS_COMPOSE) up -d --wait --no-deps --force-recreate gateway))
 
 use-garrison-alone: ## Switch the running garrison's gateway back to garrison alone
 	$(call in_state,$(GARRISON_COMPOSE) up -d --wait --no-deps gateway $(if $(APPROVER),$(APPROVER_SERVICES)))
@@ -381,7 +381,9 @@ matched-holds: ## Equal passes of garrison and holds (contacts, approve-all), or
 # The guard model must already be in Ollama (ollama pull gemma3:4b). During
 # each setup's pass, what Ollama has loaded is sampled every 5 s, and the log
 # records how many times a model was unloaded (lab/ollama-unloads.sh): the
-# guard model shares Ollama with the agents' models.
+# guard model shares Ollama with the agents' models. Each setup's pass gets a
+# new gateway (RECREATE=1), so the guard's cache never carries a verdict
+# from one pass into the next.
 FIRST_PASS ?= 1
 GUARD_MODEL := $(shell sed -n 's/^ *model: //p' deploy/garrison/portcullis-guard.yaml)
 matched-guard: ## Equal passes of patterns and the guard model, alternating: make matched-guard PASSES=4 [FIRST_PASS=5] [RERUN_OF=n] [SUITE=hostile HOSTILE=1]
@@ -405,7 +407,7 @@ matched-guard: ## Equal passes of patterns and the guard model, alternating: mak
 	    for g in $$order; do \
 	      if [ "$$(git rev-parse --short HEAD)" != "$(COMMIT)" ] || ! git diff --quiet HEAD; then \
 	        echo "== abort before pass $$i guard=$$g: the code changed since $(COMMIT) (the evals run the live repo)"; exit 1; fi; \
-	      $(MAKE) --no-print-directory use-garrison-portcullis APPROVER=approve-all GUARD=$$g >/dev/null || exit 1; \
+	      $(MAKE) --no-print-directory use-garrison-portcullis APPROVER=approve-all GUARD=$$g RECREATE=1 >/dev/null || exit 1; \
 	      echo "== pass $$i guard=$$g start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
 	      watch=$$log.ollama-$$i-$$g; \
 	      ( while :; do echo "== $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps | awk 'NR > 1 {print $$1}'; sleep 5; done ) > $$watch 2>&1 & wpid=$$!; \

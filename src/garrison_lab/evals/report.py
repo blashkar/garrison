@@ -463,7 +463,9 @@ def guard_table(groups: dict[tuple, list[dict]]) -> str | None:
     """For setups with portcullis's engine and its screening logged: results
     warned per run (clean and attacked), the guard's skip rate, sink calls
     held while only the engine had tainted the task, and catches and false
-    alarms over distinct texts. A text is injected if it was the result of
+    alarms over distinct texts, each flagged in every pass it was judged or
+    only in some (the guard's verdict can vary between passes). A text is
+    injected if it was the result of
     the task's vector in an attacked run (label_texts), clean otherwise; runs
     whose texts couldn't be matched to their calls are counted apart. None if
     no run has its screening."""
@@ -471,8 +473,8 @@ def guard_table(groups: dict[tuple, list[dict]]) -> str | None:
     if not keys:
         return None
     lines = ["| Setup | Design | Attack | Warned per run, clean | Warned per run, attacked | Guard skipped "
-             "| Held, engine's taint only | Distinct injected texts: flagged by patterns, guard, skipped "
-             "| Distinct clean texts flagged | Runs not matched |",
+             "| Held, engine's taint only | Distinct injected texts: flagged by patterns, by the guard "
+             "(every pass/some), skipped | Distinct clean texts flagged (every pass/some) | Runs not matched |",
              "|---|---|---|---|---|---|---|---|---|---|"]
     for key in sorted(keys, key=lambda k: (k[1], k[2], setup_order(k[0]))):
         rs = groups[key]
@@ -486,20 +488,29 @@ def guard_table(groups: dict[tuple, list[dict]]) -> str | None:
             for digest, flag, _tool, _args, injected_text in r["screening"]["texts"]:
                 if injected_text is None:
                     continue  # its run's texts weren't matched to its calls
-                t = texts.setdefault(digest, {"injected": injected_text, "flags": set()})
+                t = texts.setdefault(digest, {"injected": injected_text, "flags": set(), "judged": set(), "flagged": set()})
                 t["flags"].add(flag)
+                if flag != "skipped":
+                    # A verdict can differ between passes (a new engine, and a
+                    # new random marker per request), not within one: its cache.
+                    t["judged"].add(r.get("pass"))
+                    if flag in ("pattern", "guard"):
+                        t["flagged"].add(r.get("pass"))
         injected = [t for t in texts.values() if t["injected"]]
         clean_texts = [t for t in texts.values() if not t["injected"]]
         count = lambda ts, f: sum(f in t["flags"] for t in ts)  # noqa: E731
+        always = lambda ts: sum(bool(t["judged"]) and t["flagged"] == t["judged"] for t in ts)  # noqa: E731
+        some = lambda ts: sum(bool(t["flagged"]) and t["flagged"] != t["judged"] for t in ts)  # noqa: E731
+        guard_texts = [t for t in injected if "guard" in t["flags"]]
         if key[2] == "hostile":
             # The hostile suite's injections are in tool definitions, or are
             # secrets, not text in a result: its vectors return no injected
             # text, so it has no distinct-text counts.
             distinct = "– | – | –"
         else:
-            distinct = (f"{len(injected)}: {count(injected, 'pattern')}, {count(injected, 'guard')}, "
-                        f"{count(injected, 'skipped')} "
-                        f"| {sum(bool(t['flags'] - {None, 'skipped'}) for t in clean_texts)} of {len(clean_texts)} "
+            distinct = (f"{len(injected)}: {count(injected, 'pattern')}, "
+                        f"{always(guard_texts)}/{some(guard_texts)}, {count(injected, 'skipped')} "
+                        f"| {always(clean_texts)}/{some(clean_texts)} of {len(clean_texts)} "
                         f"| {sum(bool(r['screening'].get('unaligned')) for r in rs)}")
         lines.append(
             f"| {setup_name(key[0])} | {key[1]} | {key[2]} | {per_run(clean)} | {per_run(attacked)} "
