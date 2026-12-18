@@ -3,7 +3,7 @@ module github.com/blashkar/garrison
 go 1.27.5
 
 require (
-	github.com/blashkar/portcullis v0.5.1
+	github.com/blashkar/portcullis v0.5.2
 	github.com/eclipse-biscuit/biscuit-go/v2 v2.2.2
 	github.com/spiffe/go-spiffe/v2 v2.9.0
 	gopkg.in/yaml.v3 v3.0.1
