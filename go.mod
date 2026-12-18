@@ -3,14 +3,14 @@ module github.com/blashkar/garrison
 go 1.27.5
 
 require (
-	github.com/blashkar/portcullis v0.4.2
+	github.com/blashkar/portcullis v0.5.1
 	github.com/eclipse-biscuit/biscuit-go/v2 v2.2.2
 	github.com/spiffe/go-spiffe/v2 v2.9.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
-	cel.dev/cel-go v0.33.4 // indirect
+	cel.dev/cel-go v0.33.5 // indirect
 	cel.dev/expr v0.25.2 // indirect
 	github.com/Microsoft/go-winio v0.6.2 // indirect
 	github.com/alecthomas/participle/v2 v2.1.4 // indirect
