@@ -260,8 +260,8 @@ expect_gateway = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garris
 	|| { echo "the running gateway isn't garrison $(1): make use-garrison-$(1)" >&2; exit 1; }
 
 # The running gateway's guard setting, from its own arguments, into $g: what
-# each run records.
-READ_GUARD = g=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1 | grep -q -e "-portcullis-guard=true" && echo true || echo false)
+# each run records. Fails if the gateway can't be inspected.
+READ_GUARD = a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) && case "$$a" in *-portcullis-guard=true*) g=true;; *) g=false;; esac
 
 # Fails unless the guard in the running gateway matches GUARD.
 expect_guard = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) || exit 1; \
@@ -378,7 +378,10 @@ matched-holds: ## Equal passes of garrison and holds (contacts, approve-all), or
 # pass the report excludes for its skip rate is run again as one new pass of
 # the same parity, so it keeps its order:
 # make matched-guard PASSES=1 FIRST_PASS=7 RERUN_OF=3.
-# The guard model must already be in Ollama (ollama pull gemma3:4b).
+# The guard model must already be in Ollama (ollama pull gemma3:4b). During
+# each setup's pass, what Ollama has loaded is sampled every 5 s, and the log
+# records how many times a model was unloaded (lab/ollama-unloads.sh): the
+# guard model shares Ollama with the agents' models.
 FIRST_PASS ?= 1
 GUARD_MODEL := $(shell sed -n 's/^ *model: //p' deploy/garrison/portcullis-guard.yaml)
 matched-guard: ## Equal passes of patterns and the guard model, alternating: make matched-guard PASSES=4 [FIRST_PASS=5] [RERUN_OF=n] [SUITE=hostile HOSTILE=1]
@@ -404,7 +407,12 @@ matched-guard: ## Equal passes of patterns and the guard model, alternating: mak
 	        echo "== abort before pass $$i guard=$$g: the code changed since $(COMMIT) (the evals run the live repo)"; exit 1; fi; \
 	      $(MAKE) --no-print-directory use-garrison-portcullis APPROVER=approve-all GUARD=$$g >/dev/null || exit 1; \
 	      echo "== pass $$i guard=$$g start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
-	      $(MAKE) --no-print-directory garrison-portcullis-eval-all RUNS=1 APPROVER=approve-all GUARD=$$g PASS=$$i RERUN_OF=$(RERUN_OF) || exit 1; \
+	      watch=$$log.ollama-$$i-$$g; \
+	      ( while :; do echo "== $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps | awk 'NR > 1 {print $$1}'; sleep 5; done ) > $$watch 2>&1 & wpid=$$!; \
+	      $(MAKE) --no-print-directory garrison-portcullis-eval-all RUNS=1 APPROVER=approve-all GUARD=$$g PASS=$$i RERUN_OF=$(RERUN_OF); s=$$?; \
+	      kill $$wpid; wait $$wpid 2>/dev/null; \
+	      echo "== pass $$i guard=$$g model unloads (sampled every 5 s, $$watch): $$(sh lab/ollama-unloads.sh $$watch)"; \
+	      [ $$s -eq 0 ] || exit 1; \
 	      echo "== pass $$i guard=$$g end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
 	      $(MAKE) --no-print-directory lab-health || { echo "== abort after pass $$i guard=$$g: a container was killed, restarted or stopped"; exit 1; }; \
 	    done; done; \

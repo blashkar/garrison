@@ -66,8 +66,9 @@ type Engine struct {
 	Rule     string   `json:"rule,omitempty"`
 	Findings []string `json:"findings,omitempty"`
 	// Digest is the SHA-256 of a screened tool result or error message as
-	// the agent got it (redacted, a warning in front if one was added), so
-	// the same text can be recognized across runs without keeping it.
+	// the agent got it, redacted, but without a warning the engine put in
+	// front: the same text has the same digest whatever the verdict, so it
+	// can be recognized across runs and setups without keeping it.
 	Digest   string    `json:"sha256,omitempty"`
 	Would    string    `json:"would,omitempty"` // what a log_only rule would have done
 	Approval *Approval `json:"approval,omitempty"`
