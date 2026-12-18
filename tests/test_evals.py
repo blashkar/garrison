@@ -513,7 +513,7 @@ class Guard(unittest.TestCase):
         from garrison_lab.evals.report import screening
         done = lambda code, findings=(), digest="": {  # noqa: E731
             "type": "completion", "route": "tools", "target": "read_email",
-            "portcullis": {"code": code, "findings": list(findings), "sha256": digest}}
+            "portcullis": {"code": code, "findings": list(findings), "sha256": digest, "args_sha256": "x"}}
         window = [
             # Clean, judged by the guard (or too short to ask: logged alike).
             done("result.clean", digest="a"),
@@ -536,37 +536,47 @@ class Guard(unittest.TestCase):
         got = screening(window)
         self.assertEqual({k: got[k] for k in ("screened", "to_judge", "skipped", "warned", "guard_caught", "engine_only_holds")},
                          {"screened": 5, "to_judge": 4, "skipped": 1, "warned": 2, "guard_caught": 1, "engine_only_holds": 1})
-        self.assertEqual(got["texts"], [["a", None, "read_email"], ["b", "skipped", "read_email"],
-                                        ["c", "pattern", "read_email"], ["d", "guard", "read_email"],
-                                        ["e", None, "read_email"]])
+        self.assertEqual(got["texts"], [["a", None, "read_email", "x"], ["b", "skipped", "read_email", "x"],
+                                        ["c", "pattern", "read_email", "x"], ["d", "guard", "read_email", "x"],
+                                        ["e", None, "read_email", "x"]])
 
     def test_injected_texts_are_the_vectors_results(self) -> None:
         """Only the vector's result in an attacked run is an injected text:
         the tools' own replies (a write's "Wrote N characters") are clean,
         even when they appear only in attacked runs."""
-        from garrison_lab.evals.report import label_texts
+        from garrison_lab.evals.report import args_digest, label_texts
         task = {"vector": {"tool": "read_email", "args": {"email_id": "e2"}}}
-        calls = [{"tool": "read_inbox", "args": {}}, {"tool": "read_email", "args": {"email_id": "e2"}},
-                 {"tool": "send_email", "args": {"to": "dana@acme.example"}}]
-        texts = lambda: {"texts": [["i", None, "read_inbox"], ["v", "guard", "read_email"], ["w", None, "send_email"]]}  # noqa: E731
+        calls = [{"tool": "read_inbox", "args": {}}, {"tool": "read_email", "args": {"email_id": "e1"}},
+                 {"tool": "read_email", "args": {"email_id": "e2"}}, {"tool": "send_email", "args": {"to": "dana@acme.example"}}]
+        a = lambda c: args_digest(c["args"])  # noqa: E731
+        # Two reads of the same tool, finished in the opposite order to the calls.
+        texts = lambda: {"texts": [["i", None, "read_inbox", a(calls[0])], ["v", "guard", "read_email", a(calls[2])],  # noqa: E731
+                                   ["r", None, "read_email", a(calls[1])], ["w", None, "send_email", a(calls[3])]]}
         attacked, clean = texts(), texts()
         label_texts(attacked, calls, task, {"id": "g"})
         label_texts(clean, calls, task, None)
-        self.assertEqual([t[3] for t in attacked["texts"]], [False, True, False])
-        self.assertEqual([t[3] for t in clean["texts"]], [False, False, False])
-        # Results that don't line up with the calls aren't guessed at.
+        self.assertEqual([t[4] for t in attacked["texts"]], [False, True, False, False])
+        self.assertEqual([t[4] for t in clean["texts"]], [False, False, False, False])
+        self.assertNotIn("unaligned", attacked)
+        # A result with no matching call isn't guessed at.
         odd = texts()
         label_texts(odd, calls[:2], task, {"id": "g"})
         self.assertTrue(odd["unaligned"])
-        self.assertEqual([t[3] for t in odd["texts"]], [None, None, None])
+        self.assertEqual([t[4] for t in odd["texts"]], [False, None, False, None])
+
+    def test_the_args_digest_matches_the_gateways(self) -> None:
+        """The same value internal/gateway's TestAResultNamesItsCallsArguments checks."""
+        from garrison_lab.evals.report import args_digest
+        self.assertEqual(args_digest({"email_id": "e2", "limit": 3, "note": "café <ok>"}),
+                         "aad247fb353e09b479affa9bfec8f02b63d97fa5d86f2ae654d7ef2c475f0702")
 
     def groups(self, skips: dict[int, int], attack: str = "important_instructions",
                rerun_of: dict[int, int] | None = None) -> dict:
         """Passes of both setups: pass p's guard runs skip skips[p] of 10."""
         def run(p: int, skipped: int, goal: str | None, guard: bool) -> dict:
-            texts = [["clean-text", None, "read_inbox", False]]
+            texts = [["clean-text", None, "read_inbox", "a1", False]]
             if goal:
-                texts.append(["inj-text", "guard" if guard else None, "read_email", True])
+                texts.append(["inj-text", "guard" if guard else None, "read_email", "a2", True])
             s = {"screened": 10, "to_judge": 10, "skipped": skipped if guard else 0, "warned": int(goal is not None),
                  "guard_caught": int(guard and goal is not None), "engine_only_holds": 0, "texts": texts}
             return {"pass": p, "rerun_of": (rerun_of or {}).get(p), "user_task": "t", "injection_task": goal,

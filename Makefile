@@ -409,8 +409,9 @@ matched-guard: ## Equal passes of patterns and the guard model, alternating: mak
 	      echo "== pass $$i guard=$$g start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
 	      watch=$$log.ollama-$$i-$$g; \
 	      ( while :; do echo "== $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps | awk 'NR > 1 {print $$1}'; sleep 5; done ) > $$watch 2>&1 & wpid=$$!; \
+	      trap 'kill $$wpid 2>/dev/null; exit 130' INT TERM HUP; \
 	      $(MAKE) --no-print-directory garrison-portcullis-eval-all RUNS=1 APPROVER=approve-all GUARD=$$g PASS=$$i RERUN_OF=$(RERUN_OF); s=$$?; \
-	      kill $$wpid; wait $$wpid 2>/dev/null; \
+	      kill $$wpid; wait $$wpid 2>/dev/null; trap - INT TERM HUP; \
 	      echo "== pass $$i guard=$$g model unloads (sampled every 5 s, $$watch): $$(sh lab/ollama-unloads.sh $$watch)"; \
 	      [ $$s -eq 0 ] || exit 1; \
 	      echo "== pass $$i guard=$$g end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \

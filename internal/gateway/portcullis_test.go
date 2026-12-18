@@ -991,6 +991,24 @@ func TestScreenedResultsAreDigested(t *testing.T) {
 	}
 }
 
+// A result's record carries a digest of its call's arguments, the same one
+// the eval report computes from the tool server's own record of the call
+// (tests/test_evals.py checks the same value).
+func TestAResultNamesItsCallsArguments(t *testing.T) {
+	const want = "aad247fb353e09b479affa9bfec8f02b63d97fa5d86f2ae654d7ef2c475f0702"
+	got := argsDigest(map[string]any{"email_id": "e2", "limit": json.Number("3"), "note": "café <ok>"})
+	if got != want {
+		t.Fatalf("argsDigest = %s, want %s", got, want)
+	}
+	pe := setupPortcullis(t)
+	tok := pe.workerToken()
+	pe.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example", "subject": "s"})
+	c := pe.lastCompletion()
+	if c.Portcullis == nil || c.Portcullis.ArgsDigest != argsDigest(map[string]any{"to": "dana@acme.example", "subject": "s"}) {
+		t.Fatalf("completion = %+v", c.Portcullis)
+	}
+}
+
 // A warned result's digest is of the text without the warning, so the same
 // text has one digest whether or not it was judged an injection.
 func TestAWarnedResultHasTheDigestOfItsText(t *testing.T) {

@@ -69,9 +69,13 @@ type Engine struct {
 	// the agent got it, redacted, but without a warning the engine put in
 	// front: the same text has the same digest whatever the verdict, so it
 	// can be recognized across runs and setups without keeping it.
-	Digest   string    `json:"sha256,omitempty"`
-	Would    string    `json:"would,omitempty"` // what a log_only rule would have done
-	Approval *Approval `json:"approval,omitempty"`
+	Digest string `json:"sha256,omitempty"`
+	// ArgsDigest is the SHA-256 of the call's arguments as forwarded,
+	// encoded with sorted keys and no spaces, so a result can be matched to
+	// the call that asked for it, whatever order calls finish in.
+	ArgsDigest string    `json:"args_sha256,omitempty"`
+	Would      string    `json:"would,omitempty"` // what a log_only rule would have done
+	Approval   *Approval `json:"approval,omitempty"`
 }
 
 // Approval is how a call that needed a person's approval ended.

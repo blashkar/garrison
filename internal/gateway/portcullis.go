@@ -350,11 +350,27 @@ func (g *Gateway) screenResult(ctx context.Context, msg map[string]any, pc *pend
 	if screened != nil {
 		sum := sha256.Sum256(screened)
 		pc.st.engine.Digest = hex.EncodeToString(sum[:])
+		pc.st.engine.ArgsDigest = argsDigest(pc.call.Args)
 	}
 	if (d.Taints || slices.Contains(d.Findings, engine.FindingGuardSkipped)) && pc.taint != nil {
 		pc.taint()
 	}
 	return ""
+}
+
+// argsDigest is the SHA-256 of a call's arguments, encoded as forwarded:
+// sorted keys, no spaces, "<" and non-ASCII as themselves. The eval report
+// computes the same from the calls the tool server recorded.
+func argsDigest(args map[string]any) string {
+	if args == nil {
+		args = map[string]any{}
+	}
+	b, err := encodeJSON(args)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // unwarned is a screened result without the warning the engine put first in
