@@ -40,6 +40,11 @@ type Record struct {
 	Decision string    `json:"decision,omitempty"` // allow or deny; empty in a completion
 	Code     string    `json:"code,omitempty"`     // for a deny: a fixed reason code, e.g. sink.unpinned_destination
 	Reason   string    `json:"reason,omitempty"`   // why, for a deny
+	// TaintBy is "portcullis" on a refused or held sink call whose context
+	// was tainted only by what portcullis's engine found in results the
+	// registry trusts (a finding, or a guard that couldn't judge): no
+	// untrusted output had been read.
+	TaintBy string `json:"taint_by,omitempty"`
 	// For every denied tool call, whatever the reason, the arguments that
 	// decide where its effect would have gone (the catalog's destinations;
 	// {} if it has none), so a refusal shows what the call was aimed at even

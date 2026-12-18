@@ -21,6 +21,7 @@ import (
 	"sync"
 
 	"github.com/blashkar/portcullis/engine"
+	"gopkg.in/yaml.v3"
 
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
@@ -60,6 +61,36 @@ func checkPortcullisNames(reg *registry.Registry) error {
 	return nil
 }
 
+// GuardOptions turns on portcullis's guard model: a local model, through
+// Ollama, asked whether a tool result tries to steer the agent reading it.
+// Each needs a gateway flag of its own, off by default, so a config file
+// alone can't start sending tool results to a model.
+type GuardOptions struct {
+	// Use lets the config's inject.guard run. The config must enable it
+	// too: the gateway refuses a flag and a config that disagree.
+	Use bool
+	// AllowRemote lets the guard's Ollama be on another machine, which then
+	// receives every tool result and error message the guard checks,
+	// redacted. Needs Use.
+	AllowRemote bool
+}
+
+// configGuard reports whether a portcullis config enables the guard model.
+func configGuard(data []byte) (bool, error) {
+	var c struct {
+		Inject struct {
+			Action string `yaml:"action"`
+			Guard  struct {
+				Enabled bool `yaml:"enabled"`
+			} `yaml:"guard"`
+		} `yaml:"inject"`
+	}
+	if err := yaml.Unmarshal(data, &c); err != nil {
+		return false, fmt.Errorf("portcullis config: %w", err)
+	}
+	return c.Inject.Guard.Enabled && c.Inject.Action != "off", nil
+}
+
 // OpenPortcullis builds portcullis's engine for the gateway from its config
 // and a reviewed pin file it only reads: tool definitions are approved by
 // changing that file, never by the gateway. It refuses a config that would
@@ -74,13 +105,29 @@ func checkPortcullisNames(reg *registry.Registry) error {
 //
 // With an approver (HoldApprover), the engine asks it about calls its rules
 // hold and about calls garrison holds (Call.Hold, ADR-0008).
-func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChanged func(), approver engine.Approver) (*engine.Engine, error) {
+//
+// The guard model runs only with guard.Use and a config that enables it; its
+// Ollama may be on another machine only with guard.AllowRemote too.
+func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChanged func(), approver engine.Approver, guard GuardOptions) (*engine.Engine, error) {
 	if pinsPath == "" {
 		return nil, errors.New("portcullis needs a reviewed pin file")
+	}
+	if guard.AllowRemote && !guard.Use {
+		return nil, errors.New("portcullis: a remote guard needs the guard model turned on")
 	}
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err
+	}
+	enabled, err := configGuard(data)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case guard.Use && !enabled:
+		return nil, errors.New("portcullis: the guard model is turned on, but the config doesn't enable inject.guard")
+	case !guard.Use && enabled:
+		return nil, errors.New("portcullis: the config enables inject.guard, but the guard model isn't turned on")
 	}
 	cfg, err := engine.Parse(data, filepath.Dir(configPath))
 	if err != nil {
@@ -91,7 +138,11 @@ func OpenPortcullis(configPath, pinsPath string, logger *slog.Logger, pinsChange
 		return nil, fmt.Errorf("portcullis pins: %w", err)
 	}
 	opts := engine.Options{Pins: pins, Logger: logger, OnPinsChanged: pinsChanged,
-		RequireScopedLimits: true, RequireApproverForApprovalRules: true}
+		RequireScopedLimits: true, RequireApproverForApprovalRules: true,
+		UseGuardModel: guard.Use, AllowRemoteGuard: guard.AllowRemote}
+	if guard.Use && logger != nil {
+		logger.Info("portcullis's guard model checks tool results", "remote_allowed", guard.AllowRemote)
+	}
 	if approver != nil {
 		opts.Approver = approver
 		if rules := cfg.ApprovalRules(); len(rules) > 0 && logger != nil {
@@ -253,7 +304,9 @@ func allowedContent(result map[string]any) error {
 // screenResult runs the engine on a tools/call response, in place: a result
 // is checked for content types, then redacted and checked for injection; an
 // error's message is screened the same way. What the engine found taints the
-// caller.
+// caller, and so does a result the guard model couldn't judge: it fails
+// closed (the engine leaves Taints false when only the patterns ran and
+// found nothing).
 func (g *Gateway) screenResult(ctx context.Context, msg map[string]any, pc *pendingCall) (refused string) {
 	e := g.cfg.Portcullis.Engine
 	var d engine.Decision
@@ -283,7 +336,7 @@ func (g *Gateway) screenResult(ctx context.Context, msg map[string]any, pc *pend
 		return "neither a result nor an error"
 	}
 	pc.st.engine = engineRecord(d)
-	if d.Taints && pc.taint != nil {
+	if (d.Taints || slices.Contains(d.Findings, engine.FindingGuardSkipped)) && pc.taint != nil {
 		pc.taint()
 	}
 	return ""

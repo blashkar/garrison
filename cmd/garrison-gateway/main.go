@@ -52,6 +52,8 @@ func run() error {
 	portcullisConfig := flag.String("portcullis", "", "portcullis engine config: run its policy, pinning and result screening on tool calls (garrison alone without it)")
 	portcullisPins := flag.String("portcullis-pins", "", "reviewed pin file of approved tool definitions, read-only (needed with -portcullis)")
 	portcullisServer := flag.String("portcullis-server", "tools", "the tool server's name in portcullis's pins and rules")
+	guard := flag.Bool("portcullis-guard", false, "let portcullis's config turn on its guard model, which sends tool results to Ollama (needs -portcullis and inject.guard in its config)")
+	guardRemote := flag.Bool("portcullis-guard-remote", false, "let the guard model's Ollama be on another machine, which then receives tool results and error messages, redacted (needs -portcullis-guard)")
 	approvals := flag.Bool("approvals", false, "hold a sink call the sink rule would refuse for an approver's decision instead (ADR-0008; needs -tasks)")
 	holdTimeout := flag.Duration("hold-timeout", 2*time.Minute, "how long a held call waits for a decision; keep it under the agents' tool-call timeout")
 	holdsPerTask := flag.Int("holds-per-task", gateway.DefaultHoldsPerTask, "the most calls one task may hold; after that they're refused")
@@ -126,12 +128,18 @@ func run() error {
 			if g := gw.Load(); g != nil {
 				g.PinsChanged()
 			}
-		}, approver)
+		}, approver, gateway.GuardOptions{Use: *guard, AllowRemote: *guardRemote})
 		if err != nil {
 			return err
 		}
 		defer e.Close()
 		cfg.Portcullis = &gateway.PortcullisConfig{Engine: e, Server: *portcullisServer, Approvals: broker}
+	}
+	if (*guard || *guardRemote) && *portcullisConfig == "" {
+		return errors.New("-portcullis-guard needs -portcullis")
+	}
+	if *guardRemote {
+		slog.Warn("the guard model's Ollama may be on another machine: it receives tool results and error messages, redacted")
 	}
 	g, err := gateway.New(cfg)
 	if err != nil {
@@ -151,7 +159,7 @@ func run() error {
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
 	}()
-	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names(), "tasks", *tasks, "portcullis", *portcullisConfig != "", "approvals", *approvals)
+	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names(), "tasks", *tasks, "portcullis", *portcullisConfig != "", "guard", *guard, "approvals", *approvals)
 	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
