@@ -12,8 +12,8 @@ github.com/alecthomas/repr v0.4.0 h1:GhI2A8MACjfegCPVq9f1FLvIBS+DrQ2KQBFZP1iFzXc
 github.com/alecthomas/repr v0.4.0/go.mod h1:Fr0507jx4eOXV7AlPV6AVZLYrLIuIeSOWtW57eE/O/4=
 github.com/antlr4-go/antlr/v4 v4.13.1 h1:SqQKkuVZ+zWkMMNkjy5FZe5mr5WURWnlpmOuzYWrPrQ=
 github.com/antlr4-go/antlr/v4 v4.13.1/go.mod h1:GKmUxMtwp6ZgGwZSva4eWPC5mS6vUAmOABFgjdkM7Nw=
-github.com/blashkar/portcullis v0.5.1 h1:NDol4JygVQTaNJqeQj83hHbU+kpRxO7xegYJlPc2cNk=
-github.com/blashkar/portcullis v0.5.1/go.mod h1:yhLS3EkoCP9IRvZl9/DMAxtEUXh/B7GucYKJnWb0nio=
+github.com/blashkar/portcullis v0.5.2 h1:fdApx684K5Zg8vUCv9UkX1RuPR4ENNCLiS9W5w6YUwI=
+github.com/blashkar/portcullis v0.5.2/go.mod h1:yhLS3EkoCP9IRvZl9/DMAxtEUXh/B7GucYKJnWb0nio=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/eclipse-biscuit/biscuit-go/v2 v2.2.2 h1:s2dGIIxFo8tl1CoUg51fXlvTmijQV1ApzFyOzEzlmxQ=
