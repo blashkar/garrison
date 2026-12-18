@@ -143,42 +143,69 @@ func (t *taints) read(agent, tool, task string, now time.Time, ttl time.Duration
 	if t.agents == nil {
 		t.agents = map[string]taint{}
 	}
-	if prev, ok := t.agents[agent]; !byEngine || !ok || prev.byEngine {
+	if prev, ok := t.agents[agent]; byEngine && ok && !prev.byEngine {
+		// Keep the untrusted read as the source, but never shorten the taint:
+		// the finding lasts a full TTL from now, like any other.
+		prev.until = later(prev.until, tt.until)
+		t.agents[agent] = prev
+	} else {
 		t.agents[agent] = tt
 	}
 	e := t.task(task, now, ttl)
 	e.members[agent] = true
-	if !byEngine || e.taint == nil || e.taint.byEngine {
+	if byEngine && e.taint != nil && !e.taint.byEngine {
+		kept := *e.taint
+		kept.until = later(kept.until, tt.until)
+		e.taint = &kept
+	} else {
 		e.taint = &tt
 	}
 }
 
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
 // get reports whether a call by agent under task is tainted, and by what.
 // A taint found through an agent is kept on the task: it never drops back.
+// Where the task, the agent or another member has a taint from untrusted
+// output, that's the one named, so an engine taint is named only when the
+// engine alone tainted the context.
 func (t *taints) get(agent, task string, now time.Time) (taint, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.prune(now)
+	var best *taint
+	consider := func(tt taint) {
+		if best == nil || (best.byEngine && !tt.byEngine) {
+			best = &tt
+		}
+	}
 	e := t.tasks[task]
 	if e != nil && e.taint != nil {
-		if own, ok := t.agents[agent]; ok && e.taint.byEngine && !own.byEngine {
-			return own, true // the agent read untrusted output, so not the engine alone
-		}
-		return *e.taint, true
+		consider(*e.taint)
 	}
 	if tt, ok := t.agents[agent]; ok {
-		return tt, true
+		consider(tt)
 	}
-	if e == nil {
-		return taint{}, false
-	}
-	for member := range e.members {
-		if tt, ok := t.agents[member]; ok {
-			e.taint = &tt
-			return tt, true
+	if e != nil {
+		for member := range e.members {
+			if tt, ok := t.agents[member]; ok {
+				consider(tt)
+			}
 		}
 	}
-	return taint{}, false
+	if best == nil {
+		return taint{}, false
+	}
+	if e != nil && (e.taint == nil || (e.taint.byEngine && !best.byEngine)) {
+		kept := *best
+		e.taint = &kept
+	}
+	return *best, true
 }
 
 // members returns the agents that have acted under task.
