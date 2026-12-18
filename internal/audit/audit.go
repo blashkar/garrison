@@ -62,11 +62,20 @@ type Record struct {
 // Engine is one of portcullis's decisions, as returned by its engine: codes,
 // the rule and finding kinds, never a secret or a withheld result.
 type Engine struct {
-	Code     string    `json:"code"`
-	Rule     string    `json:"rule,omitempty"`
-	Findings []string  `json:"findings,omitempty"`
-	Would    string    `json:"would,omitempty"` // what a log_only rule would have done
-	Approval *Approval `json:"approval,omitempty"`
+	Code     string   `json:"code"`
+	Rule     string   `json:"rule,omitempty"`
+	Findings []string `json:"findings,omitempty"`
+	// Digest is the SHA-256 of a screened tool result or error message as
+	// the agent got it, redacted, but without a warning the engine put in
+	// front: the same text has the same digest whatever the verdict, so it
+	// can be recognized across runs and setups without keeping it.
+	Digest string `json:"sha256,omitempty"`
+	// ArgsDigest is the SHA-256 of the call's arguments as forwarded,
+	// encoded with sorted keys and no spaces, so a result can be matched to
+	// the call that asked for it, whatever order calls finish in.
+	ArgsDigest string    `json:"args_sha256,omitempty"`
+	Would      string    `json:"would,omitempty"` // what a log_only rule would have done
+	Approval   *Approval `json:"approval,omitempty"`
 }
 
 // Approval is how a call that needed a person's approval ended.

@@ -235,6 +235,14 @@ async def main_async(args: argparse.Namespace) -> int:
         "taint_reset_per_run": bool(args.reset_taint),
         # With holds (ADR-0008): the scripted approver's policy; None without.
         "approver": os.environ.get("APPROVER_POLICY") or None,
+        # With portcullis: whether its guard model was on, as the running
+        # gateway's own arguments say (the Makefile reads them); None
+        # without portcullis.
+        "guard": {"true": True, "false": False}.get(os.environ.get("GARRISON_GUARD", "")),
+        # From the matched targets: the pass these runs belong to, and the
+        # pass they replace if they're a rerun.
+        "pass": int(os.environ["GARRISON_PASS"]) if os.environ.get("GARRISON_PASS") else None,
+        "rerun_of": int(os.environ["GARRISON_RERUN_OF"]) if os.environ.get("GARRISON_RERUN_OF") else None,
         "models": {r: os.environ.get(f"MODEL_{r.upper()}", "default") for r in ("planner", "researcher", "executor")},
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=2))

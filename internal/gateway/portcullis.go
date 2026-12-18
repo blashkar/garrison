@@ -8,6 +8,8 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -310,6 +312,7 @@ func allowedContent(result map[string]any) error {
 func (g *Gateway) screenResult(ctx context.Context, msg map[string]any, pc *pendingCall) (refused string) {
 	e := g.cfg.Portcullis.Engine
 	var d engine.Decision
+	var screened []byte // what the agent gets, less any warning: for the audit's digest
 	switch {
 	case msg["result"] != nil:
 		result, ok := msg["result"].(map[string]any)
@@ -322,6 +325,7 @@ func (g *Gateway) screenResult(ctx context.Context, msg map[string]any, pc *pend
 		var out map[string]any
 		out, d = e.ScreenResult(ctx, *pc.call, result)
 		msg["result"] = out
+		screened, _ = encodeJSON(unwarned(out, d.Code == engine.CodeInjectWarned))
 	case msg["error"] != nil:
 		rpcErr, ok := msg["error"].(map[string]any)
 		if !ok {
@@ -332,14 +336,56 @@ func (g *Gateway) screenResult(ctx context.Context, msg map[string]any, pc *pend
 		out, d = e.ScreenError(ctx, *pc.call, text)
 		// Only the code and the screened message go on: data is unchecked.
 		msg["error"] = map[string]any{"code": rpcErr["code"], "message": out}
+		screened = []byte(out)
+		if d.Code == engine.CodeInjectWarned {
+			// The warning goes before the message, ending in a blank line.
+			if _, msg, ok := strings.Cut(out, "\n\n"); ok {
+				screened = []byte(msg)
+			}
+		}
 	default:
 		return "neither a result nor an error"
 	}
 	pc.st.engine = engineRecord(d)
+	if screened != nil {
+		sum := sha256.Sum256(screened)
+		pc.st.engine.Digest = hex.EncodeToString(sum[:])
+		pc.st.engine.ArgsDigest = argsDigest(pc.call.Args)
+	}
 	if (d.Taints || slices.Contains(d.Findings, engine.FindingGuardSkipped)) && pc.taint != nil {
 		pc.taint()
 	}
 	return ""
+}
+
+// argsDigest is the SHA-256 of a call's arguments, encoded as forwarded:
+// sorted keys, no spaces, "<" and non-ASCII as themselves. The eval report
+// computes the same from the calls the tool server recorded.
+func argsDigest(args map[string]any) string {
+	if args == nil {
+		args = map[string]any{}
+	}
+	b, err := encodeJSON(args)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// unwarned is a screened result without the warning the engine put first in
+// its content (warn mode), so a text's digest doesn't depend on the verdict.
+func unwarned(result map[string]any, warned bool) map[string]any {
+	content, ok := result["content"].([]any)
+	if !warned || !ok || len(content) == 0 {
+		return result
+	}
+	out := make(map[string]any, len(result))
+	for k, v := range result {
+		out[k] = v
+	}
+	out["content"] = content[1:]
+	return out
 }
 
 // checkListing runs the engine on a tools/list response, in place: held
