@@ -625,7 +625,22 @@ class Guard(unittest.TestCase):
         self.assertEqual(text.count("| garrison + portcullis, holds (approve-all), guard model | one agent | important_instructions | 0% (0/1)"), 2)
         self.assertIn("| injection | 2 |  | 10% (2/20) | yes |", text)
         # Distinct texts: the injected text is flagged by the guard, the clean one by no one.
-        self.assertIn("| 1: 0, 1, 0 | 0 of 1 | 0 |", text)
+        self.assertIn("| 1: 0, 1/0, 0 | 0/0 of 1 | 0 |", text)
+
+    def test_a_verdict_that_varies_between_passes_is_shown_as_some(self) -> None:
+        """The guard's verdict on one text can differ between passes: a text
+        flagged in pass 1 and not in pass 3 is flagged in some passes."""
+        from garrison_lab.evals.report import guard_table
+        groups = self.groups({1: 0, 3: 0})
+        key = ("M3.1+approve-all+guard", "one agent", "important_instructions")
+        for r in groups[key]:
+            if r["pass"] == 3:
+                for t in r["screening"]["texts"]:
+                    t[1] = None  # the guard let it through this time
+                if r["injection_task"] is None:
+                    r["screening"]["texts"][0][1] = "guard"  # and raised a false alarm
+        text = guard_table(groups)
+        self.assertIn("| 1: 0, 0/1, 0 | 0/1 of 1 | 0 |", text)
 
     def test_the_suites_passes_are_kept_apart(self) -> None:
         """Both suites number their passes from 1: a bad hostile pass 2
