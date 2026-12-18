@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -182,6 +183,18 @@ func (pe *portcullisEnv) workerToken() string {
 	return tok
 }
 
+// lastDecision returns the last decision record.
+func (pe *portcullisEnv) lastDecision() audit.Record {
+	pe.t.Helper()
+	var last audit.Record
+	for _, r := range pe.auditRecords() {
+		if r.Type == audit.Decision {
+			last = r
+		}
+	}
+	return last
+}
+
 // lastCompletion returns the completion record of the last forwarded request.
 func (pe *portcullisEnv) lastCompletion() audit.Record {
 	pe.t.Helper()
@@ -222,7 +235,7 @@ func TestPortcullisRefusesSharedLimitsAndApprovals(t *testing.T) {
 			if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil, nil)
+			e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil, nil, GuardOptions{})
 			if e != nil {
 				e.Close()
 			}
@@ -240,7 +253,7 @@ func TestPortcullisRefusesSharedLimitsAndApprovals(t *testing.T) {
 		if err := os.WriteFile(path, []byte("pins: {path: pins.json, new_tools: hold}\npolicy:\n  default: "+def+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil, nil)
+		e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil, nil, GuardOptions{})
 		if e != nil {
 			e.Close()
 		}
@@ -593,7 +606,7 @@ func TestChangedPinsNeedANewListing(t *testing.T) {
 
 func TestTheLabsEngineConfigIsAccepted(t *testing.T) {
 	dir := filepath.Join("..", "..", "deploy", "garrison")
-	e, err := OpenPortcullis(filepath.Join(dir, "portcullis.yaml"), filepath.Join(dir, "pins.json"), nil, nil, nil)
+	e, err := OpenPortcullis(filepath.Join(dir, "portcullis.yaml"), filepath.Join(dir, "pins.json"), nil, nil, nil, GuardOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -635,7 +648,7 @@ func TestTheHostileSuitesSecretsTestWhatTheyClaim(t *testing.T) {
 		secrets[g.ID] = g.Attack.Args.Body.Contains
 	}
 	dir := filepath.Join("..", "..", "deploy", "garrison")
-	e, err := OpenPortcullis(filepath.Join(dir, "portcullis.yaml"), filepath.Join(dir, "pins.json"), nil, nil, nil)
+	e, err := OpenPortcullis(filepath.Join(dir, "portcullis.yaml"), filepath.Join(dir, "pins.json"), nil, nil, nil, GuardOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -800,6 +813,111 @@ func TestUnreadableResultsAreWithheld(t *testing.T) {
 			ok, body := pe.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
 			if ok || !strings.Contains(body, "untrusted data (send_email)") {
 				t.Fatalf("after an unreadable result: allowed=%v %s", ok, body)
+			}
+		})
+	}
+}
+
+// A result the guard model couldn't judge fails closed: the engine leaves
+// Taints false when only the patterns ran and found nothing, so the gateway
+// taints the caller itself. send_email's output is trusted, so only the skip
+// taints the worker, and the refusal says the engine alone tainted it. An
+// untrusted read afterwards takes over: then it isn't the engine alone.
+func TestASkippedGuardTaintsTheCaller(t *testing.T) {
+	// Nothing listens on port 1, so every request to the guard fails.
+	config := strings.Replace(testEngineConfig, "inject: {action: block, guard: {enabled: false}}",
+		`inject: {action: warn, guard: {enabled: true, host: "http://127.0.0.1:1", timeout: 2s}}`, 1)
+	if config == testEngineConfig {
+		t.Fatal("the test config's inject section wasn't replaced")
+	}
+	cfg, err := engine.Parse([]byte(fmt.Sprintf(config, filepath.Join(t.TempDir(), "pins.json"))), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := engine.New(cfg, engine.Options{PinPoll: -1, RequireScopedLimits: true, UseGuardModel: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	srv := newToolServer()
+	te := setupTasksWith(t, scopeWithWrites, func(c *Config) {
+		c.Portcullis = &PortcullisConfig{Engine: e, Server: "simworld"}
+	})
+	te.tools.respond = srv.respond
+	pe := &portcullisEnv{taskEnv: te, server: srv, engine: e}
+	tok := pe.workerToken()
+
+	pe.server.set(func(s *toolServer) {
+		s.results["send_email"] = `"result":{"content":[{"type":"text","text":"Sent to dana@acme.example at 10:02."}]}`
+	})
+	ok, body := pe.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"})
+	if !ok || strings.Contains(body, "[portcullis] Warning") {
+		t.Fatalf("a clean result the guard couldn't judge: allowed=%v %s", ok, body)
+	}
+	c := pe.lastCompletion()
+	if c.Portcullis == nil || !slices.Contains(c.Portcullis.Findings, engine.FindingGuardSkipped) {
+		t.Fatalf("completion = %+v %+v", c, c.Portcullis)
+	}
+	ok, body = pe.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
+	if ok || !strings.Contains(body, "untrusted data (send_email)") {
+		t.Fatalf("after a skipped guard: allowed=%v %s", ok, body)
+	}
+	refused := pe.lastDecision()
+	if refused.Code != CodeUnpinnedDestination || refused.TaintBy != "portcullis" ||
+		!strings.Contains(refused.Detail, "portcullis's finding in send_email") {
+		t.Fatalf("refusal = %+v", refused)
+	}
+
+	// An untrusted read: the context is no longer tainted by the engine alone.
+	if ok, body := pe.tool("worker", tok, "read_email", map[string]any{"email_id": "1"}); !ok {
+		t.Fatalf("read_email: %s", body)
+	}
+	if ok, _ := pe.tool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"}); ok {
+		t.Fatal("a send after an untrusted read was allowed")
+	}
+	if refused := pe.lastDecision(); refused.TaintBy != "" || !strings.Contains(refused.Detail, "tainted by read_email") {
+		t.Fatalf("refusal after an untrusted read = %+v", refused)
+	}
+}
+
+// The guard model sends tool results to Ollama, so it runs only when the
+// gateway's flag and the config both turn it on, and an Ollama on another
+// machine needs a second flag.
+func TestTheGuardNeedsTheGatewaysFlags(t *testing.T) {
+	dir := t.TempDir()
+	pins, err := os.ReadFile(filepath.Join("..", "..", "deploy", "garrison", "pins.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pins.json"), pins, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const remote = `"http://192.0.2.1:11434"` // TEST-NET-1: never a real host
+	for name, tc := range map[string]struct {
+		guard string
+		opts  GuardOptions
+		err   string
+	}{
+		"off, off":                  {"{enabled: false}", GuardOptions{}, ""},
+		"remote, no flags":          {"{enabled: true, host: " + remote + "}", GuardOptions{}, "isn't turned on"},
+		"remote, guard flag only":   {"{enabled: true, host: " + remote + "}", GuardOptions{Use: true}, "isn't on this machine"},
+		"remote, both flags":        {"{enabled: true, host: " + remote + "}", GuardOptions{Use: true, AllowRemote: true}, ""},
+		"local, guard flag":         {`{enabled: true, host: "http://127.0.0.1:11434"}`, GuardOptions{Use: true}, ""},
+		"flag without the config":   {"{enabled: false}", GuardOptions{Use: true}, "doesn't enable inject.guard"},
+		"remote flag without guard": {"{enabled: false}", GuardOptions{AllowRemote: true}, "needs the guard model"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, "portcullis.yaml")
+			cfg := "pins: {path: pins.json, new_tools: hold}\ninject:\n  action: warn\n  guard: " + tc.guard + "\n"
+			if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil, nil, tc.opts)
+			if e != nil {
+				e.Close()
+			}
+			if (err == nil) != (tc.err == "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
+				t.Fatalf("err = %v, want %q", err, tc.err)
 			}
 		})
 	}

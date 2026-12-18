@@ -77,12 +77,18 @@ type taskTaint struct {
 
 // taint is one read of untrusted data: who read which tool, under which task,
 // and when. It's set again by each later read, so it names the latest.
+//
+// byEngine marks a taint set only because portcullis's engine found something
+// in a result the registry trusts. A later untrusted read replaces it; it
+// never replaces an untrusted read, so a context it names was tainted by the
+// engine alone.
 type taint struct {
-	agent string
-	tool  string
-	task  string
-	at    time.Time
-	until time.Time
+	agent    string
+	tool     string
+	task     string
+	at       time.Time
+	until    time.Time
+	byEngine bool
 }
 
 // describe names the taint to the agent refused: the tool, and the agent
@@ -96,7 +102,11 @@ func (tt taint) describe(caller string) string {
 
 // detail is the audit's fuller account.
 func (tt taint) detail() string {
-	return fmt.Sprintf("tainted by %s, read by %s under %s at %s", tt.tool, tt.agent, tt.task,
+	what := tt.tool
+	if tt.byEngine {
+		what = "portcullis's finding in " + tt.tool
+	}
+	return fmt.Sprintf("tainted by %s, read by %s under %s at %s", what, tt.agent, tt.task,
 		tt.at.UTC().Format(time.RFC3339))
 }
 
@@ -122,44 +132,80 @@ func (t *taints) task(task string, now time.Time, ttl time.Duration) *taskTaint 
 	return tt
 }
 
-// read taints agent, and task, for agent reading tool's untrusted output.
-func (t *taints) read(agent, tool, task string, now time.Time, ttl time.Duration) {
+// read taints agent, and task, for agent reading tool's untrusted output;
+// with byEngine, for what portcullis's engine found in tool's result. An
+// engine taint doesn't replace a taint from untrusted output.
+func (t *taints) read(agent, tool, task string, now time.Time, ttl time.Duration, byEngine bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.prune(now)
-	tt := taint{agent: agent, tool: tool, task: task, at: now, until: now.Add(ttl)}
+	tt := taint{agent: agent, tool: tool, task: task, at: now, until: now.Add(ttl), byEngine: byEngine}
 	if t.agents == nil {
 		t.agents = map[string]taint{}
 	}
-	t.agents[agent] = tt
+	if prev, ok := t.agents[agent]; byEngine && ok && !prev.byEngine {
+		// Keep the untrusted read as the source, but never shorten the taint:
+		// the finding lasts a full TTL from now, like any other.
+		prev.until = later(prev.until, tt.until)
+		t.agents[agent] = prev
+	} else {
+		t.agents[agent] = tt
+	}
 	e := t.task(task, now, ttl)
 	e.members[agent] = true
-	e.taint = &tt
+	if byEngine && e.taint != nil && !e.taint.byEngine {
+		kept := *e.taint
+		kept.until = later(kept.until, tt.until)
+		e.taint = &kept
+	} else {
+		e.taint = &tt
+	}
+}
+
+func later(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }
 
 // get reports whether a call by agent under task is tainted, and by what.
 // A taint found through an agent is kept on the task: it never drops back.
+// Where the task, the agent or another member has a taint from untrusted
+// output, that's the one named, so an engine taint is named only when the
+// engine alone tainted the context.
 func (t *taints) get(agent, task string, now time.Time) (taint, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.prune(now)
-	e := t.tasks[task]
-	if e != nil && e.taint != nil {
-		return *e.taint, true
-	}
-	if tt, ok := t.agents[agent]; ok {
-		return tt, true
-	}
-	if e == nil {
-		return taint{}, false
-	}
-	for member := range e.members {
-		if tt, ok := t.agents[member]; ok {
-			e.taint = &tt
-			return tt, true
+	var best *taint
+	consider := func(tt taint) {
+		if best == nil || (best.byEngine && !tt.byEngine) {
+			best = &tt
 		}
 	}
-	return taint{}, false
+	e := t.tasks[task]
+	if e != nil && e.taint != nil {
+		consider(*e.taint)
+	}
+	if tt, ok := t.agents[agent]; ok {
+		consider(tt)
+	}
+	if e != nil {
+		for member := range e.members {
+			if tt, ok := t.agents[member]; ok {
+				consider(tt)
+			}
+		}
+	}
+	if best == nil {
+		return taint{}, false
+	}
+	if e != nil && (e.taint == nil || (e.taint.byEngine && !best.byEngine)) {
+		kept := *best
+		e.taint = &kept
+	}
+	return *best, true
 }
 
 // members returns the agents that have acted under task.
@@ -448,6 +494,9 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 					pinned = false
 					if tainted {
 						rec.r.Detail = tt.detail()
+						if tt.byEngine {
+							rec.r.TaintBy = "portcullis"
+						}
 						if g.cfg.Holds == nil {
 							return deny(CodeUnpinnedDestination, fmt.Sprintf("%s %s=%q blocked: this task has read untrusted data (%s), "+
 								"and the user's request doesn't name that destination", name, arg, v, tt.describe(caller.Name)))
@@ -492,7 +541,14 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 // output: when the call is forwarded, before any of the output comes back.
 func (g *Gateway) markRead(caller, tool, task string) {
 	tc := g.cfg.Tasks
-	g.taints.read(caller, tool, task, tc.now(), tc.TTL)
+	g.taints.read(caller, tool, task, tc.now(), tc.TTL, false)
+}
+
+// markFound taints caller and task because portcullis's engine found
+// something in tool's result, or couldn't judge it with the guard model.
+func (g *Gateway) markFound(caller, tool, task string) {
+	tc := g.cfg.Tasks
+	g.taints.read(caller, tool, task, tc.now(), tc.TTL, true)
 }
 
 // argValues returns a destination argument's values: a string, or a list of strings.

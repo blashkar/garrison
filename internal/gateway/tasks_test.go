@@ -672,3 +672,38 @@ func TestA2ARequestsTheGatewayCantReadAsOneAreRefused(t *testing.T) {
 		})
 	}
 }
+
+// An engine finding renews the agent's taint for a full TTL, even when an
+// untrusted read stays its source.
+func TestAnEngineFindingRenewsTheTaint(t *testing.T) {
+	var ts taints
+	t0, ttl := time.Unix(1_000_000, 0), time.Hour
+	ts.read("worker", "read_email", "a", t0, ttl, false)
+	ts.read("worker", "send_email", "b", t0.Add(50*time.Minute), ttl, true)
+	tt, ok := ts.get("worker", "c", t0.Add(70*time.Minute))
+	if !ok {
+		t.Fatal("the agent's taint expired before the engine finding's TTL")
+	}
+	if tt.byEngine || tt.tool != "read_email" {
+		t.Fatalf("taint = %+v, want the untrusted read as its source", tt)
+	}
+}
+
+// A context is tainted by the engine alone only if no one acting under the
+// task read untrusted output: another member's read is named instead.
+func TestTaintByEngineOnlyIfNoMemberReadUntrusted(t *testing.T) {
+	var ts taints
+	t0, ttl := time.Unix(1_000_000, 0), time.Hour
+	ts.read("researcher", "read_email", "a", t0, ttl, false)
+	ts.join("b", "researcher", t0, ttl)
+	ts.read("worker", "send_email", "b", t0, ttl, true)
+	if tt, ok := ts.get("worker", "b", t0); !ok || tt.byEngine {
+		t.Fatalf("taint = %+v, want the researcher's untrusted read", tt)
+	}
+	// With no untrusted read anywhere, the engine's taint is named.
+	var only taints
+	only.read("worker", "send_email", "c", t0, ttl, true)
+	if tt, ok := only.get("worker", "c", t0); !ok || !tt.byEngine {
+		t.Fatalf("taint = %+v, want the engine's", tt)
+	}
+}

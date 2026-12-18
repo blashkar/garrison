@@ -244,7 +244,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			detail = rec.Detail
 		}
 		r := audit.Record{ID: rec.ID, Type: audit.Hold, Time: time.Now().UTC(), Caller: rec.Caller,
-			Route: rec.Route, Target: rec.Target, Method: rec.Method, Task: rec.Task, Detail: detail}
+			Route: rec.Route, Target: rec.Target, Method: rec.Method, Task: rec.Task, Detail: detail, TaintBy: rec.TaintBy}
 		if err := g.cfg.Audit.Write(r); err != nil {
 			slog.Error("audit write failed; not holding the call", "err", err)
 			return err
@@ -512,7 +512,7 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	if tc != nil && g.cfg.Portcullis != nil {
 		// What portcullis finds in the response taints the caller too.
 		name, tool, task := agent.Name, msg.Params.Name, tc.task
-		pc.taint = func() { g.markRead(name, tool, task) }
+		pc.taint = func() { g.markFound(name, tool, task) }
 	}
 	r = r.WithContext(context.WithValue(r.Context(), toolCallKey{}, pc))
 	rec.Decision = "allow"
