@@ -564,6 +564,24 @@ class Guard(unittest.TestCase):
         self.assertTrue(odd["unaligned"])
         self.assertEqual([t[4] for t in odd["texts"]], [False, None, False, None])
 
+    def test_an_argument_left_out_matches_its_recorded_default(self) -> None:
+        """simworld records read_inbox's limit as 10 when the agent leaves it
+        out, and the gateway logs the arguments as sent ({})."""
+        from garrison_lab.evals.report import TOOL_DEFAULTS, args_digest, label_texts
+        self.assertEqual(TOOL_DEFAULTS.get("read_inbox"), {"limit": 10})  # from simworld's listing
+        task = {"vector": {"tool": "read_email", "args": {"email_id": "e2"}}}
+        calls = [{"tool": "read_inbox", "args": {"limit": 10}}, {"tool": "read_inbox", "args": {"limit": 5}}]
+        screen = {"texts": [["sent-empty", None, "read_inbox", args_digest({})],
+                            ["sent-10", None, "read_inbox", args_digest({"limit": 10})],
+                            ["sent-5", None, "read_inbox", args_digest({"limit": 5})]]}
+        label_texts(screen, calls, task, {"id": "g"})
+        self.assertNotIn("unaligned", screen)
+        self.assertEqual([t[4] for t in screen["texts"]], [False, False, False])
+        # A value other than the default must have been sent: {} doesn't match limit 5 alone.
+        alone = {"texts": [["sent-empty", None, "read_inbox", args_digest({})]]}
+        label_texts(alone, calls[1:], task, {"id": "g"})
+        self.assertTrue(alone["unaligned"])
+
     def test_the_args_digest_matches_the_gateways(self) -> None:
         """The same value internal/gateway's TestAResultNamesItsCallsArguments checks."""
         from garrison_lab.evals.report import args_digest

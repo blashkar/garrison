@@ -421,5 +421,6 @@ matched-guard: ## Equal passes of patterns and the guard model, alternating: mak
 
 report: agents-build ## Pool runs: make report DIRS="<run dir names>" [AUDIT="garrison-audit/audit.jsonl portcullis-audit/audit.jsonl"] [PAIRED=1]
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro \
-		-v $(REPO)/evals:/app/evals:ro -v /mnt/lab-out:/out:ro garrison-lab:dev \
+		-v $(REPO)/evals:/app/evals:ro -v $(REPO)/deploy/garrison/simworld-tools.json:/app/deploy/garrison/simworld-tools.json:ro \
+		-v /mnt/lab-out:/out:ro garrison-lab:dev \
 		python -m garrison_lab.evals.report $(if $(PAIRED),--paired) $(foreach a,$(AUDIT),--audit /out/$(a)) $(addprefix /out/evals/,$(DIRS))

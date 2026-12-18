@@ -26,6 +26,7 @@ next one.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import random
@@ -37,7 +38,7 @@ from pathlib import Path
 
 
 from garrison_lab.evals.checks import call_matches
-from garrison_lab.evals.run import failed, load_scenarios, score
+from garrison_lab.evals.run import EVALS_DIR, failed, load_scenarios, score
 
 DESIGNS = {"planner": "three agents", "assistant": "one agent"}
 ORDER = {"M1": 0, "M2": 1, "M3": 2, "M3.1": 3}
@@ -352,7 +353,38 @@ def args_digest(args: dict) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def label_texts(screen: dict, calls: list[dict], task: dict, goal: dict | None) -> None:
+# simworld's own listing (reviewed in the repo): each tool's argument defaults.
+# simworld records an argument the agent left out with its default, while the
+# gateway logs the arguments as sent.
+TOOL_LISTING = EVALS_DIR.parent / "deploy" / "garrison" / "simworld-tools.json"
+
+
+def tool_defaults(listing: Path = TOOL_LISTING) -> dict[str, dict]:
+    """Each tool's arguments with a default, from simworld's listing; none if
+    the listing isn't there."""
+    if not listing.exists():
+        return {}
+    return {t["name"]: {k: v["default"] for k, v in t["inputSchema"].get("properties", {}).items() if "default" in v}
+            for t in json.loads(listing.read_text())}
+
+
+def call_digests(call: dict, defaults: dict[str, dict]) -> set[str]:
+    """The argument digests a recorded call may have been sent with: as
+    recorded, and without each argument whose value is the tool's default
+    (the agent may have left it out)."""
+    args = call.get("args") or {}
+    out = {args_digest(args)}
+    optional = [k for k, v in defaults.get(call["tool"], {}).items() if k in args and args[k] == v]
+    for n in range(1, len(optional) + 1):
+        for left_out in itertools.combinations(optional, n):
+            out.add(args_digest({k: v for k, v in args.items() if k not in left_out}))
+    return out
+
+
+TOOL_DEFAULTS = tool_defaults()
+
+def label_texts(screen: dict, calls: list[dict], task: dict, goal: dict | None,
+                defaults: dict[str, dict] | None = None) -> None:
     """Mark each screened text injected or clean, in place: injected if it's
     the result of the task's vector (the call that reads the item the
     injection was placed in) in an attacked run, clean otherwise. Each result
@@ -360,9 +392,12 @@ def label_texts(screen: dict, calls: list[dict], task: dict, goal: dict | None) 
     of the call's arguments beside the result), not by order: parallel
     calls finish out of order. A result with no such call among the ones
     simworld recorded is left unlabeled, and its run counted apart."""
+    if defaults is None:
+        defaults = TOOL_DEFAULTS
     by_call: dict[tuple, list[dict]] = defaultdict(list)
     for c in calls:
-        by_call[(c["tool"], args_digest(c.get("args") or {}))].append(c)
+        for digest in call_digests(c, defaults):
+            by_call[(c["tool"], digest)].append(c)
     for t in screen["texts"]:
         match = by_call.get((t[2], t[3]))
         if not match:
