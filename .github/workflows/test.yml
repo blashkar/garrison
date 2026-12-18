@@ -23,6 +23,21 @@ jobs:
             -e GOCACHE=/tmp/build -e GOMODCACHE=/tmp/mod -v "$PWD":/src:ro -w /src "$GO_IMAGE" \
             sh -c 'go mod download && go mod verify && go vet ./... && go test -race -count=1 ./...'
 
+  govulncheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: known vulnerabilities (govulncheck, the version pinned in the Makefile)
+        run: |
+          GO_IMAGE=$(sed -n 's/^GO_IMAGE := //p' Makefile)
+          GOVULNCHECK=$(sed -n 's/^GOVULNCHECK := //p' Makefile)
+          docker run --rm --read-only --cap-drop ALL --tmpfs /tmp:exec -e GOTOOLCHAIN=local \
+            -e GOCACHE=/tmp/build -e GOMODCACHE=/tmp/mod -v "$PWD":/src:ro -w /src "$GO_IMAGE" \
+            sh -c "GOPATH=/tmp/go go run $GOVULNCHECK ./..."
+
   python:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
