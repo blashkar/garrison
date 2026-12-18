@@ -14,10 +14,15 @@ services:
               -portcullis-server, simworld,
               # Holds (ADR-0008), on with make <setup>-up APPROVER=<policy>.
               "-approvals=${GARRISON_APPROVALS:-false}",
+              # portcullis's guard model, on with make <setup>-up GUARD=1. Its
+              # Ollama is outside the VM, so the remote flag goes with it.
+              "-portcullis-guard=${GARRISON_GUARD:-false}",
+              "-portcullis-guard-remote=${GARRISON_GUARD:-false}",
               # Lab only: lets the evals identity clear taint between runs.
               -test-controls]
     volumes:
-      - ./deploy/garrison/portcullis.yaml:/etc/portcullis/portcullis.yaml:ro
+      # portcullis.yaml, or portcullis-guard.yaml with GUARD=1.
+      - ./deploy/garrison/${PORTCULLIS_CONFIG:-portcullis.yaml}:/etc/portcullis/portcullis.yaml:ro
       - ./deploy/garrison/pins.json:/etc/portcullis/pins.json:ro
       # Its own audit log, so the two setups' records never mix.
       - /mnt/lab-out/portcullis-audit:/audit

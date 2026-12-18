@@ -1,0 +1,46 @@
+# portcullis.yaml with the guard model on, for the guard comparison
+# (docs/eval-plan.md, "Analysis plan: portcullis's guard model"): make
+# garrison-portcullis-up GUARD=1. Everything but inject.guard is the same as
+# portcullis.yaml, which a test checks. The gateway runs the guard only with
+# -portcullis-guard, and refuses the flag and this file disagreeing.
+
+# Tool definitions are approved in pins.json, beside this file in the repo: a
+# reviewed file the gateway only reads (-portcullis-pins) (make portcullis-pins regenerates it for review). A tool it
+# doesn't approve, or whose definition changed, is held: left out of
+# listings, and calls to it refused.
+pins:
+  path: pins.json
+  new_tools: hold
+
+# Tool descriptions and schemas with text aimed at the model are held too.
+scan:
+  tools: hide
+
+# Secrets in tool results are replaced with [REDACTED:kind]: the built-in
+# patterns, no extras.
+redact:
+  patterns: []
+
+# An injection in a tool result gets a warning before it, and its finding
+# taints the caller. The patterns run first; a result no high-severity
+# pattern decided is also judged by the guard model through Ollama, which in
+# the lab runs outside the VM (the gateway's -portcullis-guard-remote). It
+# gets each tool result and error message, redacted, as the agents' models
+# already do. A result it couldn't judge taints the caller.
+inject:
+  action: warn
+  guard:
+    enabled: true
+    model: gemma3:4b
+    host: http://host.lima.internal:11434
+    check: all
+    timeout: 30s
+
+policy:
+  default: allow
+  rules:
+    # Each agent has its own budget: one can't use up another's.
+    - name: tool-budget
+      tool: "*"
+      rate_limit: 60/min
+      per: caller

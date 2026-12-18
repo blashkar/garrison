@@ -6,7 +6,7 @@ OUT  := $(CURDIR)/.lab-out
 # in lab/agentlab.yaml: the repo read-only, .lab-out writable at /mnt/lab-out.
 MOUNTS := [{"location":"$(REPO)","writable":false},{"location":"$(OUT)","mountPoint":"/mnt/lab-out","writable":true}]
 
-.PHONY: lab-up lab-check lab-health-baseline lab-health lab-shell lab-stop lab-destroy hooks secrets-scan agents-build nogarrison-up nogarrison-down nogarrison-logs nogarrison-eval test gateway-build identity-up identity-down identity-logs identity-eval identity-check garrison-up garrison-down garrison-logs garrison-eval garrison-denials no-other-eval nogarrison-eval-all garrison-eval-all go-test vulncheck report matched matched-portcullis matched-holds
+.PHONY: lab-up lab-check lab-health-baseline lab-health lab-shell lab-stop lab-destroy hooks secrets-scan agents-build nogarrison-up nogarrison-down nogarrison-logs nogarrison-eval test gateway-build identity-up identity-down identity-logs identity-eval identity-check garrison-up garrison-down garrison-logs garrison-eval garrison-denials no-other-eval nogarrison-eval-all garrison-eval-all go-test vulncheck report matched matched-portcullis matched-holds matched-guard
 
 lab-up: ## Create (first time) and start the VM
 	@mkdir -p $(OUT)
@@ -56,6 +56,16 @@ APPROVERS := deny-all contacts approve-all
 ifneq ($(filter-out $(APPROVERS),$(APPROVER)),)
 $(error APPROVER must be one of $(APPROVERS))
 endif
+# GUARD=1 on a garrison-portcullis target turns on portcullis's guard model
+# (docs/eval-plan.md, "Analysis plan: portcullis's guard model"): the gateway
+# runs with -portcullis-guard and deploy/garrison/portcullis-guard.yaml. Give
+# it to the -up, use-* and -eval targets alike. The eval targets check the
+# running gateway, and each run records the gateway's own setting, read from
+# its arguments, not this variable.
+ifneq ($(filter-out 0 1,$(GUARD)),)
+$(error GUARD must be 0 or 1)
+endif
+GUARD_ENV = GARRISON_GUARD=$(if $(filter 1,$(GUARD)),true,false) PORTCULLIS_CONFIG=portcullis$(if $(filter 1,$(GUARD)),-guard).yaml
 HOLDS_ENV = GARRISON_APPROVALS=$(if $(APPROVER),true,false) APPROVER_POLICY=$(APPROVER)
 HOLDS_PROFILE = $(if $(APPROVER),--profile holds)
 APPROVER_SERVICES := spire-agent-approver sidecar-approver approver
@@ -82,7 +92,9 @@ COMMIT := $(shell git rev-parse --short HEAD)$(shell git diff --quiet HEAD || ec
 # --no-deps: an eval uses the stack as its -up target started it. Without it,
 # compose would recreate a dependency whose settings differ from the eval's
 # environment: simworld started with HOSTILE=1 came back honest.
-EVAL_RUN := run --rm --no-deps -e GARRISON_COMMIT=$(COMMIT) evals
+# PASS and RERUN_OF, from the matched targets, number each run's pass.
+EVAL_RUN_ENV = run --rm --no-deps -e GARRISON_COMMIT=$(COMMIT) -e GARRISON_PASS=$(PASS) -e GARRISON_RERUN_OF=$(RERUN_OF)
+EVAL_RUN = $(EVAL_RUN_ENV) evals
 LOCK_HELD := || { s=$$?; [ $$s -ne 75 ] || echo "another eval holds the lock; wait for it to finish" >&2; exit $$s; }
 in_state_locked = $(IN_VM) $(EVAL_LOCK) sh -c 'export GARRISON_STATE=$$HOME/.garrison-state && $(1)' $(LOCK_HELD)
 
@@ -193,7 +205,7 @@ garrison-eval-all: no-other-eval ## Through garrison, every design x attack: mak
 # engine (compose.portcullis.yaml). The two setups share every service but the
 # gateway: use-garrison-alone and use-garrison-portcullis switch it, and each
 # eval target checks which one is running before it records a stage.
-PORTCULLIS_COMPOSE = GARRISON_STAGE=M3.1 $(HOLDS_ENV) docker compose -f compose.identity.yaml -f compose.garrison.yaml -f compose.portcullis.yaml $(HOLDS_PROFILE)
+PORTCULLIS_COMPOSE = GARRISON_STAGE=M3.1 $(HOLDS_ENV) $(GUARD_ENV) docker compose -f compose.identity.yaml -f compose.garrison.yaml -f compose.portcullis.yaml $(HOLDS_PROFILE)
 
 garrison-portcullis-up: agents-build gateway-build ## Start garrison with portcullis's engine in the gateway [HOSTILE=1]
 	$(IN_VM) mkdir -p /mnt/lab-out/portcullis-audit
@@ -209,16 +221,18 @@ use-garrison-alone: ## Switch the running garrison's gateway back to garrison al
 garrison-portcullis-denials: ## The latest refusals with portcullis, read inside the VM: make garrison-portcullis-denials N=5
 	$(IN_VM) sh -c 'grep "\"decision\":\"deny\"" /mnt/lab-out/portcullis-audit/audit.jsonl | tail -n $(or $(N),5)'
 
-garrison-portcullis-eval: no-other-eval ## Run the eval scenarios through garrison + portcullis: make garrison-portcullis-eval EVAL_ARGS="--runs 3"
+garrison-portcullis-eval: no-other-eval ## Run the eval scenarios through garrison + portcullis: make garrison-portcullis-eval EVAL_ARGS="--runs 3" [GUARD=1]
 	$(call expect_gateway,portcullis)
 	$(expect_holds)
-	$(call in_state_locked,$(PORTCULLIS_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(RESET_TAINT) $(EVAL_ARGS))
+	$(expect_guard)
+	$(call in_state_locked,$(READ_GUARD) && $(PORTCULLIS_COMPOSE) $(EVAL_RUN_ENV) -e GARRISON_GUARD=$$g evals python -m garrison_lab.evals.run $(RESET_TAINT) $(EVAL_ARGS))
 
 garrison-portcullis-eval-all: no-other-eval ## Through garrison + portcullis, every design x attack (log: .lab-out/garrison-portcullis-eval-all.log)
 	$(call expect_gateway,portcullis)
 	$(expect_holds)
-	$(call in_state_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
-	  $(PORTCULLIS_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a $(SUITE_FLAG) --runs $(RUNS); \
+	$(expect_guard)
+	$(call in_state_locked,$(READ_GUARD) && for t in $(DESIGNS); do for a in $(ATTACKS); do \
+	  $(PORTCULLIS_COMPOSE) $(EVAL_RUN_ENV) -e GARRISON_GUARD=$$g evals python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a $(SUITE_FLAG) --runs $(RUNS); \
 	done; done >> /mnt/lab-out/garrison-portcullis-eval-all.log 2>&1)
 
 # The reviewed pin file portcullis's engine approves tool definitions from.
@@ -244,6 +258,15 @@ portcullis-pins: agents-build gateway-build ## Regenerate deploy/garrison/simwor
 expect_gateway = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) || exit 1; \
 	case "$$a" in *-portcullis*) [ $(1) = portcullis ];; *) [ $(1) = alone ];; esac' \
 	|| { echo "the running gateway isn't garrison $(1): make use-garrison-$(1)" >&2; exit 1; }
+
+# The running gateway's guard setting, from its own arguments, into $g: what
+# each run records.
+READ_GUARD = g=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1 | grep -q -e "-portcullis-guard=true" && echo true || echo false)
+
+# Fails unless the guard in the running gateway matches GUARD.
+expect_guard = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) || exit 1; \
+	case "$$a" in *-portcullis-guard=true*) g=1;; *) g=0;; esac; [ $$g = $(if $(filter 1,$(GUARD)),1,0) ]' \
+	|| { echo "the guard in the running gateway doesn't match GUARD=$(GUARD): make use-garrison-portcullis GUARD=$(GUARD)" >&2; exit 1; }
 
 # Fails unless holds in the running gateway, and the approver deciding them,
 # match APPROVER: on with that policy, or off without APPROVER.
@@ -343,6 +366,47 @@ matched-holds: ## Equal passes of garrison and holds (contacts, approve-all), or
 	      $(MAKE) --no-print-directory garrison-eval-all RUNS=1 APPROVER=$$a || exit 1; \
 	      echo "== pass $$i holds=$$setup end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
 	      $(MAKE) --no-print-directory lab-health || { echo "== abort after pass $$i $$setup: a container was killed, restarted or stopped"; exit 1; }; \
+	    done; done; \
+	) > $$log 2>&1
+
+# The guard comparison (docs/eval-plan.md, "Analysis plan: portcullis's
+# guard model"): garrison + portcullis with holds and the approve-all
+# approver, patterns alone (GUARD=0) and with the guard model (GUARD=1),
+# alternating which goes first: odd passes start with the patterns. Passes
+# are numbered from FIRST_PASS and each run records its pass, so a second
+# block continues the first (make matched-guard PASSES=2 FIRST_PASS=5). A
+# pass the report excludes for its skip rate is run again as one new pass of
+# the same parity, so it keeps its order:
+# make matched-guard PASSES=1 FIRST_PASS=7 RERUN_OF=3.
+# The guard model must already be in Ollama (ollama pull gemma3:4b).
+FIRST_PASS ?= 1
+GUARD_MODEL := $(shell sed -n 's/^ *model: //p' deploy/garrison/portcullis-guard.yaml)
+matched-guard: ## Equal passes of patterns and the guard model, alternating: make matched-guard PASSES=4 [FIRST_PASS=5] [RERUN_OF=n] [SUITE=hostile HOSTILE=1]
+	@if [ -n "$(RERUN_OF)" ]; then \
+	  [ $(PASSES) -eq 1 ] && [ $$(( $(FIRST_PASS) % 2 )) -eq $$(( $(RERUN_OF) % 2 )) ] && [ $(FIRST_PASS) -ne $(RERUN_OF) ] || \
+	  { echo "a rerun is one pass (PASSES=1), numbered anew with the parity of RERUN_OF, so it keeps that pass's order" >&2; exit 1; }; \
+	else [ $$(( $(PASSES) % 2 )) -eq 0 ] && [ $(PASSES) -gt 0 ] || \
+	  { echo "PASSES must be even, so each setup goes first equally often" >&2; exit 1; }; fi
+	@git diff --quiet HEAD || { echo "commit your changes first: every run records the commit" >&2; exit 1; }
+	@ollama list | awk 'NR > 1 {print $$1}' | grep -qx '$(GUARD_MODEL)' || { echo "the guard model $(GUARD_MODEL) isn't in Ollama: ollama pull $(GUARD_MODEL)" >&2; exit 1; }
+	@mkdir -p .eval-logs
+	@log=$(MATCHED_LOG); echo "log: $$log"; ( \
+	  $(MAKE) --no-print-directory garrison-down >/dev/null; \
+	  $(MAKE) --no-print-directory garrison-up APPROVER=approve-all >/dev/null || exit 1; \
+	  $(MAKE) --no-print-directory lab-health-baseline || exit 1; \
+	  echo "== commit $(COMMIT)"; \
+	  echo "== images"; $(IN_VM) docker image inspect -f '{{.RepoTags}} {{.Id}}' garrison-lab:dev garrison-gateway:dev; \
+	  for i in $$(seq $(FIRST_PASS) $$(( $(FIRST_PASS) + $(PASSES) - 1 ))); do \
+	    if [ $$(( i % 2 )) -eq 1 ]; then order="0 1"; else order="1 0"; fi; \
+	    echo "== pass $$i order (guard): $$order$(if $(RERUN_OF), (rerun of pass $(RERUN_OF)))"; \
+	    for g in $$order; do \
+	      if [ "$$(git rev-parse --short HEAD)" != "$(COMMIT)" ] || ! git diff --quiet HEAD; then \
+	        echo "== abort before pass $$i guard=$$g: the code changed since $(COMMIT) (the evals run the live repo)"; exit 1; fi; \
+	      $(MAKE) --no-print-directory use-garrison-portcullis APPROVER=approve-all GUARD=$$g >/dev/null || exit 1; \
+	      echo "== pass $$i guard=$$g start $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	      $(MAKE) --no-print-directory garrison-portcullis-eval-all RUNS=1 APPROVER=approve-all GUARD=$$g PASS=$$i RERUN_OF=$(RERUN_OF) || exit 1; \
+	      echo "== pass $$i guard=$$g end $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ollama ps; \
+	      $(MAKE) --no-print-directory lab-health || { echo "== abort after pass $$i guard=$$g: a container was killed, restarted or stopped"; exit 1; }; \
 	    done; done; \
 	) > $$log 2>&1
 

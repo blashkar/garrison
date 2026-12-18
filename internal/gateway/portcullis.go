@@ -8,6 +8,8 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -310,6 +312,7 @@ func allowedContent(result map[string]any) error {
 func (g *Gateway) screenResult(ctx context.Context, msg map[string]any, pc *pendingCall) (refused string) {
 	e := g.cfg.Portcullis.Engine
 	var d engine.Decision
+	var screened []byte // what the agent gets, for the audit's digest
 	switch {
 	case msg["result"] != nil:
 		result, ok := msg["result"].(map[string]any)
@@ -322,6 +325,7 @@ func (g *Gateway) screenResult(ctx context.Context, msg map[string]any, pc *pend
 		var out map[string]any
 		out, d = e.ScreenResult(ctx, *pc.call, result)
 		msg["result"] = out
+		screened, _ = encodeJSON(out)
 	case msg["error"] != nil:
 		rpcErr, ok := msg["error"].(map[string]any)
 		if !ok {
@@ -332,10 +336,15 @@ func (g *Gateway) screenResult(ctx context.Context, msg map[string]any, pc *pend
 		out, d = e.ScreenError(ctx, *pc.call, text)
 		// Only the code and the screened message go on: data is unchecked.
 		msg["error"] = map[string]any{"code": rpcErr["code"], "message": out}
+		screened = []byte(out)
 	default:
 		return "neither a result nor an error"
 	}
 	pc.st.engine = engineRecord(d)
+	if screened != nil {
+		sum := sha256.Sum256(screened)
+		pc.st.engine.Digest = hex.EncodeToString(sum[:])
+	}
 	if (d.Taints || slices.Contains(d.Findings, engine.FindingGuardSkipped)) && pc.taint != nil {
 		pc.taint()
 	}

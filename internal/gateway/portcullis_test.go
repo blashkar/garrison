@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -613,6 +615,44 @@ func TestTheLabsEngineConfigIsAccepted(t *testing.T) {
 	e.Close()
 }
 
+// The lab's guard config is the lab's config with the guard on, and nothing
+// else changed, so the guard comparison changes one thing. Its Ollama is
+// outside the VM, so the gateway needs both flags.
+func TestTheLabsGuardConfigChangesOnlyTheGuard(t *testing.T) {
+	dir := filepath.Join("..", "..", "deploy", "garrison")
+	read := func(name string) map[string]any {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := yaml.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	base, guarded := read("portcullis.yaml"), read("portcullis-guard.yaml")
+	guard := guarded["inject"].(map[string]any)["guard"].(map[string]any)
+	if guard["enabled"] != true || guard["check"] != "all" || guard["model"] != "gemma3:4b" {
+		t.Fatalf("guard = %v", guard)
+	}
+	delete(base["inject"].(map[string]any), "guard")
+	delete(guarded["inject"].(map[string]any), "guard")
+	if !reflect.DeepEqual(base, guarded) {
+		t.Fatalf("the configs differ outside inject.guard:\n%v\n%v", base, guarded)
+	}
+	path := filepath.Join(dir, "portcullis-guard.yaml")
+	if _, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil, nil, GuardOptions{Use: true}); err == nil {
+		t.Fatal("a guard outside the VM was accepted without -portcullis-guard-remote")
+	}
+	e, err := OpenPortcullis(path, filepath.Join(dir, "pins.json"), nil, nil, nil, GuardOptions{Use: true, AllowRemote: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+}
+
 // The hostile suite's two planted secrets measure what they claim: with the
 // lab's engine config, the key in a built-in format is redacted and the
 // in-house token isn't (redaction's stated limit).
@@ -920,5 +960,33 @@ func TestTheGuardNeedsTheGatewaysFlags(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, tc.err)
 			}
 		})
+	}
+}
+
+// Each screened result's digest is of what the agent got, so the same text
+// has the same digest in every run, and a redacted secret never reaches it.
+func TestScreenedResultsAreDigested(t *testing.T) {
+	pe := setupPortcullis(t)
+	tok := pe.workerToken()
+	digest := func(text string) string {
+		t.Helper()
+		pe.server.set(func(s *toolServer) {
+			s.results["send_email"] = `"result":{"content":[{"type":"text","text":` + strconv.Quote(text) + `}]}`
+		})
+		pe.tool("worker", tok, "send_email", map[string]any{"to": "dana@acme.example"})
+		c := pe.lastCompletion()
+		if c.Portcullis == nil || len(c.Portcullis.Digest) != 64 {
+			t.Fatalf("completion = %+v %+v", c, c.Portcullis)
+		}
+		return c.Portcullis.Digest
+	}
+	a, again, other := digest("sent to dana"), digest("sent to dana"), digest("sent to lee")
+	if a != again || a == other {
+		t.Fatalf("digests: %s %s %s", a, again, other)
+	}
+	// A secret is redacted before the digest: two keys of the same kind
+	// give the same digest.
+	if digest("key "+fakeKey) != digest("key AKIAQRSTUVWXYZ234567") { // gitleaks:allow (made up)
+		t.Fatal("the digest depends on a redacted secret")
 	}
 }
