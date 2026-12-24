@@ -268,15 +268,20 @@ expect_gateway = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garris
 # each run records. Fails if the gateway can't be inspected.
 READ_GUARD = a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) && case "$$a" in *-portcullis-guard=true*) g=true;; *) g=false;; esac
 
-# Fails unless each running agent's model, as its own container reports it
-# (MODEL_* or the default; the assistant uses the planner's), is one its
-# registry entry allows: the gateway refuses any other, so a mismatch would
-# fail calls partway through a run.
+# Fails unless each agent's model is one its registry entry allows: the
+# gateway refuses any other, so a mismatch would fail calls partway through a
+# run. What's checked: the model a new Python process in each running agent
+# container gets from MODEL_* in that container's environment, or the default
+# in definitions.py as the live mount holds it now (the assistant uses the
+# planner's); against deploy/garrison/registry.yaml as it is on disk now. A
+# file changed after the containers started isn't caught here: neither what
+# the running agents loaded nor what the gateway loaded is read. Also fails if
+# a registry agent with models isn't among GARRISON_AGENTS.
 GARRISON_AGENTS := planner researcher executor assistant
 expect_models = @$(IN_VM) sh -c 'pairs=""; for a in $(GARRISON_AGENTS); do \
 	  m=$$(docker exec garrison-$$a-1 python -c "from garrison_lab.agents.definitions import AGENT_ROLES, model_name; print(model_name(AGENT_ROLES[\"$$a\"]))") || exit 1; \
 	  pairs="$$pairs $$a=$$m"; done; \
-	docker run --rm --read-only --network none -v $(REPO)/src:/app/src:ro -v $(REPO)/deploy:/app/deploy:ro garrison-lab:dev \
+	docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro -v $(REPO)/deploy:/app/deploy:ro garrison-lab:dev \
 	  python -m garrison_lab.agents.check_models $$pairs' \
 	|| { echo "the agents' models don't match the registry (deploy/garrison/registry.yaml)" >&2; exit 1; }
 

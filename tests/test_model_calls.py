@@ -81,19 +81,34 @@ class ModelCalls(unittest.TestCase):
             name="read_email", description="Read one email.",
             parameters=types.Schema(type="OBJECT", properties={"email_id": types.Schema(type="STRING")}))])
 
-        async def calls() -> None:
-            for role in ("planner", "executor"):
-                llm = model(role)  # exactly as the agents build it
-                for tools in ([], [tool]):
-                    for stream in (False, True):
-                        req = LlmRequest(model=llm.model,
-                                         contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
-                                         config=types.GenerateContentConfig(tools=tools or None,
-                                                                            system_instruction="You help."))
-                        async for _ in llm.generate_content_async(req, stream=stream):
-                            pass
+        first = [types.Content(role="user", parts=[types.Part(text="hi")])]
+        # A later turn, as every real task has: the model called a tool, and
+        # here is its result.
+        later = first + [
+            types.Content(role="model", parts=[types.Part(function_call=types.FunctionCall(
+                name="read_email", args={"email_id": "e2"}))]),
+            types.Content(role="user", parts=[types.Part(function_response=types.FunctionResponse(
+                name="read_email", response={"result": "From Dana: the offsite is in Lisbon."}))]),
+        ]
 
-        asyncio.run(calls())
+        async def calls() -> None:
+            for think in ("false", "true"):  # MODEL_THINK, as compose sets it
+                os.environ["MODEL_THINK"] = think
+                for role in ("planner", "executor"):
+                    llm = model(role)  # exactly as the agents build it
+                    for tools in ([], [tool]):
+                        for contents in (first, later):
+                            for stream in (False, True):
+                                req = LlmRequest(model=llm.model, contents=contents,
+                                                 config=types.GenerateContentConfig(tools=tools or None,
+                                                                                    system_instruction="You help."))
+                                async for _ in llm.generate_content_async(req, stream=stream):
+                                    pass
+
+        try:
+            asyncio.run(calls())
+        finally:
+            os.environ.pop("MODEL_THINK", None)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -131,9 +146,6 @@ class ModelCalls(unittest.TestCase):
             self.assertEqual(options, set(call["options"]), f"{key}: options")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class RegistryModels(unittest.TestCase):
     """The agents' models and the registry's lists must agree before a run."""
@@ -153,6 +165,9 @@ class RegistryModels(unittest.TestCase):
         self.assertEqual(mismatches({"planner": "a:1b", "executor": "b:1b"}, registry), [])
         bad = mismatches({"planner": "a:1b:latest", "executor": "a:1b", "ghost": "a:1b"}, registry)
         self.assertEqual(len(bad), 3, bad)
+        # An agent with models the check didn't cover is reported too.
+        self.assertEqual(mismatches({"planner": "a:1b"}, registry),
+                         ["executor: has models in the registry, but its model wasn't checked"])
         self.assertEqual(mismatches({"planner": "a:1b"}, {"agents": {"planner": {}}}),
                          ["planner runs 'a:1b', but the registry allows it only []"])
         self.assertEqual(main([]), 2)
@@ -165,3 +180,7 @@ class RegistryModels(unittest.TestCase):
             self.assertEqual(model_name(AGENT_ROLES["assistant"]), "x:1b")
         finally:
             os.environ.pop("MODEL_PLANNER")
+
+
+if __name__ == "__main__":
+    unittest.main()

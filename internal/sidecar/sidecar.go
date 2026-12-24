@@ -20,7 +20,6 @@ import (
 	"net/url"
 )
 
-// Proxy forwards every request to upstream, path and query unchanged.
 // ToGateway is the transport a sidecar reaches the gateway with: mTLS as
 // tlsConfig says (the agent's SVID, the gateway's ID), over HTTP/2, which the
 // gateway offers, so one connection carries an agent's concurrent calls.
@@ -28,6 +27,7 @@ func ToGateway(tlsConfig *tls.Config) *http.Transport {
 	return &http.Transport{TLSClientConfig: tlsConfig, ForceAttemptHTTP2: true}
 }
 
+// Proxy forwards every request to upstream, path and query unchanged.
 func Proxy(upstream string, transport http.RoundTripper) (http.Handler, error) {
 	u, err := url.Parse(upstream)
 	if err != nil || u.Scheme == "" || u.Host == "" {

@@ -21,9 +21,11 @@ REGISTRY = Path("/app/deploy/garrison/registry.yaml")
 
 def mismatches(running: dict[str, str], registry: dict) -> list[str]:
     """What's wrong, one line per agent: an agent the registry doesn't list,
-    or a model its entry doesn't allow."""
+    a model its entry doesn't allow, or an agent the registry gives models
+    that wasn't checked (the caller's list of agents has fallen behind)."""
     agents = registry.get("agents") or {}
-    out = []
+    out = [f"{agent}: has models in the registry, but its model wasn't checked"
+           for agent, entry in sorted(agents.items()) if (entry or {}).get("models") and agent not in running]
     for agent, model in sorted(running.items()):
         allowed = (agents.get(agent) or {}).get("models") or []
         if agent not in agents:
