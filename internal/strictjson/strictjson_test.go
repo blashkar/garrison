@@ -1,8 +1,12 @@
 package strictjson
 
 import (
+	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 )
 
 var fields = Fields{"jsonrpc", "id", "method", "params", "name", "arguments"}
@@ -63,4 +67,84 @@ func TestCheckDuplicatesAllowsKeysThatDifferOnlyByCase(t *testing.T) {
 	if err := Check([]byte(`{"ID":1,"id":2}`)); err == nil {
 		t.Fatal("Check accepted fold-equal keys")
 	}
+}
+
+// String values are data: one that happens to spell a field name, in any
+// case, isn't an ambiguous key.
+func TestValuesThatSpellAFieldAreAccepted(t *testing.T) {
+	for _, s := range []string{
+		`{"params":{"arguments":{"q":"Name"}}}`,
+		`{"q":"ID"}`,
+		`{"q":["Method","PARAMS","paramſ"]}`,
+		`{"name":"Name"}`,
+	} {
+		if err := CheckFields([]byte(s), fields); err != nil {
+			t.Errorf("%s: %v", s, err)
+		}
+	}
+}
+
+// Checking takes time in proportion to the data, however many keys one object
+// has, at the largest body any route reads (16 MiB): one hostile request or
+// tool response mustn't hold a CPU.
+func TestManyKeysAreCheckedInLinearTime(t *testing.T) {
+	const size = 16 << 20
+	var b strings.Builder
+	b.Grow(size + 64)
+	b.WriteString("{")
+	for i := 0; b.Len() < size-32; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`"k` + strconv.Itoa(i) + `":0`)
+	}
+	b.WriteString("}")
+	data := []byte(b.String())
+	for name, check := range map[string]func([]byte) error{
+		"Check": Check, "CheckDuplicates": CheckDuplicates,
+		"CheckFields": func(d []byte) error { return CheckFields(d, fields) },
+	} {
+		start := time.Now()
+		if err := check(data); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		// The old comparison of each key with every earlier one would take
+		// hours here (about 10^12 comparisons); a linear one takes seconds,
+		// even with the race detector.
+		if d := time.Since(start); d > 60*time.Second {
+			t.Fatalf("%s took %s on %d bytes", name, d, len(data))
+		}
+	}
+	// The last key's duplicate, at the end of the object, is still found.
+	dup := strings.TrimSuffix(b.String(), "}") + `,"K0":1}`
+	if err := Check([]byte(dup)); err == nil {
+		t.Fatal("a fold-equal key at the end of a large object was accepted")
+	}
+}
+
+// Fold gives two strings the same form exactly when strings.EqualFold reports
+// them equal, so a set of folded keys finds every pair the old pairwise
+// comparison did.
+func FuzzFoldMatchesEqualFold(f *testing.F) {
+	for _, pair := range [][2]string{
+		{"params", "paramſ"}, {"k", "K"}, {"K", "K"}, {"ID", "id"}, {"ß", "ẞ"},
+		{"σ", "ς"}, {"Σ", "ς"}, {"İ", "i"}, {"ı", "I"}, {"name", "nameX"}, {"", ""}, {"Ǆ", "ǅ"},
+	} {
+		f.Add(pair[0], pair[1])
+	}
+	f.Fuzz(func(t *testing.T, a, b string) {
+		if !utf8.ValidString(a) || !utf8.ValidString(b) {
+			t.Skip() // the JSON decoder hands keys over as valid UTF-8
+		}
+		if same, fold := Fold(a) == Fold(b), strings.EqualFold(a, b); same != fold {
+			t.Fatalf("Fold(%q)=%q, Fold(%q)=%q, EqualFold=%v", a, Fold(a), b, Fold(b), fold)
+		}
+		// And Check refuses an object with both keys exactly when they fold alike.
+		ka, _ := json.Marshal(a)
+		kb, _ := json.Marshal(b)
+		err := Check([]byte("{" + string(ka) + ":1," + string(kb) + ":2}"))
+		if (err != nil) != strings.EqualFold(a, b) {
+			t.Fatalf("keys %q and %q: err = %v, EqualFold = %v", a, b, err, strings.EqualFold(a, b))
+		}
+	})
 }
