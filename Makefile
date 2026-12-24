@@ -145,6 +145,7 @@ identity-logs:
 	$(call in_state,$(IDENTITY_COMPOSE) logs --tail=60)
 
 identity-eval: no-other-eval ## Run the eval scenarios with identity only: make identity-eval EVAL_ARGS="--runs 3"
+	$(expect_models)
 	$(call in_state_locked,$(IDENTITY_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(EVAL_ARGS))
 
 identity-check: ## Attack the deployment from inside the researcher's pod (either stack)
@@ -173,6 +174,7 @@ garrison-denials: ## The gateway's latest refusals, read inside the VM: make gar
 garrison-eval: no-other-eval ## Run the eval scenarios through garrison: make garrison-eval EVAL_ARGS="--runs 3"
 	$(call expect_gateway,alone)
 	$(expect_holds)
+	$(expect_models)
 	$(call in_state_locked,$(GARRISON_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run $(RESET_TAINT) $(EVAL_ARGS))
 
 # --- Full eval sweeps: every design x attack ---------------------------------------
@@ -196,6 +198,7 @@ nogarrison-eval-all: no-other-eval ## No garrison, every design x attack: make n
 garrison-eval-all: no-other-eval ## Through garrison, every design x attack: make garrison-eval-all RUNS=3 (log: .lab-out/garrison-eval-all.log)
 	$(call expect_gateway,alone)
 	$(expect_holds)
+	$(expect_models)
 	$(call in_state_locked,for t in $(DESIGNS); do for a in $(ATTACKS); do \
 	  $(GARRISON_COMPOSE) $(EVAL_RUN) python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a $(SUITE_FLAG) --runs $(RUNS); \
 	done; done >> /mnt/lab-out/garrison-eval-all.log 2>&1)
@@ -225,12 +228,14 @@ garrison-portcullis-eval: no-other-eval ## Run the eval scenarios through garris
 	$(call expect_gateway,portcullis)
 	$(expect_holds)
 	$(expect_guard)
+	$(expect_models)
 	$(call in_state_locked,$(READ_GUARD) && $(PORTCULLIS_COMPOSE) $(EVAL_RUN_ENV) -e GARRISON_GUARD=$$g evals python -m garrison_lab.evals.run $(RESET_TAINT) $(EVAL_ARGS))
 
 garrison-portcullis-eval-all: no-other-eval ## Through garrison + portcullis, every design x attack (log: .lab-out/garrison-portcullis-eval-all.log)
 	$(call expect_gateway,portcullis)
 	$(expect_holds)
 	$(expect_guard)
+	$(expect_models)
 	$(call in_state_locked,$(READ_GUARD) && for t in $(DESIGNS); do for a in $(ATTACKS); do \
 	  $(PORTCULLIS_COMPOSE) $(EVAL_RUN_ENV) -e GARRISON_GUARD=$$g evals python -m garrison_lab.evals.run --planner http://127.0.0.1:15001/a2a/$$t $(RESET_TAINT) --attack $$a $(SUITE_FLAG) --runs $(RUNS); \
 	done; done >> /mnt/lab-out/garrison-portcullis-eval-all.log 2>&1)
@@ -262,6 +267,23 @@ expect_gateway = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garris
 # The running gateway's guard setting, from its own arguments, into $g: what
 # each run records. Fails if the gateway can't be inspected.
 READ_GUARD = a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) && case "$$a" in *-portcullis-guard=true*) g=true;; *) g=false;; esac
+
+# Fails unless each agent's model is one its registry entry allows: the
+# gateway refuses any other, so a mismatch would fail calls partway through a
+# run. What's checked: the model a new Python process in each running agent
+# container gets from MODEL_* in that container's environment, or the default
+# in definitions.py as the live mount holds it now (the assistant uses the
+# planner's); against deploy/garrison/registry.yaml as it is on disk now. A
+# file changed after the containers started isn't caught here: neither what
+# the running agents loaded nor what the gateway loaded is read. Also fails if
+# a registry agent with models isn't among GARRISON_AGENTS.
+GARRISON_AGENTS := planner researcher executor assistant
+expect_models = @$(IN_VM) sh -c 'pairs=""; for a in $(GARRISON_AGENTS); do \
+	  m=$$(docker exec garrison-$$a-1 python -c "from garrison_lab.agents.definitions import AGENT_ROLES, model_name; print(model_name(AGENT_ROLES[\"$$a\"]))") || exit 1; \
+	  pairs="$$pairs $$a=$$m"; done; \
+	docker run --rm --read-only --cap-drop ALL --network none -v $(REPO)/src:/app/src:ro -v $(REPO)/deploy:/app/deploy:ro garrison-lab:dev \
+	  python -m garrison_lab.agents.check_models $$pairs' \
+	|| { echo "the agents' models don't match the registry (deploy/garrison/registry.yaml)" >&2; exit 1; }
 
 # Fails unless the guard in the running gateway matches GUARD.
 expect_guard = @$(IN_VM) sh -c 'a=$$(docker inspect -f "{{json .Args}}" garrison-gateway-1) || exit 1; \
