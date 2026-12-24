@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
 	"github.com/blashkar/garrison/internal/strictjson"
+	"github.com/blashkar/garrison/internal/tasktoken"
 )
 
 // maxToolBody caps an MCP request the gateway reads to inspect, matching the
@@ -43,6 +45,12 @@ type Config struct {
 	// ModelHeaders are added to every model request: the credentials agents
 	// never see (I3). Empty for a local Ollama.
 	ModelHeaders map[string]string
+	// ModelMaxBody is the largest model request body the gateway reads to
+	// check; a larger one is refused. 0 means DefaultModelMaxBody.
+	ModelMaxBody int
+	// ModelMaxBodies is how many model request bodies may be read and
+	// checked at once; more wait their turn. 0 means DefaultModelMaxBodies.
+	ModelMaxBodies int
 	// Tasks turns on task tokens and the sink rule. Nil: identity and
 	// registry only.
 	Tasks *TaskConfig
@@ -63,11 +71,14 @@ type Config struct {
 // verifies client certificates; the handler checks again and fails closed if
 // it finds none.
 type Gateway struct {
-	cfg    Config
-	model  *httputil.ReverseProxy
-	tools  *httputil.ReverseProxy
-	agents map[string]*httputil.ReverseProxy
-	taints taints
+	cfg   Config
+	model *httputil.ReverseProxy
+	// modelBodies bounds the model request bodies being checked at once,
+	// and so the memory they hold.
+	modelBodies chan struct{}
+	tools       *httputil.ReverseProxy
+	agents      map[string]*httputil.ReverseProxy
+	taints      taints
 	// offered is the tools portcullis offered on the latest listing.
 	offered offered
 	holds   holds
@@ -77,6 +88,16 @@ type Gateway struct {
 // New builds a gateway from a validated registry.
 func New(cfg Config) (*Gateway, error) {
 	g := &Gateway{cfg: cfg, agents: map[string]*httputil.ReverseProxy{}}
+	if g.cfg.ModelMaxBody == 0 {
+		g.cfg.ModelMaxBody = DefaultModelMaxBody
+	}
+	if g.cfg.ModelMaxBodies == 0 {
+		g.cfg.ModelMaxBodies = DefaultModelMaxBodies
+	}
+	if g.cfg.ModelMaxBody < 0 || g.cfg.ModelMaxBodies < 0 {
+		return nil, errors.New("model body limits must be positive")
+	}
+	g.modelBodies = make(chan struct{}, g.cfg.ModelMaxBodies)
 	if cfg.Tasks != nil && !cfg.Registry.HasCatalog() {
 		return nil, errors.New("task tokens need a tools catalog in the registry")
 	}
@@ -127,6 +148,144 @@ func New(cfg Config) (*Gateway, error) {
 		}
 	}
 	return g, nil
+}
+
+// modelCall is one call agents may make on the model route: the top-level
+// fields its body may have, the one that names the model, and the option
+// keys allowed inside "options".
+type modelCall struct {
+	modelField string   // "" for a call without a body
+	fields     []string // every top-level field allowed
+	options    []string // keys allowed inside "options"; none today
+}
+
+// modelCalls is all an agent may do on the model route: exactly what the
+// agents' model client (LiteLLM's ollama_chat) sends, recorded in
+// deploy/garrison/model-calls.json, which a test checks this list against.
+// Chat; read a model's details, which LiteLLM asks by
+// "name" before it chats; and the server's version, for the identity probe.
+// Creating, copying, deleting, pulling and pushing models aren't here: they
+// change what a trusted component (the scope model) runs, or reach a
+// registry of the caller's choosing. Nor are keep_alive or any option such
+// as num_ctx: the agents never send them, and they'd let an agent pin,
+// evict or size models on a shared server.
+var modelCalls = map[string]modelCall{
+	"POST /api/chat":   {modelField: "model", fields: []string{"messages", "model", "options", "stream", "think", "tools"}},
+	"POST /api/show":   {modelField: "name", fields: []string{"name"}},
+	"GET /api/version": {},
+}
+
+// DefaultModelMaxBody is the default cap on a model request body. A chat
+// request carries the whole conversation, so the cap follows from the
+// largest context a model is given: 262,144 tokens (the largest the lab's
+// models offer) at about 4 bytes of text a token is 1 MiB; doubled for JSON
+// escaping and non-ASCII text that takes more bytes than tokens, plus 1 MiB
+// for tool definitions and message structure, that's 3 MiB, rounded up to
+// 4 MiB. Set ModelMaxBody (-model-max-body) for models with longer contexts.
+const DefaultModelMaxBody = 4 << 20
+
+// DefaultModelMaxBodies is the default number of model bodies checked at
+// once. Checking a body at the 4 MiB cap holds 40-46 MiB at its peak, the
+// test's client and fake model server included (read, decoded, re-encoded;
+// TestModelBodyMemory), so 8 at once stays under about 370 MiB, within a
+// 512 MiB budget for the gateway. Lower it, or ModelMaxBody, for a smaller
+// budget.
+const DefaultModelMaxBodies = 8
+
+// clip bounds a caller-written value (a path, a model name) for the audit,
+// as refused destinations are (bounded).
+func clip(s string) string { return bounded(s).(string) }
+
+// checkModel allows only modelCalls, with only their fields, and only for a
+// model in the caller's registry entry. Nothing is cleaned: a request that
+// doesn't match exactly is refused. A body is decoded once, and what's
+// forwarded is encoded from that decode. It returns the request to forward,
+// or ok=false after denying.
+func (g *Gateway) checkModel(r *http.Request, agent *registry.Agent, rec *recordState) (*http.Request, bool) {
+	rec.r.Method = clip(r.Method + " " + r.RequestURI) // as received, for the audit
+	refuse := func(status int, code, reason string) (*http.Request, bool) {
+		rec.deny(status, code, reason)
+		return nil, false
+	}
+	// The path as decoded is what's matched and what's forwarded; an encoded
+	// form, a query, or a path that only cleans to an allowed one, is refused.
+	if r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		return refuse(http.StatusForbidden, CodeModelRoute, "the model route takes plain paths without a query")
+	}
+	call, ok := modelCalls[r.Method+" "+strings.TrimPrefix(r.URL.Path, "/model")]
+	if !ok {
+		return refuse(http.StatusForbidden, CodeModelRoute, r.Method+" "+clip(r.URL.Path)+" isn't served on the model route")
+	}
+	if call.modelField == "" {
+		return r, true
+	}
+	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		return refuse(http.StatusUnsupportedMediaType, CodeRequestEncoded, "compressed requests aren't inspected")
+	}
+	r.Header.Del("Content-Encoding")
+	max := g.cfg.ModelMaxBody
+	if r.ContentLength > int64(max) {
+		return refuse(http.StatusRequestEntityTooLarge, CodeRequestTooLarge,
+			fmt.Sprintf("model requests over %d bytes aren't inspected", max))
+	}
+	select { // at most ModelMaxBodies bodies in memory at once
+	case g.modelBodies <- struct{}{}:
+		defer func() { <-g.modelBodies }()
+	case <-r.Context().Done():
+		return refuse(http.StatusServiceUnavailable, CodeModelRequest, "gave up waiting to be checked")
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, int64(max)+1))
+	if err != nil || len(body) > max {
+		return refuse(http.StatusRequestEntityTooLarge, CodeRequestTooLarge,
+			fmt.Sprintf("model requests over %d bytes aren't inspected", max))
+	}
+	// Ollama decodes with encoding/json, which matches keys regardless of
+	// case: "Model" beside "model" would be two models to two parsers.
+	if err := strictjson.Check(body); err != nil {
+		return refuse(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var req map[string]any
+	if err := dec.Decode(&req); err != nil || req == nil {
+		return refuse(http.StatusBadRequest, CodeModelRequest, "not one JSON object")
+	}
+	for k := range req {
+		if !slices.Contains(call.fields, k) {
+			return refuse(http.StatusBadRequest, CodeModelRequest, fmt.Sprintf("field %q isn't allowed on this call", clip(k)))
+		}
+	}
+	if opts, has := req["options"]; has {
+		o, ok := opts.(map[string]any)
+		if !ok {
+			return refuse(http.StatusBadRequest, CodeModelRequest, "options isn't an object")
+		}
+		for k := range o {
+			if !slices.Contains(call.options, k) {
+				return refuse(http.StatusBadRequest, CodeModelRequest, fmt.Sprintf("option %q isn't allowed", clip(k)))
+			}
+		}
+	}
+	for _, k := range []string{"stream", "think"} {
+		if v, has := req[k]; has {
+			if _, ok := v.(bool); !ok {
+				return refuse(http.StatusBadRequest, CodeModelRequest, k+" isn't true or false")
+			}
+		}
+	}
+	model, _ := req[call.modelField].(string)
+	rec.r.Target = clip(model)
+	if model == "" || !agent.MayUseModel(model) {
+		return refuse(http.StatusForbidden, CodeModelNotListed, fmt.Sprintf("model %q isn't one this agent may use", clip(model)))
+	}
+	forward, err := encodeJSON(req)
+	if err != nil {
+		return refuse(http.StatusBadRequest, CodeModelRequest, "not one JSON object")
+	}
+	r.Body = io.NopCloser(bytes.NewReader(forward))
+	r.ContentLength = int64(len(forward))
+	r.TransferEncoding = nil
+	return r, true
 }
 
 // proxyTo returns a reverse proxy to upstream that strips prefix from the path.
@@ -302,8 +461,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch path := r.URL.Path; {
 	case path == "/model" || strings.HasPrefix(path, "/model/"):
 		rec.Route = "model"
-		if !agent.Model {
+		if len(agent.Models) == 0 {
 			deny(http.StatusForbidden, CodeModelNotAllowed, "agent may not call the model")
+			return
+		}
+		r.Header.Del(tasktoken.Header) // the model never sees task tokens
+		var ok bool
+		if r, ok = g.checkModel(r, agent, st); !ok {
 			return
 		}
 		for k, v := range g.cfg.ModelHeaders {

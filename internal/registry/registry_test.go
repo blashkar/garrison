@@ -11,8 +11,8 @@ const valid = `
 trust_domain: garrison.test
 upstreams: {model: "http://model:1", tools: "http://tools:1"}
 agents:
-  planner:  {model: true, delegate_to: [executor]}
-  executor: {model: true, tools: [send_email], inbound: "https://executor:15443"}
+  planner:  {models: [m:1b], delegate_to: [executor]}
+  executor: {models: [m:1b], tools: [send_email], inbound: "https://executor:15443"}
 `
 
 func TestParseDerivesSPIFFEIDsFromNames(t *testing.T) {
@@ -31,6 +31,11 @@ func TestParseDerivesSPIFFEIDsFromNames(t *testing.T) {
 	}
 	if !r.ByName("planner").MayDelegateTo("executor") || r.ByName("executor").MayDelegateTo("planner") {
 		t.Fatal("delegation is wrong")
+	} // A model is matched exactly as listed: no case, tag or registry alias.
+	p := r.ByName("planner")
+	if !p.MayUseModel("m:1b") || p.MayUseModel("M:1b") || p.MayUseModel("m:1b:latest") || p.MayUseModel("m") ||
+		p.MayUseModel("registry.example/m:1b") || p.MayUseModel("m:1b-cloud") {
+		t.Fatal("model matching is wrong")
 	}
 }
 
@@ -40,6 +45,11 @@ func TestParseRejects(t *testing.T) {
 		"an unknown delegate":                {strings.Replace(valid, "[executor]", "[ghost]", 1), "unknown agent"},
 		"a delegate with no inbound address": {strings.Replace(valid, `, inbound: "https://executor:15443"`, "", 1), "no inbound"},
 		"a bad trust domain":                 {strings.Replace(valid, "garrison.test", "Not A Domain", 1), "trust_domain"},
+		// The old form granted any model; it's refused rather than read as none.
+		"the old model: true":   {strings.Replace(valid, "{models: [m:1b], delegate_to", "{model: true, delegate_to", 1), "replaced by models"},
+		"an empty model name":   {strings.Replace(valid, "[m:1b], delegate_to", `["", m:1b], delegate_to`, 1), "non-empty"},
+		"a repeated model name": {strings.Replace(valid, "[m:1b], delegate_to", "[m:1b, m:1b], delegate_to", 1), "distinct"},
+		"a padded model name":   {strings.Replace(valid, "[m:1b], delegate_to", `[" m:1b"], delegate_to`, 1), "distinct"},
 	} {
 		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want it to mention %q", name, err, tc.want)
@@ -56,7 +66,7 @@ tools:
   write_file: {effect: sink, args: [path, content], destinations: [path]}
 agents:
   evals:    {ingress: true, delegate_to: [planner]}
-  planner:  {model: true, delegate_to: [reader, sender], inbound: "https://planner:15443"}
+  planner:  {models: [m:1b], delegate_to: [reader, sender], inbound: "https://planner:15443"}
   reader:   {tools: [read_email], inbound: "https://reader:15443"}
   sender:   {tools: [send_email], inbound: "https://sender:15443"}
 `

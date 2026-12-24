@@ -53,6 +53,8 @@ func run() error {
 	portcullisServer := flag.String("portcullis-server", "tools", "the tool server's name in portcullis's pins and rules")
 	guard := flag.Bool("portcullis-guard", false, "let portcullis's config turn on its guard model, which sends tool results to Ollama (needs -portcullis and inject.guard in its config)")
 	guardRemote := flag.Bool("portcullis-guard-remote", false, "let the guard model's Ollama be on another machine, which then receives tool results and error messages, redacted (needs -portcullis-guard)")
+	modelMaxBody := flag.Int("model-max-body", gateway.DefaultModelMaxBody, "the largest model request body checked, in bytes; larger ones are refused (follows from the models' largest context)")
+	modelMaxBodies := flag.Int("model-max-bodies", gateway.DefaultModelMaxBodies, "how many model request bodies are checked at once (bounds the memory they use)")
 	approvals := flag.Bool("approvals", false, "hold a sink call the sink rule would refuse for an approver's decision instead (ADR-0008; needs -tasks)")
 	holdTimeout := flag.Duration("hold-timeout", 2*time.Minute, "how long a held call waits for a decision; keep it under the agents' tool-call timeout")
 	holdsPerTask := flag.Int("holds-per-task", gateway.DefaultHoldsPerTask, "the most calls one task may hold; after that they're refused")
@@ -96,6 +98,7 @@ func run() error {
 			return tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(id))
 		},
 		ModelHeaders: headers,
+		ModelMaxBody: *modelMaxBody, ModelMaxBodies: *modelMaxBodies,
 		TestControls: *testControls,
 	}
 	if *testControls {

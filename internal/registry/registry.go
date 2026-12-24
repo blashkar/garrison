@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"gopkg.in/yaml.v3"
@@ -29,12 +30,16 @@ type Tool struct {
 type Agent struct {
 	Name       string
 	ID         spiffeid.ID
-	Model      bool     // may call the model API
+	Models     []string // model names it may use on the model route; empty means no model access
 	Tools      []string // MCP tools it may call; empty means none
 	DelegateTo []string // agents it may send A2A messages to
 	Inbound    string   // URL of its sidecar's inbound listener; empty if it accepts no A2A traffic
 	Ingress    bool     // stands in for the user: its A2A requests start new tasks
 }
+
+// MayUseModel reports whether the agent may use the named model: exactly as
+// listed, never an alias of it.
+func (a *Agent) MayUseModel(name string) bool { return slices.Contains(a.Models, name) }
 
 // MayCallTool reports whether the agent may call the named MCP tool.
 func (a *Agent) MayCallTool(name string) bool { return slices.Contains(a.Tools, name) }
@@ -50,6 +55,9 @@ type Approver struct {
 	Name string // at most MaxApproverName bytes: portcullis records it as who decided
 	ID   spiffeid.ID
 }
+
+// MaxModelName is the longest model name an agent may be given.
+const MaxModelName = 256
 
 // MaxApproverName is the longest approver name: portcullis takes who decided
 // as at most 64 bytes of printable text.
@@ -81,7 +89,8 @@ type file struct {
 		Args            *[]string `yaml:"args"`
 	} `yaml:"tools"`
 	Agents map[string]struct {
-		Model      bool     `yaml:"model"`
+		Model      *bool    `yaml:"model"` // the old form, refused with a pointer to models
+		Models     []string `yaml:"models"`
 		Tools      []string `yaml:"tools"`
 		DelegateTo []string `yaml:"delegate_to"`
 		Inbound    string   `yaml:"inbound"`
@@ -165,7 +174,15 @@ func build(raw file) (*Registry, error) {
 				}
 			}
 		}
-		agent := &Agent{Name: name, ID: id, Model: a.Model, Tools: a.Tools, DelegateTo: a.DelegateTo,
+		if a.Model != nil {
+			return nil, fmt.Errorf("agent %q: model: is replaced by models: [<model names it may use>]", name)
+		}
+		for i, m := range a.Models {
+			if m == "" || len(m) > MaxModelName || strings.TrimSpace(m) != m || slices.Contains(a.Models[:i], m) {
+				return nil, fmt.Errorf("agent %q: model %q must be a distinct, non-empty name of at most %d bytes", name, m, MaxModelName)
+			}
+		}
+		agent := &Agent{Name: name, ID: id, Models: a.Models, Tools: a.Tools, DelegateTo: a.DelegateTo,
 			Inbound: a.Inbound, Ingress: a.Ingress}
 		r.byID[id], r.byName[name] = agent, agent
 	}

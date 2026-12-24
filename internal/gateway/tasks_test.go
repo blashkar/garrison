@@ -86,9 +86,9 @@ tools:
   write_file: {effect: sink, args: [path, content], destinations: [path]}
 agents:
   evals:    {ingress: true, delegate_to: [planner]}
-  planner:  {model: true, delegate_to: [worker, executor], inbound: %s}
-  worker:   {model: true, tools: [read_email, send_email], delegate_to: [planner], inbound: %s}
-  executor: {model: true, tools: [send_email, write_file], inbound: %s}
+  planner:  {models: [test-model:1b], delegate_to: [worker, executor], inbound: %s}
+  worker:   {models: [test-model:1b], tools: [read_email, send_email], delegate_to: [planner], inbound: %s}
+  executor: {models: [test-model:1b], tools: [send_email, write_file], inbound: %s}
 approvers: [person, other]
 `, model.URL, tools.URL, inbound["planner"], inbound["worker"], inbound["executor"])))
 	if err != nil {
