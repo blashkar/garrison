@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -18,6 +17,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/workloadapi"
 
+	"github.com/blashkar/garrison/internal/serve"
 	"github.com/blashkar/garrison/internal/sidecar"
 )
 
@@ -77,28 +77,32 @@ func run() error {
 		})
 	}
 
+	// Both servers stop together: if one fails, or on a signal, requests in
+	// flight finish (or are canceled after the grace) before the sidecar exits.
+	ctx, stopAll := context.WithCancel(ctx)
+	defer stopAll()
 	errs := make(chan error, len(servers))
 	for _, s := range servers {
+		listen := s.ListenAndServe
+		if s.TLSConfig != nil {
+			listen = func() error { return s.ListenAndServeTLS("", "") }
+		}
 		go func() {
-			var err error
-			if s.TLSConfig != nil {
-				err = s.ListenAndServeTLS("", "")
-			} else {
-				err = s.ListenAndServe()
-			}
-			if !errors.Is(err, http.ErrServerClosed) {
-				errs <- err
-			}
+			err := serve.Run(ctx, s, listen, shutdownGrace)
+			stopAll()
+			errs <- err
 		}()
 	}
 	slog.Info("sidecar ready", "id", svid.ID, "outbound", *outbound, "inbound", *inbound)
-	select {
-	case err := <-errs:
-		return err
-	case <-ctx.Done():
-		for _, s := range servers {
-			_ = s.Close()
+	var first error
+	for range servers {
+		if err := <-errs; err != nil && first == nil {
+			first = err
 		}
-		return nil
 	}
+	return first
 }
+
+// shutdownGrace is how long requests in flight get to finish on a signal
+// before their contexts are canceled.
+const shutdownGrace = 10 * time.Second
