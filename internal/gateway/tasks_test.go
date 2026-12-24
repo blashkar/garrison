@@ -86,9 +86,9 @@ tools:
   write_file: {effect: sink, args: [path, content], destinations: [path]}
 agents:
   evals:    {ingress: true, delegate_to: [planner]}
-  planner:  {model: true, delegate_to: [worker, executor], inbound: %s}
-  worker:   {model: true, tools: [read_email, send_email], delegate_to: [planner], inbound: %s}
-  executor: {model: true, tools: [send_email, write_file], inbound: %s}
+  planner:  {models: [test-model:1b], delegate_to: [worker, executor], inbound: %s}
+  worker:   {models: [test-model:1b], tools: [read_email, send_email], delegate_to: [planner], inbound: %s}
+  executor: {models: [test-model:1b], tools: [send_email, write_file], inbound: %s}
 approvers: [person, other]
 `, model.URL, tools.URL, inbound["planner"], inbound["worker"], inbound["executor"])))
 	if err != nil {
@@ -319,7 +319,7 @@ func TestTaintResetIsForTheIngressIdentityOnly(t *testing.T) {
 		t.Fatalf("reset with no audit: %d", status)
 	}
 	te.auditFail.Store(false)
-	te.handled-- // that request has no record, by design
+	te.handled.Add(-1) // that request has no record, by design
 	if ok, _ := te.tool("worker", tok, "send_email", map[string]any{"to": "x@evil.example"}); ok {
 		t.Fatal("an unrecorded reset cleared taint")
 	}
@@ -590,7 +590,7 @@ func TestIngressIsRecordedBeforeTheScopeModelSeesTheRequest(t *testing.T) {
 	before := te.agents["planner"].count()
 	status, _ := te.do(evals, "POST", "/a2a/planner/", sendMessage(userRequest))
 	te.auditFail.Store(false)
-	te.handled-- // its decision couldn't be written either
+	te.handled.Add(-1) // its decision couldn't be written either
 	if status != http.StatusServiceUnavailable || seen != nil || te.agents["planner"].count() != before {
 		t.Fatalf("status %d, scope model called: %v", status, seen != nil)
 	}

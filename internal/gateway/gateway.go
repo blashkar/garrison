@@ -18,7 +18,9 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -27,6 +29,7 @@ import (
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
 	"github.com/blashkar/garrison/internal/strictjson"
+	"github.com/blashkar/garrison/internal/tasktoken"
 )
 
 // maxToolBody caps an MCP request the gateway reads to inspect, matching the
@@ -43,6 +46,22 @@ type Config struct {
 	// ModelHeaders are added to every model request: the credentials agents
 	// never see (I3). Empty for a local Ollama.
 	ModelHeaders map[string]string
+	// ModelMaxBody is the largest model request body the gateway reads to
+	// check; a larger one is refused. 0 means DefaultModelMaxBody.
+	ModelMaxBody int
+	// ModelMaxCalls is how many model calls may be in flight at once, from
+	// all agents, from the start of their check to the end of the model's
+	// reply; more are refused. 0 means DefaultModelMaxCalls.
+	ModelMaxCalls int
+	// ModelMaxCallsPerAgent is how many of those one agent may hold, so no
+	// agent can use up the others' share. 0 means DefaultModelMaxCallsPerAgent.
+	// Times the number of agents with models, it may not exceed ModelMaxCalls.
+	ModelMaxCallsPerAgent int
+	// ModelWait is how long a model call waits for one of its agent's slots
+	// before it's refused; ModelMaxWaitingPerAgent how many of an agent's
+	// calls may wait at once. 0 means the defaults.
+	ModelWait               time.Duration
+	ModelMaxWaitingPerAgent int
 	// Tasks turns on task tokens and the sink rule. Nil: identity and
 	// registry only.
 	Tasks *TaskConfig
@@ -63,11 +82,14 @@ type Config struct {
 // verifies client certificates; the handler checks again and fails closed if
 // it finds none.
 type Gateway struct {
-	cfg    Config
-	model  *httputil.ReverseProxy
-	tools  *httputil.ReverseProxy
-	agents map[string]*httputil.ReverseProxy
-	taints taints
+	cfg   Config
+	model *httputil.ReverseProxy
+	// modelCalls bounds the model calls in flight, and so the memory their
+	// bodies hold, in all and per agent.
+	modelCalls *slots
+	tools      *httputil.ReverseProxy
+	agents     map[string]*httputil.ReverseProxy
+	taints     taints
 	// offered is the tools portcullis offered on the latest listing.
 	offered offered
 	holds   holds
@@ -77,6 +99,39 @@ type Gateway struct {
 // New builds a gateway from a validated registry.
 func New(cfg Config) (*Gateway, error) {
 	g := &Gateway{cfg: cfg, agents: map[string]*httputil.ReverseProxy{}}
+	if g.cfg.ModelMaxBody == 0 {
+		g.cfg.ModelMaxBody = DefaultModelMaxBody
+	}
+	if g.cfg.ModelMaxCalls == 0 {
+		g.cfg.ModelMaxCalls = DefaultModelMaxCalls
+	}
+	if g.cfg.ModelMaxCallsPerAgent == 0 {
+		g.cfg.ModelMaxCallsPerAgent = DefaultModelMaxCallsPerAgent
+	}
+	if g.cfg.ModelWait == 0 {
+		g.cfg.ModelWait = DefaultModelWait
+	}
+	if g.cfg.ModelMaxWaitingPerAgent == 0 {
+		g.cfg.ModelMaxWaitingPerAgent = DefaultModelMaxWaitingPerAgent
+	}
+	if g.cfg.ModelMaxBody < 0 || g.cfg.ModelMaxCalls < 0 || g.cfg.ModelMaxCallsPerAgent < 0 ||
+		g.cfg.ModelWait < 0 || g.cfg.ModelMaxWaitingPerAgent < 0 {
+		return nil, errors.New("model limits must be positive")
+	}
+	withModels := 0
+	for _, name := range cfg.Registry.Names() {
+		if len(cfg.Registry.ByName(name).Models) > 0 {
+			withModels++
+		}
+	}
+	// Every agent's share must fit in the total, or one agent's calls could
+	// still wait on the others'.
+	if withModels*g.cfg.ModelMaxCallsPerAgent > g.cfg.ModelMaxCalls {
+		return nil, fmt.Errorf("%d agents with models at %d calls each need -model-max-calls of at least %d, not %d",
+			withModels, g.cfg.ModelMaxCallsPerAgent, withModels*g.cfg.ModelMaxCallsPerAgent, g.cfg.ModelMaxCalls)
+	}
+	g.modelCalls = &slots{perAgent: g.cfg.ModelMaxCallsPerAgent, maxWaiting: g.cfg.ModelMaxWaitingPerAgent,
+		wait: g.cfg.ModelWait, agents: map[string]*agentSlots{}}
 	if cfg.Tasks != nil && !cfg.Registry.HasCatalog() {
 		return nil, errors.New("task tokens need a tools catalog in the registry")
 	}
@@ -129,6 +184,273 @@ func New(cfg Config) (*Gateway, error) {
 	return g, nil
 }
 
+// modelCall is one call agents may make on the model route: the top-level
+// fields its body may have, the one that names the model, and the option
+// keys allowed inside "options".
+type modelCall struct {
+	modelField string   // "" for a call without a body
+	fields     []string // every top-level field allowed
+	options    []string // keys allowed inside "options"; none today
+}
+
+// modelCalls is all an agent may do on the model route: exactly what the
+// agents' model client (LiteLLM's ollama_chat) sends, recorded in
+// deploy/garrison/model-calls.json, which a test checks this list against.
+// Chat; read a model's details, which LiteLLM asks by
+// "name" before it chats; and the server's version, for the identity probe.
+// Creating, copying, deleting, pulling and pushing models aren't here: they
+// change what a trusted component (the scope model) runs, or reach a
+// registry of the caller's choosing. Nor are keep_alive or any option such
+// as num_ctx: the agents never send them, and they'd let an agent pin,
+// evict or size models on a shared server.
+var modelCalls = map[string]modelCall{
+	"POST /api/chat":   {modelField: "model", fields: []string{"messages", "model", "options", "stream", "think", "tools"}},
+	"POST /api/show":   {modelField: "name", fields: []string{"name"}},
+	"GET /api/version": {},
+}
+
+// DefaultModelMaxBody is the default cap on a model request body. A chat
+// request carries the whole conversation, so the cap follows from the
+// largest context a model is given: 262,144 tokens (the largest the lab's
+// models offer) at about 4 bytes of text a token is 1 MiB; doubled for JSON
+// escaping and non-ASCII text that takes more bytes than tokens, plus 1 MiB
+// for tool definitions and message structure, that's 3 MiB, rounded up to
+// 4 MiB. Set ModelMaxBody (-model-max-body) for models with longer contexts.
+const DefaultModelMaxBody = 4 << 20
+
+// DefaultModelMaxCalls is the default number of model calls in flight at
+// once. A call holds its body from its check until the model's reply ends:
+// checking a body at the 4 MiB cap peaks at 40-46 MiB, the test's client and
+// fake model server included (read, decoded, re-encoded; TestModelBodyMemory),
+// and the call then keeps its encoded body, at most 4 MiB. So 8 calls stay
+// under about 370 MiB, within a 512 MiB budget for the gateway. Lower it, or
+// ModelMaxBody, for a smaller budget.
+const DefaultModelMaxCalls = 8
+
+// DefaultModelMaxCallsPerAgent is how many of those one agent may hold by
+// default. An agent makes its model calls one at a time within a task, so
+// this is the number of tasks it can be thinking in at once. A model server
+// works on a few requests at a time and queues the rest, so a third call
+// would mostly wait there anyway. With the lab's four agents with models,
+// 2 each fills the total of 8.
+const DefaultModelMaxCallsPerAgent = 2
+
+// DefaultModelWait is how long a model call waits for its agent's slot. It
+// waits before its body is read, holding almost nothing; a model reply in
+// the lab takes seconds to a minute, so two minutes lets an agent's next call
+// follow one that's finishing, and still refuses one stuck behind a stall.
+const DefaultModelWait = 2 * time.Minute
+
+// DefaultModelMaxWaitingPerAgent bounds the calls of one agent waiting at once.
+const DefaultModelMaxWaitingPerAgent = 4
+
+// slots counts each agent's model calls in flight. A call over its agent's
+// share waits, for a bounded time and in a bounded line, then is refused.
+// Agents never wait on each other: New makes sure every agent's share fits
+// in the total.
+type slots struct {
+	perAgent, maxWaiting int
+	wait                 time.Duration
+	mu                   sync.Mutex
+	agents               map[string]*agentSlots
+}
+
+type agentSlots struct {
+	held    chan struct{} // one entry per call in flight
+	waiting int
+}
+
+func (s *slots) agent(name string) *agentSlots {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.agents[name]
+	if !ok {
+		a = &agentSlots{held: make(chan struct{}, s.perAgent)}
+		s.agents[name] = a
+	}
+	return a
+}
+
+// take reserves one of agent's slots, waiting up to s.wait, or reports why
+// it can't.
+func (s *slots) take(ctx context.Context, agent string) (ok bool, why string) {
+	a := s.agent(agent)
+	select {
+	case a.held <- struct{}{}:
+		return true, ""
+	default:
+	}
+	s.mu.Lock()
+	if a.waiting >= s.maxWaiting {
+		s.mu.Unlock()
+		return false, fmt.Sprintf("this agent already has %d model calls in flight and %d waiting", s.perAgent, s.maxWaiting)
+	}
+	a.waiting++
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); a.waiting--; s.mu.Unlock() }()
+	timer := time.NewTimer(s.wait)
+	defer timer.Stop()
+	select {
+	case a.held <- struct{}{}:
+		return true, ""
+	case <-timer.C:
+		return false, fmt.Sprintf("this agent's %d model calls in flight didn't end within %s", s.perAgent, s.wait)
+	case <-ctx.Done():
+		return false, "the caller gave up waiting"
+	}
+}
+
+func (s *slots) give(agent string) { <-s.agent(agent).held }
+
+// minBodyRate is the slowest a request body may arrive, and bodyReadBase the
+// time allowed on top: a body must be read within bodyReadBase + its limit
+// at minBodyRate, or it's refused. A caller trickling a body can't hold a
+// connection, a goroutine and its memory for longer.
+// vars only so tests can shorten the deadline
+var (
+	minBodyRate  = 64 << 10 // bytes a second
+	bodyReadBase = 5 * time.Second
+)
+
+// readBody reads at most max bytes of r's body, within a deadline sized from
+// max. Only a complete read clears the deadline (so a long reply isn't cut)
+// and marks the body read. On any failure the deadline stays, and the answer
+// closes the connection (recorder.WriteHeader), so nothing waits on the rest
+// of the body: not the server draining it, not the caller.
+func (s *recordState) readBody(r *http.Request, max int) ([]byte, error) {
+	rc := http.NewResponseController(s.w)
+	size := max // a declared length below the limit sets a shorter deadline
+	if r.ContentLength >= 0 && r.ContentLength < int64(max) {
+		size = int(r.ContentLength)
+	}
+	if err := rc.SetReadDeadline(time.Now().Add(bodyReadBase + time.Duration(size)*time.Second/time.Duration(minBodyRate))); err != nil {
+		return nil, fmt.Errorf("the read can't be bounded: %w", err) // fail closed
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, int64(max)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > max {
+		return nil, errTooLarge
+	}
+	_ = rc.SetReadDeadline(time.Time{})
+	s.unread = false
+	return body, nil
+}
+
+var errTooLarge = errors.New("too large")
+
+// readFailed denies a request whose body couldn't be read: too large, or not
+// in time.
+func readFailed(rec *recordState, err error, what string) {
+	if errors.Is(err, errTooLarge) {
+		rec.deny(http.StatusRequestEntityTooLarge, CodeRequestTooLarge, what)
+		return
+	}
+	rec.deny(http.StatusRequestTimeout, CodeBodyUnreadable, "the request body wasn't read in time, or couldn't be read")
+}
+
+// clip bounds a caller-written value (a path, a model name) for the audit,
+// as refused destinations are (bounded).
+func clip(s string) string { return bounded(s).(string) }
+
+// checkModel allows only modelCalls, with only their fields, and only for a
+// model in the caller's registry entry. Nothing is cleaned: a request that
+// doesn't match exactly is refused. A body is decoded once, and what's
+// forwarded is encoded from that decode. It returns the request to forward,
+// or ok=false after denying.
+func (g *Gateway) checkModel(r *http.Request, agent *registry.Agent, rec *recordState) (*http.Request, bool) {
+	rec.r.Method = clip(r.Method + " " + r.RequestURI) // as received, for the audit
+	refuse := func(status int, code, reason string) (*http.Request, bool) {
+		rec.deny(status, code, reason)
+		return nil, false
+	}
+	// The path as decoded is what's matched and what's forwarded; an encoded
+	// form, a query, or a path that only cleans to an allowed one, is refused.
+	if r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		return refuse(http.StatusForbidden, CodeModelRoute, "the model route takes plain paths without a query")
+	}
+	call, ok := modelCalls[r.Method+" "+strings.TrimPrefix(r.URL.Path, "/model")]
+	if !ok {
+		return refuse(http.StatusForbidden, CodeModelRoute, r.Method+" "+clip(r.URL.Path)+" isn't served on the model route")
+	}
+	if call.modelField == "" {
+		// Nothing is cleaned: a body on a call that has none is refused.
+		if r.ContentLength > 0 {
+			return refuse(http.StatusBadRequest, CodeModelRequest, "this call takes no body")
+		}
+		if r.ContentLength < 0 { // chunked: read one byte to see
+			b, err := rec.readBody(r, 0)
+			if err != nil || len(b) > 0 {
+				return refuse(http.StatusBadRequest, CodeModelRequest, "this call takes no body")
+			}
+		}
+		r.Body, r.ContentLength = http.NoBody, 0
+		return r, true
+	}
+	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		return refuse(http.StatusUnsupportedMediaType, CodeRequestEncoded, "compressed requests aren't inspected")
+	}
+	r.Header.Del("Content-Encoding")
+	max := g.cfg.ModelMaxBody
+	if r.ContentLength > int64(max) {
+		return refuse(http.StatusRequestEntityTooLarge, CodeRequestTooLarge,
+			fmt.Sprintf("model requests over %d bytes aren't inspected", max))
+	}
+	body, err := rec.readBody(r, max)
+	if err != nil {
+		readFailed(rec, err, fmt.Sprintf("model requests over %d bytes aren't inspected", max))
+		return nil, false
+	}
+	// Ollama decodes with encoding/json, which matches keys regardless of
+	// case: "Model" beside "model" would be two models to two parsers.
+	if err := strictjson.Check(body); err != nil {
+		return refuse(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var req map[string]any
+	if err := dec.Decode(&req); err != nil || req == nil {
+		return refuse(http.StatusBadRequest, CodeModelRequest, "not one JSON object")
+	}
+	for k := range req {
+		if !slices.Contains(call.fields, k) {
+			return refuse(http.StatusBadRequest, CodeModelRequest, fmt.Sprintf("field %q isn't allowed on this call", clip(k)))
+		}
+	}
+	if opts, has := req["options"]; has {
+		o, ok := opts.(map[string]any)
+		if !ok {
+			return refuse(http.StatusBadRequest, CodeModelRequest, "options isn't an object")
+		}
+		for k := range o {
+			if !slices.Contains(call.options, k) {
+				return refuse(http.StatusBadRequest, CodeModelRequest, fmt.Sprintf("option %q isn't allowed", clip(k)))
+			}
+		}
+	}
+	for _, k := range []string{"stream", "think"} {
+		if v, has := req[k]; has {
+			if _, ok := v.(bool); !ok {
+				return refuse(http.StatusBadRequest, CodeModelRequest, k+" isn't true or false")
+			}
+		}
+	}
+	model, _ := req[call.modelField].(string)
+	rec.r.Target = clip(model)
+	if model == "" || !agent.MayUseModel(model) {
+		return refuse(http.StatusForbidden, CodeModelNotListed, fmt.Sprintf("model %q isn't one this agent may use", clip(model)))
+	}
+	forward, err := encodeJSON(req)
+	if err != nil {
+		return refuse(http.StatusBadRequest, CodeModelRequest, "not one JSON object")
+	}
+	r.Body = io.NopCloser(bytes.NewReader(forward))
+	r.ContentLength = int64(len(forward))
+	r.TransferEncoding = nil
+	return r, true
+}
+
 // proxyTo returns a reverse proxy to upstream that strips prefix from the path.
 func proxyTo(upstream, prefix string, tr http.RoundTripper) (*httputil.ReverseProxy, error) {
 	u, err := url.Parse(upstream)
@@ -169,6 +491,9 @@ type recordState struct {
 	// with detail if given. If it fails, the call mustn't wait; the caller
 	// answers.
 	beforeHold func(detail string) error
+	// unread: the request has a body the gateway hasn't read whole. An
+	// answer given before it's read or forwarded closes the connection.
+	unread bool
 	// done is added to the completion record: what a forwarded request did.
 	done string
 	// engine is portcullis's decision on the response, for the completion.
@@ -189,9 +514,9 @@ func (s *recordState) denyAs(status int, code, reason, told string) {
 // readBody reads a request body the gateway must inspect and puts it back for
 // forwarding. Too large to inspect is a denial (I8).
 func readBody(r *http.Request, rec *recordState) ([]byte, bool) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxToolBody+1))
-	if err != nil || len(body) > maxToolBody {
-		rec.deny(http.StatusRequestEntityTooLarge, CodeRequestTooLarge, "request too large to inspect")
+	body, err := rec.readBody(r, maxToolBody)
+	if err != nil {
+		readFailed(rec, err, "request too large to inspect")
 		return nil, false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
@@ -199,13 +524,42 @@ func readBody(r *http.Request, rec *recordState) ([]byte, bool) {
 	return body, true
 }
 
-// recorder captures the status code for the audit record.
+// recorder captures the status code for the audit record. It also closes
+// the connection after any answer given while the request's body is unread
+// and the request wasn't forwarded: otherwise the server would wait to drain
+// the rest of a body the caller may trickle, or never send.
 type recorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	st          *recordState
+	wroteHeader bool
 }
 
-func (r *recorder) WriteHeader(code int) { r.status = code; r.ResponseWriter.WriteHeader(code) }
+func (r *recorder) WriteHeader(code int) {
+	if !r.wroteHeader {
+		r.wroteHeader = true
+		if r.st != nil && r.st.unread && !r.st.committed {
+			// The server would read what's left of the body before answering
+			// (net/http drains up to 256 KiB to reuse the connection): end
+			// the read now, so the answer goes at once, and close.
+			r.Header().Set("Connection", "close")
+			_ = http.NewResponseController(r.ResponseWriter).SetReadDeadline(time.Now())
+		}
+	}
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *recorder) Write(b []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the connection (read deadlines).
+func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (r *recorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
@@ -216,7 +570,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rec := audit.Record{ID: newRequestID(), Type: audit.Decision, Time: start.UTC(), Route: "unknown"}
 	rw := &recorder{ResponseWriter: w, status: http.StatusOK}
-	st := &recordState{r: &rec, w: rw}
+	st := &recordState{r: &rec, w: rw, unread: r.ContentLength != 0}
+	rw.st = st
 	// Write ahead (I9): the decision is recorded before anything is
 	// forwarded, and if it can't be, nothing is.
 	st.commit = func() bool {
@@ -302,8 +657,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch path := r.URL.Path; {
 	case path == "/model" || strings.HasPrefix(path, "/model/"):
 		rec.Route = "model"
-		if !agent.Model {
+		if len(agent.Models) == 0 {
 			deny(http.StatusForbidden, CodeModelNotAllowed, "agent may not call the model")
+			return
+		}
+		r.Header.Del(tasktoken.Header) // the model never sees task tokens
+		ok, why := g.modelCalls.take(r.Context(), agent.Name)
+		if !ok {
+			rw.Header().Set("Retry-After", "1")
+			deny(http.StatusTooManyRequests, CodeModelBusy, why)
+			return
+		}
+		defer g.modelCalls.give(agent.Name) // held until the model's reply ends
+		if r, ok = g.checkModel(r, agent, st); !ok {
 			return
 		}
 		for k, v := range g.cfg.ModelHeaders {

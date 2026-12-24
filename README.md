@@ -372,7 +372,7 @@ ok    the VM can reach the internet over HTTPS (needed for model APIs)
 ok    no other connection to the host was rejected while the checks ran
 ```
 
-**What it doesn't cover:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Anything that reaches Ollama can use its whole API, including pulling or deleting models. Docker is installed with `get.docker.com`, as in Lima's template, not pinned.
+**What it doesn't cover:** the VM user has passwordless `sudo`, so root in the VM can remove the host block; the VM boundary itself is what's left. Agents reach only chat, model details and the version, on the models their registry entries list; anything else in the VM that reaches Ollama can use its whole API, including pulling or deleting models. Docker is installed with `get.docker.com`, as in Lima's template, not pinned.
 
 ## License
 

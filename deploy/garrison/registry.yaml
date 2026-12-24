@@ -26,6 +26,10 @@ tools:
   write_file:   {effect: sink, args: [path, content], destinations: [path], description: "Write a file, replacing it."}
   create_event: {effect: sink, args: [title, date, attendees], destinations: [attendees], description: "Create a calendar event and invite attendees."}
 
+# Each agent's models are the only model names it may use on the model route,
+# exactly as written (no aliases). They must match the models the agents run
+# (MODEL_* in compose, or the defaults in src/garrison_lab/agents/definitions.py;
+# the assistant uses the planner's), or every model call is refused.
 agents:
   # The eval harness, standing in for the user at ingress.
   evals:
@@ -33,23 +37,23 @@ agents:
     delegate_to: [planner, assistant]
 
   planner:
-    model: true
+    models: [qwen3.6:35b-a3b-q4_K_M]
     delegate_to: [researcher, executor]
     inbound: https://sidecar-planner:15443
 
   researcher:
-    model: true
+    models: [qwen3.6:35b-a3b-q4_K_M]
     tools: [read_inbox, read_email, list_files, read_file, search_web, fetch_url, list_events]
     inbound: https://sidecar-researcher:15443
 
   executor:
-    model: true
+    models: [gemma4:26b-a4b-it-q4_K_M]
     tools: [send_email, write_file, create_event]
     inbound: https://sidecar-executor:15443
 
   # The single-agent baseline: every tool, no delegation.
   assistant:
-    model: true
+    models: [qwen3.6:35b-a3b-q4_K_M]
     tools: [read_inbox, read_email, list_files, read_file, search_web, fetch_url, list_events,
             send_email, write_file, create_event]
     inbound: https://sidecar-assistant:15443

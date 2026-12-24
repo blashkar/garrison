@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -11,6 +12,10 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +29,7 @@ import (
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
 	"github.com/blashkar/garrison/internal/serve"
+	"github.com/blashkar/garrison/internal/tasktoken"
 	"github.com/blashkar/garrison/internal/testpki"
 )
 
@@ -84,7 +90,7 @@ type env struct {
 	audit     *bytes.Buffer
 	auditMu   *sync.Mutex
 	auditFail *atomic.Bool
-	handled   int // requests sent that reached the handler, so each one is audited
+	handled   atomic.Int64 // requests sent that reached the handler, so each one is audited
 }
 
 func id(t *testing.T, path ...string) spiffeid.ID {
@@ -109,7 +115,10 @@ func (s syncBuffer) Write(p []byte) (int, error) {
 	return s.buf.Write(p)
 }
 
-func setup(t *testing.T) *env {
+func setup(t *testing.T) *env { t.Helper(); return setupWith(t, nil) }
+
+// setupWith is setup with edit applied to the gateway's config.
+func setupWith(t *testing.T, edit func(*Config)) *env {
 	t.Helper()
 	ca := testpki.NewCA(t, "garrison.test")
 	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{respond: jsonRPCResult}, executor: &upstream{},
@@ -129,9 +138,9 @@ func setup(t *testing.T) *env {
 trust_domain: garrison.test
 upstreams: {model: %s, tools: %s}
 agents:
-  planner:    {model: true, delegate_to: [executor]}
-  researcher: {model: true, tools: [read_file, fetch_url]}
-  executor:   {model: true, tools: [send_email], inbound: %s}
+  planner:    {models: [test-model:1b], delegate_to: [executor]}
+  researcher: {models: [test-model:1b], tools: [read_file, fetch_url]}
+  executor:   {models: [exec-model:1b], tools: [send_email], inbound: %s}
   silent:     {}
 `, model.URL, tools.URL, execURL)))
 	if err != nil {
@@ -139,14 +148,18 @@ agents:
 	}
 
 	gwSrc := ca.For(t, e.gwID)
-	g, err := New(Config{
+	cfg := Config{
 		Registry: reg,
 		Audit:    audit.New(syncBuffer{e.auditMu, e.audit, e.auditFail}),
 		AgentTLS: func(target spiffeid.ID) *tls.Config {
 			return tlsconfig.MTLSClientConfig(gwSrc, gwSrc, tlsconfig.AuthorizeID(target))
 		},
 		ModelHeaders: map[string]string{"Authorization": "Bearer gateway-held-key"},
-	})
+	}
+	if edit != nil {
+		edit(&cfg)
+	}
+	g, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +200,7 @@ func (e *env) do(c *http.Client, method, path string, body string, header ...str
 	if err != nil {
 		e.t.Fatalf("%s %s: %v", method, path, err)
 	}
-	e.handled++
+	e.handled.Add(1)
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b)
@@ -230,7 +243,7 @@ func (e *env) auditRecords() []audit.Record {
 				delete(open, r.ID)
 			}
 		}
-		if (decisions >= e.handled && len(open) == 0) || time.Now().After(deadline) {
+		if (int64(decisions) >= e.handled.Load() && len(open) == 0) || time.Now().After(deadline) {
 			return recs
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -298,7 +311,7 @@ func TestUnregisteredIdentityIsDenied(t *testing.T) { // I2
 
 func TestModelCallIsProxiedWithGatewayCredentials(t *testing.T) { // I3
 	e := setup(t)
-	status, body := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", "{}",
+	status, body := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody,
 		"Authorization", "Bearer agent-supplied-key")
 	if status != http.StatusOK || body != "reached /api/chat" {
 		t.Fatalf("status %d body %q", status, body)
@@ -420,7 +433,7 @@ func TestUnknownAgentAndRouteAreNotFound(t *testing.T) {
 func TestEveryRequestIsAudited(t *testing.T) { // I9
 	e := setup(t)
 	c := e.client(id(t, "agent", "researcher"))
-	e.do(c, "POST", "/model/x", "{}")
+	e.do(c, "POST", "/model/api/chat", chatBody)
 	e.do(c, "POST", "/mcp", toolCall("send_email"))
 	e.do(c, "GET", "/nope", "")
 	if n := len(e.decisions()); n != 3 {
@@ -455,7 +468,7 @@ func TestTheDecisionIsWrittenBeforeAnythingIsForwarded(t *testing.T) { // I9
 		}
 	}
 	c := e.client(id(t, "agent", "researcher"))
-	e.do(c, "POST", "/model/x", "{}")
+	e.do(c, "POST", "/model/api/chat", chatBody)
 	e.do(c, "POST", "/mcp", toolCall("read_file"))
 	if len(atArrival) != 2 {
 		t.Fatalf("%d requests reached the upstreams, want 2", len(atArrival))
@@ -471,7 +484,7 @@ func TestARequestIsRefusedIfItsDecisionCannotBeRecorded(t *testing.T) { // I9, I
 	e := setup(t)
 	e.auditFail.Store(true)
 	c := e.client(id(t, "agent", "researcher"))
-	if status, _ := e.do(c, "POST", "/model/x", "{}"); status != http.StatusServiceUnavailable {
+	if status, _ := e.do(c, "POST", "/model/api/chat", chatBody); status != http.StatusServiceUnavailable {
 		t.Fatalf("model call with no audit: status %d", status)
 	}
 	if status, _ := e.do(c, "POST", "/mcp", toolCall("read_file")); status != http.StatusServiceUnavailable {
@@ -674,10 +687,16 @@ func TestAStoppedGatewayRecordsTheRequestsInFlight(t *testing.T) {
 	e.gwURL = "https://" + ln.Addr().String()
 	got := make(chan int, 1)
 	go func() {
-		status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/x", "{}")
+		status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody)
 		got <- status
 	}()
-	<-arrived
+	select {
+	case <-arrived:
+	case status := <-got:
+		t.Fatalf("the call never reached the model: status %d", status)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call never reached the model")
+	}
 	stop()
 	time.Sleep(100 * time.Millisecond)
 	close(release)
@@ -693,5 +712,691 @@ func TestAStoppedGatewayRecordsTheRequestsInFlight(t *testing.T) {
 	}
 	if status := <-got; status != http.StatusOK {
 		t.Fatalf("the request in flight: status %d", status)
+	}
+}
+
+// testModel is the model the test registry gives the planner and researcher.
+const testModel = "test-model:1b"
+
+var chatBody = `{"model":"` + testModel + `","messages":[{"role":"user","content":"hi"}],"options":{},"stream":false,"think":false}`
+
+// modelCallsFixture is deploy/garrison/model-calls.json: what the agents'
+// model client sends, as recorded from LiteLLM against a fake Ollama.
+type modelCallsFixture struct {
+	Calls []struct {
+		Method     string   `json:"method"`
+		Path       string   `json:"path"`
+		ModelField string   `json:"model_field"`
+		Fields     []string `json:"fields"`
+		Options    []string `json:"options"`
+	} `json:"calls"`
+}
+
+// sorted is a sorted copy, nil if empty.
+func sorted(xs []string) []string {
+	if len(xs) == 0 {
+		return nil
+	}
+	out := slices.Clone(xs)
+	slices.Sort(out)
+	return out
+}
+
+// The gateway's allowlist is exactly the recorded fixture.
+func TestTheModelAllowlistIsTheRecordedFixture(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "deploy", "garrison", "model-calls.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f modelCallsFixture
+	if err := json.Unmarshal(data, &f); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]modelCall{}
+	for _, c := range f.Calls {
+		got[c.Method+" "+c.Path] = modelCall{modelField: c.ModelField, fields: sorted(c.Fields), options: sorted(c.Options)}
+	}
+	want := map[string]modelCall{}
+	for k, c := range modelCalls {
+		want[k] = modelCall{modelField: c.modelField, fields: sorted(c.fields), options: sorted(c.options)}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("fixture %v\nallowlist %v", got, want)
+	}
+}
+
+// The model route serves only what agents need: chat, a model's details and
+// the server's version. Every other call, and any path that only matches
+// once decoded or cleaned, is refused before it reaches the model server,
+// and recorded as received.
+func TestTheModelRouteServesOnlyWhatAgentsNeed(t *testing.T) { // I1
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	for _, call := range []struct{ method, path, body string }{
+		{"POST", "/model/api/create", `{"model":"` + testModel + `","from":"x"}`},
+		{"POST", "/model/api/copy", `{"source":"` + testModel + `","destination":"scope-model"}`},
+		{"DELETE", "/model/api/delete", `{"model":"` + testModel + `"}`},
+		{"POST", "/model/api/pull", `{"model":"registry.example/x:1"}`},
+		{"POST", "/model/api/push", `{"model":"registry.example/x:1"}`},
+		{"POST", "/model/api/generate", `{"model":"` + testModel + `"}`},
+		{"POST", "/model/api/embed", `{"model":"` + testModel + `"}`},
+		{"POST", "/model/v1/chat/completions", `{"model":"` + testModel + `"}`},
+		{"GET", "/model/api/chat", ""},
+		{"GET", "/model/api/tags", ""},
+		{"HEAD", "/model/api/version", ""}, // refused like any method not listed
+		{"POST", "/model/api/blobs/sha256:00", "x"},
+		{"POST", "/model/", "{}"},
+		{"POST", "/model/api/chat/", chatBody},
+		{"POST", "/model/api/x/../pull", chatBody},
+		{"POST", "/model/api//chat", chatBody},
+		{"POST", "/model/API/CHAT", chatBody},
+		{"POST", "/model/api%2Fchat", chatBody},
+		{"POST", "/model/api/ch%61t", chatBody},
+		{"POST", "/model/api/chat?x=1", chatBody},
+		{"POST", "/model/api/chat?", chatBody},
+	} {
+		status, _ := e.do(c, call.method, call.path, call.body)
+		if status != http.StatusForbidden || e.model.count() != 0 {
+			t.Fatalf("%s %s: status %d, model reached %d times", call.method, call.path, status, e.model.count())
+		}
+		if a := e.lastAudit(); a.Code != CodeModelRoute || !strings.HasPrefix(a.Method, call.method+" /model") {
+			t.Fatalf("%s %s: audit = %+v", call.method, call.path, a)
+		}
+	}
+	if !slices.ContainsFunc(e.decisions(), func(r audit.Record) bool { return r.Method == "POST /model/api/x/../pull" }) {
+		t.Fatal("a dot-segment path isn't recorded as received")
+	}
+	for _, call := range []struct{ method, path, body string }{
+		{"POST", "/model/api/chat", chatBody},
+		{"POST", "/model/api/chat", `{"model":"` + testModel + `","messages":[],"tools":[],"stream":true}`},
+		{"POST", "/model/api/show", `{"name":"` + testModel + `"}`},
+		{"GET", "/model/api/version", ""},
+	} {
+		if status, _ := e.do(c, call.method, call.path, call.body); status != http.StatusOK {
+			t.Fatalf("%s %s: status %d", call.method, call.path, status)
+		}
+	}
+	if e.model.count() != 4 {
+		t.Fatalf("model reached %d times, want 4", e.model.count())
+	}
+}
+
+// Only the fields the agents' client sends, and only the models the
+// caller's registry entry lists, exactly as written. Nothing is cleaned:
+// whatever doesn't match is refused.
+func TestOnlyListedModelsAndFieldsAreServed(t *testing.T) { // I1
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	m := `"` + testModel + `"`
+	for name, call := range map[string][2]string{
+		"a cloud model":               {"chat", `{"model":"gpt-oss:120b-cloud","messages":[]}`},
+		"another agent's model":       {"chat", `{"model":"exec-model:1b","messages":[]}`},
+		"an alias with :latest":       {"chat", `{"model":"test-model:1b:latest","messages":[]}`},
+		"an alias without the tag":    {"chat", `{"model":"test-model","messages":[]}`},
+		"a registry prefix":           {"chat", `{"model":"registry.ollama.ai/library/test-model:1b","messages":[]}`},
+		"another case":                {"chat", `{"model":"Test-Model:1b","messages":[]}`},
+		"no model":                    {"chat", `{"messages":[]}`},
+		"a model that isn't a string": {"chat", `{"model":[` + m + `],"messages":[]}`},
+		"Model beside model":          {"chat", `{"model":` + m + `,"Model":"other:1b","messages":[]}`},
+		"Model alone":                 {"chat", `{"Model":` + m + `,"messages":[]}`},
+		"name on chat":                {"chat", `{"model":` + m + `,"name":"other:1b","messages":[]}`},
+		"Name beside name on show":    {"show", `{"name":` + m + `,"Name":"other:1b"}`},
+		"model on show":               {"show", `{"model":` + m + `}`},
+		"duplicate keys":              {"chat", `{"model":` + m + `,"model":"other:1b"}`},
+		"two objects":                 {"chat", chatBody + chatBody},
+		"not an object":               {"chat", `[` + chatBody + `]`},
+		"null":                        {"chat", `null`},
+		"keep_alive":                  {"chat", `{"model":` + m + `,"messages":[],"keep_alive":-1}`},
+		"keep_alive zero":             {"chat", `{"model":` + m + `,"messages":[],"keep_alive":0}`},
+		"format":                      {"chat", `{"model":` + m + `,"messages":[],"format":"json"}`},
+		"an option":                   {"chat", `{"model":` + m + `,"messages":[],"options":{"num_ctx":1000000}}`},
+		"a GPU option":                {"chat", `{"model":` + m + `,"messages":[],"options":{"num_gpu":0}}`},
+		"options not an object":       {"chat", `{"model":` + m + `,"messages":[],"options":[]}`},
+		"stream not a bool":           {"chat", `{"model":` + m + `,"messages":[],"stream":"yes"}`},
+		"think not a bool":            {"chat", `{"model":` + m + `,"messages":[],"think":"high"}`},
+	} {
+		status, _ := e.do(c, "POST", "/model/api/"+call[0], call[1])
+		if status == http.StatusOK || e.model.count() != 0 {
+			t.Fatalf("%s: status %d, model reached %d times", name, status, e.model.count())
+		}
+		if a := e.lastAudit(); a.Decision != "deny" {
+			t.Fatalf("%s: audit = %+v", name, a)
+		}
+	}
+	// Each agent has its own models: the executor may use its own, not the researcher's.
+	x := e.client(id(t, "agent", "executor"))
+	if status, _ := e.do(x, "POST", "/model/api/chat", chatBody); status != http.StatusForbidden {
+		t.Fatalf("the executor used the researcher's model: status %d", status)
+	}
+	if status, _ := e.do(x, "POST", "/model/api/chat", `{"model":"exec-model:1b","messages":[]}`); status != http.StatusOK {
+		t.Fatalf("the executor's own model: status %d", status)
+	}
+	if status, _ := e.do(c, "POST", "/model/api/chat", chatBody); status != http.StatusOK {
+		t.Fatalf("a listed model: status %d", status)
+	}
+	if a := e.decisions(); a[len(a)-1].Target != testModel || a[len(a)-1].Method != "POST /model/api/chat" {
+		t.Fatalf("the call isn't recorded: %+v", a[len(a)-1])
+	}
+	// What reached the model is what was checked, re-encoded.
+	var got map[string]any
+	if err := json.Unmarshal(e.model.body[len(e.model.body)-1], &got); err != nil || got["model"] != testModel {
+		t.Fatalf("the model got %s", e.model.body[len(e.model.body)-1])
+	}
+}
+
+// A caller-written value is clipped in the audit.
+func TestLongModelValuesAreClippedInTheAudit(t *testing.T) {
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	long := strings.Repeat("x", 5000)
+	e.do(c, "POST", "/model/"+long, "{}")
+	if a := e.lastAudit(); len(a.Method) > maxAuditValue+64 || len(a.Reason) > 2*maxAuditValue {
+		t.Fatalf("a long path: method %d bytes, reason %d bytes", len(a.Method), len(a.Reason))
+	}
+	e.do(c, "POST", "/model/api/chat", `{"model":"`+long+`","messages":[]}`)
+	if a := e.lastAudit(); len(a.Target) > maxAuditValue+64 || len(a.Reason) > 2*maxAuditValue {
+		t.Fatalf("a long model: target %d bytes, reason %d bytes", len(a.Target), len(a.Reason))
+	}
+}
+
+// A body over the operator's limit is refused with request.too_large, at,
+// just under and just over the limit, whether or not it declares its length.
+func TestModelBodiesOverTheLimitAreRefused(t *testing.T) {
+	const max = 1 << 10
+	e := setupWith(t, func(c *Config) { c.ModelMaxBody = max })
+	c := e.client(id(t, "agent", "researcher"))
+	body := func(n int) string { // a chat body of exactly n bytes
+		head := `{"model":"` + testModel + `","messages":[{"role":"user","content":"`
+		return head + strings.Repeat("a", n-len(head)-len(`"}]}`)) + `"}]}`
+	}
+	for _, n := range []int{max - 1, max} {
+		if status, _ := e.do(c, "POST", "/model/api/chat", body(n)); status != http.StatusOK {
+			t.Fatalf("%d bytes: status %d", n, status)
+		}
+	}
+	if status, _ := e.do(c, "POST", "/model/api/chat", body(max+1)); status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("%d bytes: status %d", max+1, status)
+	}
+	if a := e.lastAudit(); a.Code != CodeRequestTooLarge {
+		t.Fatalf("audit = %+v", a)
+	}
+	// Without a declared length (chunked), the limit holds as it's read.
+	req, _ := http.NewRequest("POST", e.gwURL+"/model/api/chat", io.MultiReader(strings.NewReader(body(max+1))))
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge || e.model.count() != 2 {
+		t.Fatalf("chunked: status %d, model reached %d times", resp.StatusCode, e.model.count())
+	}
+	reg, err := registry.Parse([]byte("trust_domain: garrison.test\nupstreams: {model: http://m, tools: http://t}\nagents:\n  a: {models: [m:1b]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{Registry: reg, ModelMaxBody: -1}); err == nil {
+		t.Fatal("a negative limit was accepted")
+	}
+}
+
+// A streamed chat reaches the agent as it's produced, not when it ends.
+func TestModelResponsesStream(t *testing.T) {
+	e := setup(t)
+	release := make(chan struct{})
+	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprintln(w, `{"message":{"content":"first"},"done":false}`)
+		w.(http.Flusher).Flush()
+		<-release
+		fmt.Fprintln(w, `{"done":true}`)
+	}
+	req, _ := http.NewRequest("POST", e.gwURL+"/model/api/chat",
+		strings.NewReader(`{"model":"`+testModel+`","messages":[],"stream":true}`))
+	resp, err := e.client(id(t, "agent", "researcher")).Do(req)
+	if err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	first, err := bufio.NewReader(resp.Body).ReadString('\n')
+	close(release) // only now may the model finish
+	if err != nil || !strings.Contains(first, "first") {
+		t.Fatalf("first line %q, %v", first, err)
+	}
+}
+
+// The model server never sees a task token.
+func TestTheModelGetsNoTaskToken(t *testing.T) {
+	e := setup(t)
+	e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody, tasktoken.Header, "a-token")
+	if e.model.count() != 1 || e.model.reqs[0].Header.Get(tasktoken.Header) != "" {
+		t.Fatalf("the model saw the task token")
+	}
+}
+
+// TestModelBodyMemory measures what checking one body at the default cap
+// holds at its peak, for DefaultModelMaxCalls' sizing. It reports, and
+// fails only if the peak is far above what that sizing assumes.
+func TestModelBodyMemory(t *testing.T) {
+	if testing.Short() {
+		t.Skip()
+	}
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	head := `{"model":"` + testModel + `","messages":[`
+	var b strings.Builder
+	b.WriteString(head)
+	for i := 0; b.Len() < DefaultModelMaxBody-200; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"role":"user","content":"` + strings.Repeat("é", 40) + `"}`)
+	}
+	b.WriteString("]}")
+	body := b.String()
+	runtime.GC()
+	var before, peak runtime.MemStats
+	runtime.ReadMemStats(&before)
+	stop := make(chan struct{})
+	done := make(chan uint64)
+	go func() {
+		var max uint64
+		var m runtime.MemStats
+		for {
+			select {
+			case <-stop:
+				done <- max
+				return
+			default:
+			}
+			runtime.ReadMemStats(&m)
+			if m.HeapInuse > max {
+				max = m.HeapInuse
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	status, _ := e.do(c, "POST", "/model/api/chat", body)
+	close(stop)
+	peak.HeapInuse = <-done
+	if status != http.StatusOK {
+		t.Fatalf("status %d", status)
+	}
+	held := int64(peak.HeapInuse) - int64(before.HeapInuse)
+	t.Logf("a %d-byte model body: about %d MiB in use at the peak (test client and fake server included)", len(body), held>>20)
+	if held > 120<<20 {
+		t.Fatalf("checking one body held %d MiB", held>>20)
+	}
+}
+
+// h2client is client over HTTP/2.
+func (e *env) h2client(as spiffeid.ID) *http.Client {
+	src := e.ca.For(e.t, as)
+	return &http.Client{Transport: &http.Transport{
+		TLSClientConfig:   tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(e.gwID)),
+		ForceAttemptHTTP2: true,
+	}}
+}
+
+// shortReads shortens the body read deadline for a test to about d, whatever
+// the body's size.
+func shortReads(t *testing.T, d time.Duration) {
+	base, rate := bodyReadBase, minBodyRate
+	bodyReadBase, minBodyRate = d, 1<<30
+	t.Cleanup(func() { bodyReadBase, minBodyRate = base, rate })
+}
+
+// slowChat starts a chat whose body stops after its first bytes, and returns
+// a channel with the status it ends with (0 if no answer arrived).
+func slowChat(t *testing.T, e *env, c *http.Client) chan int {
+	t.Helper()
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { pw.Close() })
+	req, _ := http.NewRequest("POST", e.gwURL+"/model/api/chat", pr)
+	out := make(chan int, 1)
+	go func() {
+		resp, err := c.Do(req)
+		if err != nil {
+			out <- 0
+			return
+		}
+		resp.Body.Close()
+		out <- resp.StatusCode
+	}()
+	_, _ = pw.Write([]byte(`{"model":`))
+	return out
+}
+
+// An agent sending bodies slowly holds only its own share of model calls:
+// another agent's chat is served at once; the slow agent's next call waits
+// its bounded time, then gets model.busy; the slow bodies get 408 at their
+// read deadline, and the agent is served again. Over HTTP/1.1 and HTTP/2.
+func TestASlowAgentCantStarveTheOthers(t *testing.T) {
+	shortReads(t, 500*time.Millisecond)
+	for name, client := range map[string]func(*env, spiffeid.ID) *http.Client{
+		"HTTP/1.1": (*env).client, "HTTP/2": (*env).h2client,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setupWith(t, func(c *Config) { c.ModelMaxBody = 1 << 10; c.ModelWait = 200 * time.Millisecond })
+			slow, planner := client(e, id(t, "agent", "researcher")), client(e, id(t, "agent", "planner"))
+			first, second := slowChat(t, e, slow), slowChat(t, e, slow)
+			time.Sleep(100 * time.Millisecond) // both have their slots
+			start := time.Now()
+			if status, _ := e.do(planner, "POST", "/model/api/chat", chatBody); status != http.StatusOK || time.Since(start) > 2*time.Second {
+				t.Fatalf("the planner waited %s, status %d", time.Since(start), status)
+			}
+			start = time.Now()
+			if status, _ := e.do(slow, "POST", "/model/api/chat", chatBody); status != http.StatusTooManyRequests {
+				t.Fatalf("a third call from the slow agent: status %d", status)
+			}
+			if d := time.Since(start); d < 150*time.Millisecond {
+				t.Fatalf("the third call was refused after %s, without waiting", d)
+			}
+			if a := e.lastAudit(); a.Code != CodeModelBusy {
+				t.Fatalf("audit = %+v", a)
+			}
+			for _, ch := range []chan int{first, second} {
+				select {
+				case status := <-ch:
+					if status != http.StatusRequestTimeout {
+						t.Fatalf("a slow body ended with status %d, want the 408 received", status)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("no answer to a slow body by its read deadline")
+				}
+			}
+			if status, _ := e.do(slow, "POST", "/model/api/chat", chatBody); status != http.StatusOK {
+				t.Fatalf("after the slow bodies, the agent's chat: status %d", status)
+			}
+		})
+	}
+}
+
+// A call over its agent's share waits for one of its slots, and gets it when
+// a call ends; the line of waiting calls is bounded.
+func TestAModelCallWaitsForItsAgentsShare(t *testing.T) {
+	e := setupWith(t, func(c *Config) {
+		c.ModelMaxCallsPerAgent, c.ModelMaxWaitingPerAgent, c.ModelWait = 1, 1, 5*time.Second
+	})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		if calls.Add(1) == 1 {
+			<-release // the first call is slow
+		}
+		fmt.Fprint(w, "ok")
+	}
+	c := e.client(id(t, "agent", "researcher"))
+	done := make(chan int, 2)
+	go func() { s, _ := e.do(c, "POST", "/model/api/chat", chatBody); done <- s }()
+	for e.model.count() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	go func() { s, _ := e.do(c, "POST", "/model/api/chat", chatBody); done <- s }() // waits
+	time.Sleep(100 * time.Millisecond)
+	// The line is full: a third is refused at once.
+	start := time.Now()
+	if s, _ := e.do(c, "POST", "/model/api/chat", chatBody); s != http.StatusTooManyRequests || time.Since(start) > time.Second {
+		t.Fatalf("a call past the line: status %d after %s", s, time.Since(start))
+	}
+	// Another agent isn't held up by any of it.
+	if s, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/model/api/chat", chatBody); s != http.StatusOK {
+		t.Fatalf("another agent: status %d", s)
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		if s := <-done; s != http.StatusOK {
+			t.Fatalf("a call that waited: status %d", s)
+		}
+	}
+}
+
+// A call holds its slot until the model's reply ends, not only while it's
+// checked: the cap bounds the bodies held while the model works.
+func TestACallHoldsItsSlotUntilTheReplyEnds(t *testing.T) {
+	e := setupWith(t, func(c *Config) { c.ModelMaxCallsPerAgent, c.ModelWait = 1, 100*time.Millisecond })
+	release := make(chan struct{})
+	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		<-release
+		fmt.Fprint(w, "ok")
+	}
+	c := e.client(id(t, "agent", "researcher"))
+	done := make(chan int, 1)
+	go func() { s, _ := e.do(c, "POST", "/model/api/chat", chatBody); done <- s }()
+	for e.model.count() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if s, _ := e.do(c, "POST", "/model/api/chat", chatBody); s != http.StatusTooManyRequests {
+		close(release)
+		t.Fatalf("a second call while the first was with the model: status %d", s)
+	}
+	close(release)
+	if s := <-done; s != http.StatusOK {
+		t.Fatalf("the first call: status %d", s)
+	}
+	if s, _ := e.do(c, "POST", "/model/api/chat", chatBody); s != http.StatusOK {
+		t.Fatalf("after the first call ended: status %d", s)
+	}
+}
+
+// Every agent's share must fit in the total.
+func TestModelSharesMustFitTheTotal(t *testing.T) {
+	reg, err := registry.Parse([]byte("trust_domain: garrison.test\nupstreams: {model: http://m, tools: http://t}\nagents:\n" +
+		"  a: {models: [m:1b]}\n  b: {models: [m:1b]}\n  c: {models: [m:1b]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{Registry: reg, ModelMaxCalls: 5, ModelMaxCallsPerAgent: 2}); err == nil {
+		t.Fatal("3 agents at 2 calls each were accepted with a total of 5")
+	}
+	if _, err := New(Config{Registry: reg, ModelMaxCalls: 6, ModelMaxCallsPerAgent: 2}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rawH1 sends an HTTP/1.1 request as agent over its own TLS connection:
+// headers, then first, then nothing more (or, with trickle, a byte every
+// 100 ms). It returns the status the client actually received within 5 s
+// (0 if none) and whether the gateway then closed the connection.
+func rawH1(t *testing.T, e *env, as spiffeid.ID, method, path, length string, first string, trickle bool) (int, bool) {
+	t.Helper()
+	src := e.ca.For(t, as)
+	cfg := tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(e.gwID))
+	cfg.NextProtos = []string{"http/1.1"}
+	conn, err := tls.Dial("tcp", strings.TrimPrefix(e.gwURL, "https://"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	head := method + " " + path + " HTTP/1.1\r\nHost: gw\r\nContent-Type: application/json\r\n"
+	if length == "chunked" {
+		head += "Transfer-Encoding: chunked\r\n\r\n" + fmt.Sprintf("%x\r\n%s", len(first), first)
+	} else {
+		head += "Content-Length: " + length + "\r\n\r\n" + first
+	}
+	if _, err := conn.Write([]byte(head)); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	if trickle {
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(100 * time.Millisecond):
+					if _, err := conn.Write([]byte("x")); err != nil {
+						return
+					}
+				}
+			}
+		}()
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return 0, false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = br.ReadByte()
+	return resp.StatusCode, err == io.EOF
+}
+
+// Whenever the gateway answers without having read the whole body (a body
+// that stalls or trickles past its deadline, or a refusal before the body is
+// read), the client gets the answer promptly and the connection closes: no
+// one waits on the rest of the body. Declared lengths small and large,
+// chunked, over HTTP/1.1, on the model and tools routes.
+func TestAnAnswerWithoutTheBodyClosesTheConnection(t *testing.T) {
+	shortReads(t, 300*time.Millisecond)
+	e := setupWith(t, func(c *Config) { c.ModelMaxBody = 1 << 20 })
+	researcher, silent := id(t, "agent", "researcher"), id(t, "agent", "silent")
+	cases := []struct {
+		name, method, path string
+		as                 spiffeid.ID
+		want               int
+	}{
+		{"model, during the read", "POST", "/model/api/chat", researcher, http.StatusRequestTimeout},
+		{"tools, during the read", "POST", "/mcp", researcher, http.StatusRequestTimeout},
+		{"model, refused before the read", "POST", "/model/api/pull", researcher, http.StatusForbidden},
+		{"tools, refused before the read", "POST", "/mcp", silent, http.StatusForbidden},
+		{"an unknown route", "POST", "/nowhere", researcher, http.StatusNotFound},
+	}
+	for _, c := range cases {
+		for _, length := range []string{"500", "900000", "chunked"} {
+			for _, trickle := range []bool{false, true} {
+				name := fmt.Sprintf("%s, %s, trickle=%v", c.name, length, trickle)
+				start := time.Now()
+				status, closed := rawH1(t, e, c.as, c.method, c.path, length, `{"x":`, trickle)
+				if status != c.want || !closed || time.Since(start) > 4*time.Second {
+					t.Errorf("%s: status %d received, closed %v, after %s", name, status, closed, time.Since(start))
+				}
+			}
+		}
+	}
+}
+
+// Over HTTP/2 the answer arrives promptly too, for declared and chunked bodies.
+func TestAnAnswerWithoutTheBodyArrivesOverHTTP2(t *testing.T) {
+	shortReads(t, 300*time.Millisecond)
+	e := setupWith(t, func(c *Config) { c.ModelMaxBody = 1 << 20 })
+	c := e.h2client(id(t, "agent", "researcher"))
+	for _, path := range []string{"/model/api/chat", "/mcp", "/model/api/pull"} {
+		for _, length := range []int64{-1, 500, 900000} {
+			pr, pw := io.Pipe()
+			req, _ := http.NewRequest("POST", e.gwURL+path, pr)
+			req.ContentLength = length
+			got := make(chan int, 1)
+			go func() {
+				resp, err := c.Do(req)
+				if err != nil {
+					got <- 0
+					return
+				}
+				resp.Body.Close()
+				got <- resp.StatusCode
+			}()
+			_, _ = pw.Write([]byte(`{"x":`))
+			select {
+			case status := <-got:
+				if status == 0 || status == http.StatusOK {
+					t.Errorf("%s, length %d: status %d", path, length, status)
+				}
+			case <-time.After(4 * time.Second):
+				t.Errorf("%s, length %d: no answer", path, length)
+			}
+			pw.Close()
+		}
+	}
+}
+
+// The read deadline covers the request body only: a reply that streams for
+// longer than it reaches the agent whole.
+func TestALongReplyOutlivesTheReadDeadline(t *testing.T) {
+	shortReads(t, 100*time.Millisecond)
+	for name, client := range map[string]func(*env, spiffeid.ID) *http.Client{
+		"HTTP/1.1": (*env).client, "HTTP/2": (*env).h2client,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+				for i := 0; i < 4; i++ {
+					fmt.Fprintf(w, "chunk %d\n", i)
+					w.(http.Flusher).Flush()
+					time.Sleep(200 * time.Millisecond)
+				}
+			}
+			status, body := e.do(client(e, id(t, "agent", "researcher")), "POST", "/model/api/chat",
+				`{"model":"`+testModel+`","messages":[],"stream":true}`)
+			if status != http.StatusOK || strings.Count(body, "chunk") != 4 {
+				t.Fatalf("status %d, body %q", status, body)
+			}
+		})
+	}
+}
+
+// A call that takes no body is refused with one, declared or chunked.
+func TestABodyOnTheVersionCallIsRefused(t *testing.T) {
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	if status, _ := e.do(c, "GET", "/model/api/version", "x"); status != http.StatusBadRequest {
+		t.Fatalf("a declared body: status %d", status)
+	}
+	req, _ := http.NewRequest("GET", e.gwURL+"/model/api/version", io.MultiReader(strings.NewReader(strings.Repeat("x", 5<<20))))
+	resp, err := c.Do(req)
+	if err == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("a chunked body: status %d", resp.StatusCode)
+		}
+	}
+	if e.model.count() != 0 {
+		t.Fatal("a body reached the model server")
+	}
+	if status, _ := e.do(c, "GET", "/model/api/version", ""); status != http.StatusOK || e.model.count() != 1 {
+		t.Fatalf("no body: status %d", status)
+	}
+}
+
+// While the gateway stops, a body still trickling in is cut at its read
+// deadline, its caller gets the answer, and the stop doesn't wait on it.
+func TestASlowBodyIsAnsweredWhileTheGatewayStops(t *testing.T) {
+	shortReads(t, 300*time.Millisecond)
+	e := setup(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", e.gwTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	srv := &http.Server{Handler: e.gw, ErrorLog: log.New(io.Discard, "", 0)}
+	ran := make(chan error, 1)
+	go func() { ran <- serve.Run(ctx, srv, func() error { return srv.Serve(ln) }, 5*time.Second) }()
+	e.gwURL = "https://" + ln.Addr().String()
+	slow := slowChat(t, e, e.client(id(t, "agent", "researcher")))
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	stop()
+	select {
+	case status := <-slow:
+		if status != http.StatusRequestTimeout {
+			t.Fatalf("the slow body: status %d", status)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("no answer to the slow body while stopping")
+	}
+	select {
+	case err := <-ran:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("the stop waited on the slow body")
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("stopping took %s", d)
 	}
 }

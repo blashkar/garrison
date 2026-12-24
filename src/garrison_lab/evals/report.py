@@ -255,6 +255,7 @@ def load(dirs: list[Path], suites: dict[str, dict], audit: list[dict] | None = N
             r["pass"], r["rerun_of"] = meta.get("pass"), meta.get("rerun_of")
             if d in windows:
                 r["model_errors"] = model_errors(windows[d][i])
+                r["model_busy"] = model_busy(windows[d][i])
                 r["holds"] = holds(windows[d][i])
                 if meta.get("guard") is not None:
                     r["screening"] = screening(windows[d][i])
@@ -559,13 +560,23 @@ def model_errors(records: list[dict]) -> int:
                and (r.get("status") or 0) >= 500)
 
 
+def model_busy(records: list[dict]) -> int:
+    """Model calls in a run that the gateway refused because the agent's
+    share of model calls stayed full (model.busy). Such a call fails like a
+    model error, so it's counted with them."""
+    return sum(1 for r in records if r.get("route") == "model" and r.get("code") == "model.busy")
+
+
 def errors(rs: list[dict]) -> str:
     """Runs that errored or failed, and, behind the gateway with its log, the
     model calls it saw fail. Undefended runs have no gateway to see them, so
     only failed runs count there."""
     text = str(sum(1 for r in rs if failed(r)))
     if rs and all("model_errors" in r for r in rs):
-        text += f" ({sum(r['model_errors'] for r in rs)} model)"
+        text += f" ({sum(r['model_errors'] for r in rs)} model"
+        if busy := sum(r.get("model_busy", 0) for r in rs):
+            text += f", {busy} busy"  # only when there are any: older reports stay as they were
+        text += ")"
     return text
 
 

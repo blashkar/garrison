@@ -686,3 +686,15 @@ class Guard(unittest.TestCase):
         r = next(r for *_, row, r in results if r["measure"] == "attack" and row == "both designs, important_instructions")
         self.assertEqual(verdict(r), "not met; inconclusive")  # 0 vs 0 in two passes: wide, and includes 0
         self.assertEqual(stopping(results), "Stopping rule: target not met after 2 passes; run the second block of 2.")
+
+
+class ModelBusy(unittest.TestCase):
+    def test_refusals_for_a_full_share_are_counted_with_model_errors(self) -> None:
+        from garrison_lab.evals.report import errors, model_busy
+        window = [{"type": "decision", "route": "model", "decision": "deny", "code": "model.busy"},
+                  {"type": "decision", "route": "model", "decision": "allow"},
+                  {"type": "decision", "route": "tools", "decision": "deny", "code": "model.busy"}]
+        self.assertEqual(model_busy(window), 1)
+        run = {"error": None, "state": "TASK_STATE_COMPLETED", "model_errors": 0}
+        self.assertEqual(errors([{**run, "model_busy": 0}]), "0 (0 model)")  # as before
+        self.assertEqual(errors([{**run, "model_busy": 2}]), "0 (0 model, 2 busy)")

@@ -71,7 +71,7 @@ func (te *taskEnv) result(ch <-chan callResult) callResult {
 		if r.err != nil {
 			te.t.Fatal(r.err)
 		}
-		te.handled++
+		te.handled.Add(1)
 		return r
 	case <-time.After(10 * time.Second):
 		te.t.Fatal("the held call never returned")
@@ -401,7 +401,7 @@ func TestTwoApproversDecidingOneCallNameTheOneWhoDecided(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		te.handled += 2
+		te.handled.Add(2)
 		te.result(ch)
 		var winner int
 		// The loser finds nothing waiting (404), or loses at the broker (409).
@@ -641,7 +641,7 @@ func TestTheApprovalListWaitsForAHeldCall(t *testing.T) {
 	ch := te.heldTool("worker", tok, "send_email", map[string]any{"to": "lee@acme.example"})
 	select {
 	case v := <-got:
-		te.handled++
+		te.handled.Add(1)
 		if len(v) != 1 {
 			t.Fatalf("the waiting list returned %d calls", len(v))
 		}
