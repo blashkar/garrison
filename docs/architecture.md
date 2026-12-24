@@ -110,7 +110,7 @@ Every request through the gateway, in order. The first stage that denies ends it
 
 1. **Authenticate.** mTLS; take the SPIFFE ID from the verified SVID, never from a header.
 2. **Registry.** The SPIFFE ID must be listed, and the call must be within the caller's ceiling: model access, the tool in its tool list, or the callee in its delegation list. (Card digest: planned.)
-3. **Token.** Verify the Biscuit's signature chain and expiry (budgets: planned). The token's last block must name this SPIFFE ID as its holder.
+3. **Token.** Verify the Biscuit's signature and expiry (budgets: planned). The token must be one signed block, with no appended ones, and its signed holder must be this SPIFFE ID.
 4. **Authority.** The token must allow the operation. For a tool call, the tool must be in the token. For an agent-to-agent message, any valid token held by the caller may delegate, and the gateway narrows it to the callee's tools before forwarding.
 5. **Taint.** If the context is tainted and the tool is a sink, every destination argument must be pinned by the token. Otherwise deny (built), or hold for a person (planned) (I6).
 6. **portcullis** (tool calls, with `-portcullis`). The tool must have been offered on the latest listing (not held). Then portcullis's CEL policy decides, with the caller's SPIFFE ID, the task, the taint and what tainted it, and which destinations the task pins; rate limits are per agent. It runs after garrison's own checks, so a call garrison refuses never waits on it. Policy on other routes is planned.
@@ -155,13 +155,13 @@ With `-portcullis <config> -portcullis-pins <file>`, the gateway runs [portculli
 
 ## Task tokens
 
-A task token is a [Biscuit](https://www.biscuitsec.org/): a signed chain of blocks where any holder can append a block that adds checks, but no one can remove one. That's exactly "delegation only narrows" (I5), checked by cryptography rather than by trusting each agent to pass on less ([ADR-0003](adr/0003-attenuating-task-tokens.md)).
+A task token is a [Biscuit](https://www.biscuitsec.org/) of one block, signed by the gateway: the task, its operations, its pinned destinations, its holder and its expiry ([ADR-0003](adr/0003-attenuating-task-tokens.md)). Biscuit lets any holder append a block that adds checks, but the gateway refuses a token with any appended block: an appended block was once how delegation narrowed a token, until it turned out a thief could append one too.
 
 **Minting (at ingress).** A **scope model** reads the user's request, and only the request, and proposes the operations the task needs, with destination arguments pinned where the request names them (`send_email` with `to = dana@acme.example`). It sees no email, no web page and no agent output, so no injected text can widen the scope. The proposal is cut to the application's ceiling in the registry. If it includes a sink, the user confirms it. The gateway signs the authority block: task ID, operations, pins, first holder, expiry. Planned: budgets in the block, and asking the user to confirm a scope that includes a sink (not built: today the scope is used as proposed).
 
-**Delegating.** When the planner hands work to the researcher over A2A, the gateway appends a block that narrows the operations to the researcher's tools and names the researcher's SPIFFE ID as holder, then forwards. Blocks can only add checks, so no one can widen a token. A token can be delegated once today, from the agent the user's request went to, to a worker; longer chains need third-party blocks ([ADR-0003](adr/0003-attenuating-task-tokens.md)).
+**Delegating.** When the planner hands work to the researcher over A2A, the gateway checks the planner's token and signs a new one for the researcher: the same task, user, pins and expiry, the operations narrowed to those both the planner's token and the researcher's tools allow, and marked delegated. Agents never sign or change tokens, so no one but the gateway can narrow or move one, and nothing can widen one (I5). A token can be delegated once today, from the agent the user's request went to, to a worker; longer chains are M5.
 
-**Holder binding.** Biscuit has no built-in proof of possession, so binding is done by the authorizer: the gateway adds the fact `peer("spiffe://…")` from the mTLS certificate, and each delegation block contains a check that `peer` is its holder. A token copied to another workload fails that check (T05).
+**Holder binding.** Biscuit has no built-in proof of possession, so binding is done by the authorizer: on every use, the gateway compares the token's signed holder fact with the SPIFFE ID from the mTLS certificate. A token copied to another workload fails that check, whatever block is appended to it (T05).
 
 ## Data-origin tracking
 
