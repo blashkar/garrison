@@ -139,47 +139,62 @@ func (g *Gateway) mintAtIngress(ctx context.Context, target *registry.Agent, pro
 
 // a2aTask applies tokens and taint to an A2A request. It returns the request to
 // forward, or ok=false after denying.
+// a2aMessage reads an A2A request whose body the gateway must check: one
+// JSON-RPC request sending a message (a2aStartsWork), and nothing else. Other
+// methods (reading or listing tasks, cancelling them, push-notification
+// settings) aren't served: the agents don't use them, and reading another
+// task's history would carry its text past taint. The body is decoded once,
+// read as decoded, and what's forwarded is encoded from that same decode. It
+// returns the request to forward and the message's text, or ok=false after
+// denying.
+func (g *Gateway) a2aMessage(r *http.Request, rec *recordState) (*http.Request, string, bool) {
+	// A compressed body would be checked as one thing and read as another.
+	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
+		rec.deny(http.StatusUnsupportedMediaType, CodeRequestEncoded, "compressed requests aren't inspected")
+		return nil, "", false
+	}
+	r.Header.Del("Content-Encoding")
+	body, ok := readBody(r, rec)
+	if !ok {
+		return nil, "", false
+	}
+	if err := strictjson.CheckFields(body, rpcFields); err != nil {
+		rec.deny(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
+		return nil, "", false
+	}
+	env, prompt, isMessage, err := decodeA2A(body)
+	if err != nil {
+		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request: "+err.Error())
+		return nil, "", false
+	}
+	if method, _ := env["method"].(string); !a2aStartsWork[method] || !isMessage {
+		rec.deny(http.StatusForbidden, CodeA2AMethod, fmt.Sprintf("A2A method %q isn't served", bounded(method)))
+		return nil, "", false
+	}
+	forward, err := encodeJSON(env)
+	if err != nil {
+		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
+		return nil, "", false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(forward))
+	r.ContentLength = int64(len(forward))
+	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
+	return r, prompt, true
+}
+
 func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *recordState) (*http.Request, bool) {
 	tc := g.cfg.Tasks
 	if r.Method != http.MethodPost {
 		return r, true // fetching an agent card starts no work
 	}
-	// A compressed body would be checked as one thing and read as another.
-	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
-		rec.deny(http.StatusUnsupportedMediaType, CodeRequestEncoded, "compressed requests aren't inspected")
-		return nil, false
-	}
-	r.Header.Del("Content-Encoding")
-	body, ok := readBody(r, rec)
+	r, prompt, ok := g.a2aMessage(r, rec)
 	if !ok {
 		return nil, false
 	}
-	if err := strictjson.CheckFields(body, rpcFields); err != nil {
-		rec.deny(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
-		return nil, false
-	}
-	// One parse: the request is decoded once, read as decoded, and what's
-	// forwarded is encoded from that same decode, not the bytes that came in.
-	env, prompt, isMessage, err := decodeA2A(body)
-	if err != nil {
-		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request: "+err.Error())
-		return nil, false
-	}
-	forward, err := encodeJSON(env)
-	if err != nil {
-		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
-		return nil, false
-	}
-	r.Body = io.NopCloser(bytes.NewReader(forward))
-	r.ContentLength = int64(len(forward))
-	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
 	incoming := r.Header.Get(tasktoken.Header)
 	r.Header.Del(tasktoken.Header)
 
 	if caller.Ingress {
-		if !isMessage {
-			return r, true
-		}
 		// Written ahead (I9): the request is recorded before it leaves for
 		// the scope model, and if it can't be, it doesn't.
 		if !rec.beforeScope() {

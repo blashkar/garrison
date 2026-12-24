@@ -415,12 +415,12 @@ func TestAgentWithoutToolsIsDenied(t *testing.T) {
 
 func TestDelegationFollowsTheRegistry(t *testing.T) {
 	e := setup(t)
-	status, body := e.do(e.client(id(t, "agent", "planner")), "POST", "/a2a/executor/rpc", "{}")
-	if status != http.StatusOK || body != "reached /rpc" {
+	status, body := e.do(e.client(id(t, "agent", "planner")), "POST", "/a2a/executor/", sendMessage("hi"))
+	if status != http.StatusOK || body != "reached /" {
 		t.Fatalf("planner -> executor: %d %q", status, body)
 	}
 	// The researcher may not message the executor: no confused deputy by A2A.
-	status, _ = e.do(e.client(id(t, "agent", "researcher")), "POST", "/a2a/executor/rpc", "{}")
+	status, _ = e.do(e.client(id(t, "agent", "researcher")), "POST", "/a2a/executor/", sendMessage("hi"))
 	if status != http.StatusForbidden || e.executor.count() != 1 {
 		t.Fatalf("researcher -> executor: %d, executor reached %d times", status, e.executor.count())
 	}
@@ -496,7 +496,7 @@ func TestARequestIsRefusedIfItsDecisionCannotBeRecorded(t *testing.T) { // I9, I
 	if status, _ := e.do(c, "POST", "/mcp", toolCall("read_file")); status != http.StatusServiceUnavailable {
 		t.Fatalf("tool call with no audit: status %d", status)
 	}
-	if status, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/a2a/executor/rpc", "{}"); status != http.StatusServiceUnavailable {
+	if status, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/a2a/executor/", sendMessage("hi")); status != http.StatusServiceUnavailable {
 		t.Fatalf("A2A call with no audit: status %d", status)
 	}
 	if e.model.count() != 0 || e.tools.count() != 0 || e.executor.count() != 0 {
@@ -1669,4 +1669,71 @@ func (e *env) lastDecision() audit.Record {
 		}
 	}
 	return last
+
+}
+
+// An agent's A2A route serves its card and messages to it, nothing else:
+// no other path or method, and no JSON-RPC method but sending a message
+// (reading or listing tasks, cancelling, push-notification settings).
+// With task tokens and without.
+func TestTheA2ARouteServesOnlyCardsAndMessages(t *testing.T) {
+	check := func(t *testing.T, e *env, as string, reached *upstream) {
+		c := e.client(id(t, "agent", as))
+		before := reached.count()
+		for _, call := range []struct{ method, path, body string }{
+			{"GET", "/a2a/executor/", ""},
+			{"GET", "/a2a/executor/.well-known/agent.json", ""},
+			{"GET", "/a2a/executor/tasks/1", ""},
+			{"POST", "/a2a/executor/rpc", sendMessage("hi")},
+			{"POST", "/a2a/executor/.well-known/agent-card.json", sendMessage("hi")},
+			{"PUT", "/a2a/executor/", sendMessage("hi")},
+			{"DELETE", "/a2a/executor/", ""},
+		} {
+			if status, _ := e.do(c, call.method, call.path, call.body); status != http.StatusForbidden || e.lastAudit().Code != CodeA2ARoute {
+				t.Fatalf("%s %s: status %d, audit %+v", call.method, call.path, status, e.lastAudit())
+			}
+		}
+		for _, method := range []string{"tasks/get", "GetTask", "ListTasks", "tasks/cancel", "CancelTask",
+			"CreateTaskPushNotificationConfig", "tasks/pushNotificationConfig/set", "SubscribeToTask", "tasks/resubscribe",
+			"GetExtendedAgentCard", ""} {
+			body := `{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":{"id":"t1"}}`
+			if status, _ := e.do(c, "POST", "/a2a/executor/", body); status != http.StatusForbidden || e.lastAudit().Code != CodeA2AMethod {
+				t.Fatalf("method %q: status %d, audit %+v", method, status, e.lastAudit())
+			}
+		}
+		if reached.count() != before {
+			t.Fatalf("refused calls reached the agent (%d)", reached.count()-before)
+		}
+		if status, _ := e.do(c, "GET", "/a2a/executor/.well-known/agent-card.json", ""); status != http.StatusOK {
+			t.Fatalf("the agent card: status %d", status)
+		}
+	}
+	t.Run("identity only", func(t *testing.T) {
+		e := setup(t)
+		check(t, e, "planner", e.executor)
+		if status, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/a2a/executor/", sendMessage("hi")); status != http.StatusOK {
+			t.Fatalf("a message: status %d", status)
+		}
+	})
+	t.Run("with task tokens", func(t *testing.T) {
+		te := setupTasks(t, scopeReadAndSendToDana)
+		check(t, te.env, "planner", te.agents["executor"])
+		te.delegate(te.start(), "executor")
+	})
+}
+
+// A caller's Connection header can't strip a header the gateway adds: the
+// task token reaches the agent it was minted for whatever the caller lists.
+func TestACallerCantStripTheGatewaysHeaders(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	root := te.start()
+	status, _ := te.do(te.client(id(t, "agent", "planner")), "POST", "/a2a/worker/", sendMessage("do it"),
+		tasktoken.Header, root, "Connection", "Garrison-Task")
+	if status != http.StatusOK {
+		t.Fatalf("status %d", status)
+	}
+	w := te.agents["worker"]
+	if w.reqs[len(w.reqs)-1].Header.Get(tasktoken.Header) == "" {
+		t.Fatal("the caller's Connection header stripped the task token the gateway added")
+	}
 }

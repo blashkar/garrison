@@ -682,6 +682,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny(http.StatusBadRequest, CodeProtocolSwitch, "requests that switch protocols aren't served")
 		return
 	}
+	// The caller's Connection header could name headers the gateway adds
+	// (a task token, a model credential) as hop-by-hop, and the proxies would
+	// strip them on the way out. Its only other use, close, is already read.
+	r.Header.Del("Connection")
 
 	// An approver is served the approval routes and nothing else.
 	if a := g.cfg.Registry.Approver(id); a != nil {
@@ -744,6 +748,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny(http.StatusForbidden, CodeDelegationNotAllowed, fmt.Sprintf("%s may not call %s", agent.Name, name))
 			return
 		}
+		// An agent's A2A route serves its card and messages to it, and
+		// nothing else: no other path, no other method.
+		switch sub := strings.TrimPrefix(path, "/a2a/"+name); {
+		case r.Method == http.MethodGet && sub == "/.well-known/agent-card.json":
+		case r.Method == http.MethodPost && (sub == "" || sub == "/"):
+		default:
+			deny(http.StatusForbidden, CodeA2ARoute, fmt.Sprintf("%s %s isn't served on the A2A route", r.Method, bounded(sub).(string)))
+			return
+		}
 		if g.cfg.Tasks != nil {
 			var ok bool
 			if r, ok = g.a2aTask(r, agent, g.cfg.Registry.ByName(name), st); !ok {
@@ -751,6 +764,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if w, ok := r.Context().Value(replyKey{}).(*replyWatch); ok {
 				defer g.taints.release(w) // on every exit, a panic or an abandoned stream included
+			}
+		} else if r.Method == http.MethodPost {
+			var ok bool
+			if r, _, ok = g.a2aMessage(r, st); !ok {
+				return
 			}
 		}
 		rec.Decision = "allow"
