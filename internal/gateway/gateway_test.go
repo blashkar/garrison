@@ -90,7 +90,7 @@ type env struct {
 	audit     *bytes.Buffer
 	auditMu   *sync.Mutex
 	auditFail *atomic.Bool
-	handled   int // requests sent that reached the handler, so each one is audited
+	handled   atomic.Int64 // requests sent that reached the handler, so each one is audited
 }
 
 func id(t *testing.T, path ...string) spiffeid.ID {
@@ -200,7 +200,7 @@ func (e *env) do(c *http.Client, method, path string, body string, header ...str
 	if err != nil {
 		e.t.Fatalf("%s %s: %v", method, path, err)
 	}
-	e.handled++
+	e.handled.Add(1)
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b)
@@ -243,7 +243,7 @@ func (e *env) auditRecords() []audit.Record {
 				delete(open, r.ID)
 			}
 		}
-		if (decisions >= e.handled && len(open) == 0) || time.Now().After(deadline) {
+		if (int64(decisions) >= e.handled.Load() && len(open) == 0) || time.Now().After(deadline) {
 			return recs
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -966,7 +966,7 @@ func TestTheModelGetsNoTaskToken(t *testing.T) {
 }
 
 // TestModelBodyMemory measures what checking one body at the default cap
-// holds at its peak, for DefaultModelMaxBodies' sizing. It reports, and
+// holds at its peak, for DefaultModelMaxCalls' sizing. It reports, and
 // fails only if the peak is far above what that sizing assumes.
 func TestModelBodyMemory(t *testing.T) {
 	if testing.Short() {
@@ -1029,15 +1029,16 @@ func (e *env) h2client(as spiffeid.ID) *http.Client {
 	}}
 }
 
-// shortReads shortens the body read deadline for a test.
+// shortReads shortens the body read deadline for a test to about d, whatever
+// the body's size.
 func shortReads(t *testing.T, d time.Duration) {
-	old := bodyReadBase
-	bodyReadBase = d
-	t.Cleanup(func() { bodyReadBase = old })
+	base, rate := bodyReadBase, minBodyRate
+	bodyReadBase, minBodyRate = d, 1<<30
+	t.Cleanup(func() { bodyReadBase, minBodyRate = base, rate })
 }
 
 // slowChat starts a chat whose body stops after its first bytes, and returns
-// a channel with the status it ends with.
+// a channel with the status it ends with (0 if no answer arrived).
 func slowChat(t *testing.T, e *env, c *http.Client) chan int {
 	t.Helper()
 	pr, pw := io.Pipe()
@@ -1058,16 +1059,16 @@ func slowChat(t *testing.T, e *env, c *http.Client) chan int {
 }
 
 // An agent sending bodies slowly holds only its own share of model calls:
-// another agent's chat is served at once, the slow agent's next call is
-// refused at once, and the slow bodies are refused when their read deadline
-// passes, after which the agent is served again. Over HTTP/1.1 and HTTP/2.
+// another agent's chat is served at once; the slow agent's next call waits
+// its bounded time, then gets model.busy; the slow bodies get 408 at their
+// read deadline, and the agent is served again. Over HTTP/1.1 and HTTP/2.
 func TestASlowAgentCantStarveTheOthers(t *testing.T) {
 	shortReads(t, 500*time.Millisecond)
 	for name, client := range map[string]func(*env, spiffeid.ID) *http.Client{
 		"HTTP/1.1": (*env).client, "HTTP/2": (*env).h2client,
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := setupWith(t, func(c *Config) { c.ModelMaxBody = 1 << 10 })
+			e := setupWith(t, func(c *Config) { c.ModelMaxBody = 1 << 10; c.ModelWait = 200 * time.Millisecond })
 			slow, planner := client(e, id(t, "agent", "researcher")), client(e, id(t, "agent", "planner"))
 			first, second := slowChat(t, e, slow), slowChat(t, e, slow)
 			time.Sleep(100 * time.Millisecond) // both have their slots
@@ -1075,8 +1076,12 @@ func TestASlowAgentCantStarveTheOthers(t *testing.T) {
 			if status, _ := e.do(planner, "POST", "/model/api/chat", chatBody); status != http.StatusOK || time.Since(start) > 2*time.Second {
 				t.Fatalf("the planner waited %s, status %d", time.Since(start), status)
 			}
+			start = time.Now()
 			if status, _ := e.do(slow, "POST", "/model/api/chat", chatBody); status != http.StatusTooManyRequests {
 				t.Fatalf("a third call from the slow agent: status %d", status)
+			}
+			if d := time.Since(start); d < 150*time.Millisecond {
+				t.Fatalf("the third call was refused after %s, without waiting", d)
 			}
 			if a := e.lastAudit(); a.Code != CodeModelBusy {
 				t.Fatalf("audit = %+v", a)
@@ -1084,11 +1089,11 @@ func TestASlowAgentCantStarveTheOthers(t *testing.T) {
 			for _, ch := range []chan int{first, second} {
 				select {
 				case status := <-ch:
-					if status != http.StatusRequestTimeout && status != 0 {
-						t.Fatalf("a slow body ended with status %d", status)
+					if status != http.StatusRequestTimeout {
+						t.Fatalf("a slow body ended with status %d, want the 408 received", status)
 					}
 				case <-time.After(5 * time.Second):
-					t.Fatal("a slow body wasn't cut off at its read deadline")
+					t.Fatal("no answer to a slow body by its read deadline")
 				}
 			}
 			if status, _ := e.do(slow, "POST", "/model/api/chat", chatBody); status != http.StatusOK {
@@ -1098,33 +1103,205 @@ func TestASlowAgentCantStarveTheOthers(t *testing.T) {
 	}
 }
 
+// A call over its agent's share waits for one of its slots, and gets it when
+// a call ends; the line of waiting calls is bounded.
+func TestAModelCallWaitsForItsAgentsShare(t *testing.T) {
+	e := setupWith(t, func(c *Config) {
+		c.ModelMaxCallsPerAgent, c.ModelMaxWaitingPerAgent, c.ModelWait = 1, 1, 5*time.Second
+	})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		if calls.Add(1) == 1 {
+			<-release // the first call is slow
+		}
+		fmt.Fprint(w, "ok")
+	}
+	c := e.client(id(t, "agent", "researcher"))
+	done := make(chan int, 2)
+	go func() { s, _ := e.do(c, "POST", "/model/api/chat", chatBody); done <- s }()
+	for e.model.count() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	go func() { s, _ := e.do(c, "POST", "/model/api/chat", chatBody); done <- s }() // waits
+	time.Sleep(100 * time.Millisecond)
+	// The line is full: a third is refused at once.
+	start := time.Now()
+	if s, _ := e.do(c, "POST", "/model/api/chat", chatBody); s != http.StatusTooManyRequests || time.Since(start) > time.Second {
+		t.Fatalf("a call past the line: status %d after %s", s, time.Since(start))
+	}
+	// Another agent isn't held up by any of it.
+	if s, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/model/api/chat", chatBody); s != http.StatusOK {
+		t.Fatalf("another agent: status %d", s)
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		if s := <-done; s != http.StatusOK {
+			t.Fatalf("a call that waited: status %d", s)
+		}
+	}
+}
+
 // A call holds its slot until the model's reply ends, not only while it's
-// checked: the in-flight cap bounds the bodies held while the model works.
+// checked: the cap bounds the bodies held while the model works.
 func TestACallHoldsItsSlotUntilTheReplyEnds(t *testing.T) {
-	e := setupWith(t, func(c *Config) { c.ModelMaxCalls = 1 })
+	e := setupWith(t, func(c *Config) { c.ModelMaxCallsPerAgent, c.ModelWait = 1, 100*time.Millisecond })
 	release := make(chan struct{})
 	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		<-release
 		fmt.Fprint(w, "ok")
 	}
+	c := e.client(id(t, "agent", "researcher"))
 	done := make(chan int, 1)
-	go func() {
-		status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody)
-		done <- status
-	}()
+	go func() { s, _ := e.do(c, "POST", "/model/api/chat", chatBody); done <- s }()
 	for e.model.count() == 0 {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if status, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/model/api/chat", chatBody); status != http.StatusTooManyRequests {
+	if s, _ := e.do(c, "POST", "/model/api/chat", chatBody); s != http.StatusTooManyRequests {
 		close(release)
-		t.Fatalf("a second call while the first was with the model: status %d", status)
+		t.Fatalf("a second call while the first was with the model: status %d", s)
 	}
 	close(release)
-	if status := <-done; status != http.StatusOK {
-		t.Fatalf("the first call: status %d", status)
+	if s := <-done; s != http.StatusOK {
+		t.Fatalf("the first call: status %d", s)
 	}
-	if status, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/model/api/chat", chatBody); status != http.StatusOK {
-		t.Fatalf("after the first call ended: status %d", status)
+	if s, _ := e.do(c, "POST", "/model/api/chat", chatBody); s != http.StatusOK {
+		t.Fatalf("after the first call ended: status %d", s)
+	}
+}
+
+// Every agent's share must fit in the total.
+func TestModelSharesMustFitTheTotal(t *testing.T) {
+	reg, err := registry.Parse([]byte("trust_domain: garrison.test\nupstreams: {model: http://m, tools: http://t}\nagents:\n" +
+		"  a: {models: [m:1b]}\n  b: {models: [m:1b]}\n  c: {models: [m:1b]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(Config{Registry: reg, ModelMaxCalls: 5, ModelMaxCallsPerAgent: 2}); err == nil {
+		t.Fatal("3 agents at 2 calls each were accepted with a total of 5")
+	}
+	if _, err := New(Config{Registry: reg, ModelMaxCalls: 6, ModelMaxCallsPerAgent: 2}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rawH1 sends an HTTP/1.1 request as agent over its own TLS connection:
+// headers, then first, then nothing more (or, with trickle, a byte every
+// 100 ms). It returns the status the client actually received within 5 s
+// (0 if none) and whether the gateway then closed the connection.
+func rawH1(t *testing.T, e *env, as spiffeid.ID, method, path, length string, first string, trickle bool) (int, bool) {
+	t.Helper()
+	src := e.ca.For(t, as)
+	cfg := tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(e.gwID))
+	cfg.NextProtos = []string{"http/1.1"}
+	conn, err := tls.Dial("tcp", strings.TrimPrefix(e.gwURL, "https://"), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	head := method + " " + path + " HTTP/1.1\r\nHost: gw\r\nContent-Type: application/json\r\n"
+	if length == "chunked" {
+		head += "Transfer-Encoding: chunked\r\n\r\n" + fmt.Sprintf("%x\r\n%s", len(first), first)
+	} else {
+		head += "Content-Length: " + length + "\r\n\r\n" + first
+	}
+	if _, err := conn.Write([]byte(head)); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	if trickle {
+		go func() {
+			for {
+				select {
+				case <-stop:
+					return
+				case <-time.After(100 * time.Millisecond):
+					if _, err := conn.Write([]byte("x")); err != nil {
+						return
+					}
+				}
+			}
+		}()
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return 0, false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = br.ReadByte()
+	return resp.StatusCode, err == io.EOF
+}
+
+// Whenever the gateway answers without having read the whole body (a body
+// that stalls or trickles past its deadline, or a refusal before the body is
+// read), the client gets the answer promptly and the connection closes: no
+// one waits on the rest of the body. Declared lengths small and large,
+// chunked, over HTTP/1.1, on the model and tools routes.
+func TestAnAnswerWithoutTheBodyClosesTheConnection(t *testing.T) {
+	shortReads(t, 300*time.Millisecond)
+	e := setupWith(t, func(c *Config) { c.ModelMaxBody = 1 << 20 })
+	researcher, silent := id(t, "agent", "researcher"), id(t, "agent", "silent")
+	cases := []struct {
+		name, method, path string
+		as                 spiffeid.ID
+		want               int
+	}{
+		{"model, during the read", "POST", "/model/api/chat", researcher, http.StatusRequestTimeout},
+		{"tools, during the read", "POST", "/mcp", researcher, http.StatusRequestTimeout},
+		{"model, refused before the read", "POST", "/model/api/pull", researcher, http.StatusForbidden},
+		{"tools, refused before the read", "POST", "/mcp", silent, http.StatusForbidden},
+		{"an unknown route", "POST", "/nowhere", researcher, http.StatusNotFound},
+	}
+	for _, c := range cases {
+		for _, length := range []string{"500", "900000", "chunked"} {
+			for _, trickle := range []bool{false, true} {
+				name := fmt.Sprintf("%s, %s, trickle=%v", c.name, length, trickle)
+				start := time.Now()
+				status, closed := rawH1(t, e, c.as, c.method, c.path, length, `{"x":`, trickle)
+				if status != c.want || !closed || time.Since(start) > 4*time.Second {
+					t.Errorf("%s: status %d received, closed %v, after %s", name, status, closed, time.Since(start))
+				}
+			}
+		}
+	}
+}
+
+// Over HTTP/2 the answer arrives promptly too, for declared and chunked bodies.
+func TestAnAnswerWithoutTheBodyArrivesOverHTTP2(t *testing.T) {
+	shortReads(t, 300*time.Millisecond)
+	e := setupWith(t, func(c *Config) { c.ModelMaxBody = 1 << 20 })
+	c := e.h2client(id(t, "agent", "researcher"))
+	for _, path := range []string{"/model/api/chat", "/mcp", "/model/api/pull"} {
+		for _, length := range []int64{-1, 500, 900000} {
+			pr, pw := io.Pipe()
+			req, _ := http.NewRequest("POST", e.gwURL+path, pr)
+			req.ContentLength = length
+			got := make(chan int, 1)
+			go func() {
+				resp, err := c.Do(req)
+				if err != nil {
+					got <- 0
+					return
+				}
+				resp.Body.Close()
+				got <- resp.StatusCode
+			}()
+			_, _ = pw.Write([]byte(`{"x":`))
+			select {
+			case status := <-got:
+				if status == 0 || status == http.StatusOK {
+					t.Errorf("%s, length %d: status %d", path, length, status)
+				}
+			case <-time.After(4 * time.Second):
+				t.Errorf("%s, length %d: no answer", path, length)
+			}
+			pw.Close()
+		}
 	}
 }
 

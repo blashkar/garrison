@@ -55,7 +55,13 @@ type Config struct {
 	ModelMaxCalls int
 	// ModelMaxCallsPerAgent is how many of those one agent may hold, so no
 	// agent can use up the others' share. 0 means DefaultModelMaxCallsPerAgent.
+	// Times the number of agents with models, it may not exceed ModelMaxCalls.
 	ModelMaxCallsPerAgent int
+	// ModelWait is how long a model call waits for one of its agent's slots
+	// before it's refused; ModelMaxWaitingPerAgent how many of an agent's
+	// calls may wait at once. 0 means the defaults.
+	ModelWait               time.Duration
+	ModelMaxWaitingPerAgent int
 	// Tasks turns on task tokens and the sink rule. Nil: identity and
 	// registry only.
 	Tasks *TaskConfig
@@ -102,10 +108,30 @@ func New(cfg Config) (*Gateway, error) {
 	if g.cfg.ModelMaxCallsPerAgent == 0 {
 		g.cfg.ModelMaxCallsPerAgent = DefaultModelMaxCallsPerAgent
 	}
-	if g.cfg.ModelMaxBody < 0 || g.cfg.ModelMaxCalls < 0 || g.cfg.ModelMaxCallsPerAgent < 0 {
+	if g.cfg.ModelWait == 0 {
+		g.cfg.ModelWait = DefaultModelWait
+	}
+	if g.cfg.ModelMaxWaitingPerAgent == 0 {
+		g.cfg.ModelMaxWaitingPerAgent = DefaultModelMaxWaitingPerAgent
+	}
+	if g.cfg.ModelMaxBody < 0 || g.cfg.ModelMaxCalls < 0 || g.cfg.ModelMaxCallsPerAgent < 0 ||
+		g.cfg.ModelWait < 0 || g.cfg.ModelMaxWaitingPerAgent < 0 {
 		return nil, errors.New("model limits must be positive")
 	}
-	g.modelCalls = &slots{max: g.cfg.ModelMaxCalls, perAgent: g.cfg.ModelMaxCallsPerAgent, held: map[string]int{}}
+	withModels := 0
+	for _, name := range cfg.Registry.Names() {
+		if len(cfg.Registry.ByName(name).Models) > 0 {
+			withModels++
+		}
+	}
+	// Every agent's share must fit in the total, or one agent's calls could
+	// still wait on the others'.
+	if withModels*g.cfg.ModelMaxCallsPerAgent > g.cfg.ModelMaxCalls {
+		return nil, fmt.Errorf("%d agents with models at %d calls each need -model-max-calls of at least %d, not %d",
+			withModels, g.cfg.ModelMaxCallsPerAgent, withModels*g.cfg.ModelMaxCallsPerAgent, g.cfg.ModelMaxCalls)
+	}
+	g.modelCalls = &slots{perAgent: g.cfg.ModelMaxCallsPerAgent, maxWaiting: g.cfg.ModelMaxWaitingPerAgent,
+		wait: g.cfg.ModelWait, agents: map[string]*agentSlots{}}
 	if cfg.Tasks != nil && !cfg.Registry.HasCatalog() {
 		return nil, errors.New("task tokens need a tools catalog in the registry")
 	}
@@ -202,61 +228,104 @@ const DefaultModelMaxBody = 4 << 20
 const DefaultModelMaxCalls = 8
 
 // DefaultModelMaxCallsPerAgent is how many of those one agent may hold by
-// default: an agent's calls are one at a time per task it serves, and 2
-// leaves the rest for the others.
+// default. An agent makes its model calls one at a time within a task, so
+// this is the number of tasks it can be thinking in at once. A model server
+// works on a few requests at a time and queues the rest, so a third call
+// would mostly wait there anyway. With the lab's four agents with models,
+// 2 each fills the total of 8.
 const DefaultModelMaxCallsPerAgent = 2
 
-// slots counts calls in flight, in all and per agent. Full is refused at
-// once, not queued: a caller that would wait has no bound on how long.
+// DefaultModelWait is how long a model call waits for its agent's slot. It
+// waits before its body is read, holding almost nothing; a model reply in
+// the lab takes seconds to a minute, so two minutes lets an agent's next call
+// follow one that's finishing, and still refuses one stuck behind a stall.
+const DefaultModelWait = 2 * time.Minute
+
+// DefaultModelMaxWaitingPerAgent bounds the calls of one agent waiting at once.
+const DefaultModelMaxWaitingPerAgent = 4
+
+// slots counts each agent's model calls in flight. A call over its agent's
+// share waits, for a bounded time and in a bounded line, then is refused.
+// Agents never wait on each other: New makes sure every agent's share fits
+// in the total.
 type slots struct {
-	mu            sync.Mutex
-	max, perAgent int
-	total         int
-	held          map[string]int
+	perAgent, maxWaiting int
+	wait                 time.Duration
+	mu                   sync.Mutex
+	agents               map[string]*agentSlots
 }
 
-// take reserves a slot for agent, or reports why it can't.
-func (s *slots) take(agent string) (ok bool, why string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch {
-	case s.held[agent] >= s.perAgent:
-		return false, fmt.Sprintf("this agent already has %d model calls in flight", s.perAgent)
-	case s.total >= s.max:
-		return false, fmt.Sprintf("%d model calls are in flight", s.max)
-	}
-	s.held[agent]++
-	s.total++
-	return true, ""
+type agentSlots struct {
+	held    chan struct{} // one entry per call in flight
+	waiting int
 }
 
-func (s *slots) give(agent string) {
+func (s *slots) agent(name string) *agentSlots {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.held[agent]--
-	s.total--
-	if s.held[agent] == 0 {
-		delete(s.held, agent)
+	a, ok := s.agents[name]
+	if !ok {
+		a = &agentSlots{held: make(chan struct{}, s.perAgent)}
+		s.agents[name] = a
+	}
+	return a
+}
+
+// take reserves one of agent's slots, waiting up to s.wait, or reports why
+// it can't.
+func (s *slots) take(ctx context.Context, agent string) (ok bool, why string) {
+	a := s.agent(agent)
+	select {
+	case a.held <- struct{}{}:
+		return true, ""
+	default:
+	}
+	s.mu.Lock()
+	if a.waiting >= s.maxWaiting {
+		s.mu.Unlock()
+		return false, fmt.Sprintf("this agent already has %d model calls in flight and %d waiting", s.perAgent, s.maxWaiting)
+	}
+	a.waiting++
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); a.waiting--; s.mu.Unlock() }()
+	timer := time.NewTimer(s.wait)
+	defer timer.Stop()
+	select {
+	case a.held <- struct{}{}:
+		return true, ""
+	case <-timer.C:
+		return false, fmt.Sprintf("this agent's %d model calls in flight didn't end within %s", s.perAgent, s.wait)
+	case <-ctx.Done():
+		return false, "the caller gave up waiting"
 	}
 }
+
+func (s *slots) give(agent string) { <-s.agent(agent).held }
 
 // minBodyRate is the slowest a request body may arrive, and bodyReadBase the
 // time allowed on top: a body must be read within bodyReadBase + its limit
 // at minBodyRate, or it's refused. A caller trickling a body can't hold a
 // connection, a goroutine and its memory for longer.
-const minBodyRate = 64 << 10 // bytes a second
+// vars only so tests can shorten the deadline
+var (
+	minBodyRate  = 64 << 10 // bytes a second
+	bodyReadBase = 5 * time.Second
+)
 
-var bodyReadBase = 5 * time.Second // a var only so tests can shorten it
-
-// readLimited reads at most max bytes of r's body, within a deadline sized
-// from max, then clears the deadline so a long reply isn't cut. A body over
-// max is an error; so is one that can't be read in time.
-func readLimited(w http.ResponseWriter, r *http.Request, max int) ([]byte, error) {
-	rc := http.NewResponseController(w)
-	if err := rc.SetReadDeadline(time.Now().Add(bodyReadBase + time.Duration(max/minBodyRate)*time.Second)); err != nil {
+// readBody reads at most max bytes of r's body, within a deadline sized from
+// max. Only a complete read clears the deadline (so a long reply isn't cut)
+// and marks the body read. On any failure the deadline stays, and the answer
+// closes the connection (recorder.WriteHeader), so nothing waits on the rest
+// of the body: not the server draining it, not the caller.
+func (s *recordState) readBody(r *http.Request, max int) ([]byte, error) {
+	rc := http.NewResponseController(s.w)
+	size := max // a declared length below the limit sets a shorter deadline
+	if r.ContentLength >= 0 && r.ContentLength < int64(max) {
+		size = int(r.ContentLength)
+	}
+	if err := rc.SetReadDeadline(time.Now().Add(bodyReadBase + time.Duration(size)*time.Second/time.Duration(minBodyRate))); err != nil {
 		return nil, fmt.Errorf("the read can't be bounded: %w", err) // fail closed
 	}
-	defer rc.SetReadDeadline(time.Time{})
 	body, err := io.ReadAll(io.LimitReader(r.Body, int64(max)+1))
 	if err != nil {
 		return nil, err
@@ -264,6 +333,8 @@ func readLimited(w http.ResponseWriter, r *http.Request, max int) ([]byte, error
 	if len(body) > max {
 		return nil, errTooLarge
 	}
+	_ = rc.SetReadDeadline(time.Time{})
+	s.unread = false
 	return body, nil
 }
 
@@ -309,7 +380,7 @@ func (g *Gateway) checkModel(r *http.Request, agent *registry.Agent, rec *record
 			return refuse(http.StatusBadRequest, CodeModelRequest, "this call takes no body")
 		}
 		if r.ContentLength < 0 { // chunked: read one byte to see
-			b, err := readLimited(rec.w, r, 0)
+			b, err := rec.readBody(r, 0)
 			if err != nil || len(b) > 0 {
 				return refuse(http.StatusBadRequest, CodeModelRequest, "this call takes no body")
 			}
@@ -326,7 +397,7 @@ func (g *Gateway) checkModel(r *http.Request, agent *registry.Agent, rec *record
 		return refuse(http.StatusRequestEntityTooLarge, CodeRequestTooLarge,
 			fmt.Sprintf("model requests over %d bytes aren't inspected", max))
 	}
-	body, err := readLimited(rec.w, r, max)
+	body, err := rec.readBody(r, max)
 	if err != nil {
 		readFailed(rec, err, fmt.Sprintf("model requests over %d bytes aren't inspected", max))
 		return nil, false
@@ -420,6 +491,9 @@ type recordState struct {
 	// with detail if given. If it fails, the call mustn't wait; the caller
 	// answers.
 	beforeHold func(detail string) error
+	// unread: the request has a body the gateway hasn't read whole. An
+	// answer given before it's read or forwarded closes the connection.
+	unread bool
 	// done is added to the completion record: what a forwarded request did.
 	done string
 	// engine is portcullis's decision on the response, for the completion.
@@ -440,7 +514,7 @@ func (s *recordState) denyAs(status int, code, reason, told string) {
 // readBody reads a request body the gateway must inspect and puts it back for
 // forwarding. Too large to inspect is a denial (I8).
 func readBody(r *http.Request, rec *recordState) ([]byte, bool) {
-	body, err := readLimited(rec.w, r, maxToolBody)
+	body, err := rec.readBody(r, maxToolBody)
 	if err != nil {
 		readFailed(rec, err, "request too large to inspect")
 		return nil, false
@@ -450,13 +524,38 @@ func readBody(r *http.Request, rec *recordState) ([]byte, bool) {
 	return body, true
 }
 
-// recorder captures the status code for the audit record.
+// recorder captures the status code for the audit record. It also closes
+// the connection after any answer given while the request's body is unread
+// and the request wasn't forwarded: otherwise the server would wait to drain
+// the rest of a body the caller may trickle, or never send.
 type recorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	st          *recordState
+	wroteHeader bool
 }
 
-func (r *recorder) WriteHeader(code int) { r.status = code; r.ResponseWriter.WriteHeader(code) }
+func (r *recorder) WriteHeader(code int) {
+	if !r.wroteHeader {
+		r.wroteHeader = true
+		if r.st != nil && r.st.unread && !r.st.committed {
+			// The server would read what's left of the body before answering
+			// (net/http drains up to 256 KiB to reuse the connection): end
+			// the read now, so the answer goes at once, and close.
+			r.Header().Set("Connection", "close")
+			_ = http.NewResponseController(r.ResponseWriter).SetReadDeadline(time.Now())
+		}
+	}
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *recorder) Write(b []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.ResponseWriter.Write(b)
+}
 
 // Unwrap lets http.ResponseController reach the connection (read deadlines).
 func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
@@ -471,7 +570,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rec := audit.Record{ID: newRequestID(), Type: audit.Decision, Time: start.UTC(), Route: "unknown"}
 	rw := &recorder{ResponseWriter: w, status: http.StatusOK}
-	st := &recordState{r: &rec, w: rw}
+	st := &recordState{r: &rec, w: rw, unread: r.ContentLength != 0}
+	rw.st = st
 	// Write ahead (I9): the decision is recorded before anything is
 	// forwarded, and if it can't be, nothing is.
 	st.commit = func() bool {
@@ -562,7 +662,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		r.Header.Del(tasktoken.Header) // the model never sees task tokens
-		ok, why := g.modelCalls.take(agent.Name)
+		ok, why := g.modelCalls.take(r.Context(), agent.Name)
 		if !ok {
 			rw.Header().Set("Retry-After", "1")
 			deny(http.StatusTooManyRequests, CodeModelBusy, why)

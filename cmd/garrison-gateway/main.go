@@ -55,7 +55,9 @@ func run() error {
 	guardRemote := flag.Bool("portcullis-guard-remote", false, "let the guard model's Ollama be on another machine, which then receives tool results and error messages, redacted (needs -portcullis-guard)")
 	modelMaxBody := flag.Int("model-max-body", gateway.DefaultModelMaxBody, "the largest model request body checked, in bytes; larger ones are refused (follows from the models' largest context)")
 	modelMaxCalls := flag.Int("model-max-calls", gateway.DefaultModelMaxCalls, "how many model calls may be in flight at once, from all agents (bounds the memory their bodies hold)")
-	modelMaxCallsPerAgent := flag.Int("model-max-calls-per-agent", gateway.DefaultModelMaxCallsPerAgent, "how many of those one agent may hold")
+	modelMaxCallsPerAgent := flag.Int("model-max-calls-per-agent", gateway.DefaultModelMaxCallsPerAgent, "how many of those one agent may hold (times the agents with models, at most -model-max-calls)")
+	modelWait := flag.Duration("model-wait", gateway.DefaultModelWait, "how long a model call waits for one of its agent's slots before it's refused")
+	modelMaxWaiting := flag.Int("model-max-waiting-per-agent", gateway.DefaultModelMaxWaitingPerAgent, "how many of an agent's model calls may wait at once")
 	approvals := flag.Bool("approvals", false, "hold a sink call the sink rule would refuse for an approver's decision instead (ADR-0008; needs -tasks)")
 	holdTimeout := flag.Duration("hold-timeout", 2*time.Minute, "how long a held call waits for a decision; keep it under the agents' tool-call timeout")
 	holdsPerTask := flag.Int("holds-per-task", gateway.DefaultHoldsPerTask, "the most calls one task may hold; after that they're refused")
@@ -100,6 +102,7 @@ func run() error {
 		},
 		ModelHeaders: headers,
 		ModelMaxBody: *modelMaxBody, ModelMaxCalls: *modelMaxCalls, ModelMaxCallsPerAgent: *modelMaxCallsPerAgent,
+		ModelWait: *modelWait, ModelMaxWaitingPerAgent: *modelMaxWaiting,
 		TestControls: *testControls,
 	}
 	if *testControls {
