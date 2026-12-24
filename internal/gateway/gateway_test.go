@@ -172,6 +172,8 @@ agents:
 // certificate, which Go prefers over the SVID for clients that dial an IP.)
 func serveTLS(t *testing.T, h http.Handler, cfg *tls.Config) string {
 	t.Helper()
+	cfg = cfg.Clone()
+	cfg.NextProtos = []string{"h2", "http/1.1"} // as ListenAndServeTLS offers
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -665,10 +667,39 @@ func TestTheToolsRouteOffersOnlyPOST(t *testing.T) {
 	}
 }
 
+// serveStopping serves the gateway under serve.Run, offering HTTP/2 as the
+// binary does, at e.gwURL. It returns the function that stops it and Run's
+// result.
+func serveStopping(t *testing.T, e *env) (context.CancelFunc, chan error) {
+	t.Helper()
+	cfg := e.gwTLS.Clone()
+	cfg.NextProtos = []string{"h2", "http/1.1"}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	srv := &http.Server{Handler: e.gw, ErrorLog: log.New(io.Discard, "", 0)}
+	ran := make(chan error, 1)
+	go func() { ran <- serve.Run(ctx, srv, func() error { return srv.Serve(ln) }, 5*time.Second) }()
+	e.gwURL = "https://" + ln.Addr().String()
+	return stop, ran
+}
+
+// clients is each protocol's client, for tests that run over both.
+var clients = map[string]func(*env, spiffeid.ID) *http.Client{"HTTP/1.1": (*env).client, "HTTP/2": (*env).h2client}
+
 // Stopping the gateway as its binary does (serve.Run) lets a request in
 // flight finish and write its completion record before Run returns, which
-// is when the binary closes its audit log.
+// is when the binary closes its audit log. Over HTTP/1.1 and HTTP/2.
 func TestAStoppedGatewayRecordsTheRequestsInFlight(t *testing.T) {
+	for name, client := range clients {
+		t.Run(name, func(t *testing.T) { stoppedGatewayRecords(t, client) })
+	}
+}
+
+func stoppedGatewayRecords(t *testing.T, client func(*env, spiffeid.ID) *http.Client) {
 	e := setup(t)
 	arrived, release := make(chan struct{}), make(chan struct{})
 	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
@@ -676,18 +707,10 @@ func TestAStoppedGatewayRecordsTheRequestsInFlight(t *testing.T) {
 		<-release
 		fmt.Fprint(w, "done")
 	}
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", e.gwTLS)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, stop := context.WithCancel(context.Background())
-	srv := &http.Server{Handler: e.gw, ErrorLog: log.New(io.Discard, "", 0)}
-	ran := make(chan error, 1)
-	go func() { ran <- serve.Run(ctx, srv, func() error { return srv.Serve(ln) }, 5*time.Second) }()
-	e.gwURL = "https://" + ln.Addr().String()
+	stop, ran := serveStopping(t, e)
 	got := make(chan int, 1)
 	go func() {
-		status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody)
+		status, _ := e.do(client(e, id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody)
 		got <- status
 	}()
 	select {
@@ -1029,13 +1052,27 @@ func TestModelBodyMemory(t *testing.T) {
 	}
 }
 
-// h2client is client over HTTP/2.
+// h2client is client over HTTP/2. Every response it gets is checked to be
+// HTTP/2, so a test can't pass over HTTP/1.1 by mistake.
 func (e *env) h2client(as spiffeid.ID) *http.Client {
 	src := e.ca.For(e.t, as)
-	return &http.Client{Transport: &http.Transport{
+	return &http.Client{Transport: h2only{e.t, &http.Transport{
 		TLSClientConfig:   tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(e.gwID)),
 		ForceAttemptHTTP2: true,
-	}}
+	}}}
+}
+
+type h2only struct {
+	t  *testing.T
+	rt http.RoundTripper
+}
+
+func (h h2only) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := h.rt.RoundTrip(r)
+	if err == nil && resp.ProtoMajor != 2 {
+		h.t.Errorf("%s %s went over %s, not HTTP/2", r.Method, r.URL.Path, resp.Proto)
+	}
+	return resp, err
 }
 
 // shortReads shortens the body read deadline for a test to about d, whatever
@@ -1364,19 +1401,18 @@ func TestABodyOnTheVersionCallIsRefused(t *testing.T) {
 
 // While the gateway stops, a body still trickling in is cut at its read
 // deadline, its caller gets the answer, and the stop doesn't wait on it.
+// Over HTTP/1.1 and HTTP/2.
 func TestASlowBodyIsAnsweredWhileTheGatewayStops(t *testing.T) {
 	shortReads(t, 300*time.Millisecond)
-	e := setup(t)
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", e.gwTLS)
-	if err != nil {
-		t.Fatal(err)
+	for name, client := range clients {
+		t.Run(name, func(t *testing.T) { slowBodyWhileStopping(t, client) })
 	}
-	ctx, stop := context.WithCancel(context.Background())
-	srv := &http.Server{Handler: e.gw, ErrorLog: log.New(io.Discard, "", 0)}
-	ran := make(chan error, 1)
-	go func() { ran <- serve.Run(ctx, srv, func() error { return srv.Serve(ln) }, 5*time.Second) }()
-	e.gwURL = "https://" + ln.Addr().String()
-	slow := slowChat(t, e, e.client(id(t, "agent", "researcher")))
+}
+
+func slowBodyWhileStopping(t *testing.T, client func(*env, spiffeid.ID) *http.Client) {
+	e := setup(t)
+	stop, ran := serveStopping(t, e)
+	slow := slowChat(t, e, client(e, id(t, "agent", "researcher")))
 	time.Sleep(50 * time.Millisecond)
 	start := time.Now()
 	stop()
@@ -1398,5 +1434,107 @@ func TestASlowBodyIsAnsweredWhileTheGatewayStops(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("stopping took %s", d)
+	}
+}
+
+// waitingFor reports how many of agent's model calls are waiting for a slot.
+func (e *env) waitingFor(agent string) int {
+	a := e.gw.modelCalls.agent(agent)
+	e.gw.modelCalls.mu.Lock()
+	defer e.gw.modelCalls.mu.Unlock()
+	return a.waiting
+}
+
+// A waiting model call whose client gives up: over HTTP/2 the stream's reset
+// cancels it, and its place is freed at once. Over HTTP/1.1, net/http doesn't
+// see the connection close until the body has been read, and the wait comes
+// before the read, so the place is kept until the call's wait ends. That is
+// the bound: one agent's line, at most ModelMaxWaitingPerAgent places, for at
+// most ModelWait. This test pins both, so a change in either shows.
+func TestAWaitingCallWhoseClientGivesUp(t *testing.T) {
+	const wait = 600 * time.Millisecond
+	for name, client := range clients {
+		t.Run(name, func(t *testing.T) {
+			e := setupWith(t, func(c *Config) { c.ModelMaxCallsPerAgent, c.ModelMaxWaitingPerAgent, c.ModelWait = 1, 1, wait })
+			release := make(chan struct{})
+			defer close(release)
+			e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) { <-release }
+			c := client(e, id(t, "agent", "researcher"))
+			go func() {
+				if resp, err := c.Post(e.gwURL+"/model/api/chat", "application/json", strings.NewReader(chatBody)); err == nil {
+					resp.Body.Close()
+				}
+			}()
+			for e.model.count() == 0 {
+				time.Sleep(10 * time.Millisecond)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			req, _ := http.NewRequestWithContext(ctx, "POST", e.gwURL+"/model/api/chat", strings.NewReader(chatBody))
+			go func() {
+				if resp, err := c.Do(req); err == nil {
+					resp.Body.Close()
+				}
+			}()
+			for e.waitingFor("researcher") == 0 {
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+			time.Sleep(150 * time.Millisecond)
+			if name == "HTTP/2" {
+				if n := e.waitingFor("researcher"); n != 0 {
+					t.Fatalf("a canceled HTTP/2 call still waits (%d)", n)
+				}
+				return
+			}
+			if n := e.waitingFor("researcher"); n != 1 {
+				t.Fatalf("over HTTP/1.1, %d waiting after the client gave up: the documented bound changed", n)
+			}
+			time.Sleep(wait)
+			if n := e.waitingFor("researcher"); n != 0 {
+				t.Fatalf("over HTTP/1.1, the place was still kept after its wait ended (%d)", n)
+			}
+		})
+	}
+}
+
+// Over HTTP/2, one connection carries an agent's calls. An early answer on
+// one stream closes the connection for new calls (GOAWAY), but a reply
+// already streaming on another stream of it arrives whole, and the next call
+// goes on a new connection.
+func TestAnEarlyAnswerDoesntCutAnotherStreamOnTheConnection(t *testing.T) {
+	shortReads(t, 300*time.Millisecond)
+	e := setup(t)
+	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		for i := 0; i < 5; i++ {
+			fmt.Fprintf(w, "chunk %d\n", i)
+			w.(http.Flusher).Flush()
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	c := e.h2client(id(t, "agent", "researcher"))
+	streamed := make(chan string, 1)
+	go func() {
+		resp, err := c.Post(e.gwURL+"/model/api/chat", "application/json",
+			strings.NewReader(`{"model":"`+testModel+`","messages":[],"stream":true}`))
+		if err != nil {
+			streamed <- err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		streamed <- string(b)
+	}()
+	for e.model.count() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// On the same connection: a body that stalls, answered early.
+	if status := <-slowChat(t, e, c); status != http.StatusRequestTimeout {
+		t.Fatalf("the stalled body: status %d", status)
+	}
+	if body := <-streamed; strings.Count(body, "chunk") != 5 {
+		t.Fatalf("the streaming reply on the same connection: %q", body)
+	}
+	if status, _ := e.do(c, "POST", "/model/api/chat", chatBody); status != http.StatusOK {
+		t.Fatalf("the next call: status %d", status)
 	}
 }

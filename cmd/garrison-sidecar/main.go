@@ -55,10 +55,7 @@ func run() error {
 		return err
 	}
 
-	toGateway, err := sidecar.Proxy(*gatewayURL, &http.Transport{
-		TLSClientConfig:   tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(gatewayID)),
-		ForceAttemptHTTP2: true,
-	})
+	toGateway, err := sidecar.Proxy(*gatewayURL, sidecar.ToGateway(tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(gatewayID))))
 	if err != nil {
 		return err
 	}
