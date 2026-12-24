@@ -416,7 +416,7 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 			ops = append(ops, op)
 		}
 	}
-	next, err := tasktoken.Delegate(incoming, target.ID.String(), ops)
+	next, err := tasktoken.Delegate(tc.Root, grant, target.ID.String(), ops)
 	if err != nil {
 		rec.denyAs(http.StatusForbidden, CodeDelegationFailed, "task token: "+err.Error(), invalidToken)
 		return nil, false

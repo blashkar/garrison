@@ -1,18 +1,17 @@
 // Package tasktoken mints, narrows and checks task tokens: Biscuit tokens that
 // carry what one user request is allowed to do (ADR-0003).
 //
-// The authority block, signed by the gateway at ingress, holds the task's
-// operations, pinned destination values, and first holder. A delegation
-// appends a block that checks the next holder and narrows the operations.
-// Biscuit blocks can only add checks, so a delegated token never allows more
-// than its parent (I5).
+// A token is one block, signed by the gateway: the task's operations, pinned
+// destination values, its holder and its expiry. Authorize checks the holder
+// on every use, from that signed fact, and refuses any token with appended
+// blocks: whoever holds a token can append a block, so an appended block can
+// never be what binds a token to its holder.
 //
-// Because checks accumulate, a holder check in the authority block would still
-// apply after delegation. So the first holder is a signed fact, enforced while
-// the token has only its authority block, and a token can be delegated once:
-// from the agent the user's request went to, to a worker. A second hop would
-// need the earlier holder check to stop applying, which Biscuit can't express
-// without third-party blocks.
+// Only the gateway delegates. It checks the delegator's token and signs a new
+// one for the delegate (Delegate): the same task, pins, user and expiry, the
+// operations narrowed to what both allow, and marked delegated. A delegated
+// token can't be delegated again, so work moves one hop: from the agent the
+// user's request went to, to a worker. Deeper delegation is future work (M5).
 //
 // Values that come from a model's output (operations, pinned values) are put
 // into facts as typed terms, never by formatting Datalog text, so a crafted
@@ -21,10 +20,10 @@ package tasktoken
 
 import (
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -42,12 +41,13 @@ const DelegateOp = "delegate"
 
 // Scope is what a task may do.
 type Scope struct {
-	Task    string
-	User    string
-	Holder  string                         // SPIFFE ID of the first agent to hold the token
-	Ops     []string                       // tools the task may call
-	Pins    map[string]map[string][]string // tool -> argument -> allowed values
-	Expires time.Time
+	Task      string
+	User      string
+	Holder    string                         // SPIFFE ID of the agent that may present the token
+	Ops       []string                       // tools the task may call
+	Pins      map[string]map[string][]string // tool -> argument -> allowed values
+	Expires   time.Time
+	Delegated bool // handed on by an agent: can't be delegated again
 }
 
 func fact(name string, terms ...string) biscuit.Fact {
@@ -58,28 +58,17 @@ func fact(name string, terms ...string) biscuit.Fact {
 	return biscuit.Fact{Predicate: biscuit.Predicate{Name: name, IDs: ids}}
 }
 
-// holderCheck binds a block to the workload that may present it.
-func holderCheck(holder string) (biscuit.Check, error) {
-	return parser.FromStringCheckWithParams(`check if peer($p), $p == {holder}`,
-		parser.ParametersMap{"holder": biscuit.String(holder)})
-}
-
-func opsCheck(ops []string) (biscuit.Check, error) {
-	set := biscuit.Set{biscuit.String(DelegateOp)}
-	for _, op := range ops {
-		set = append(set, biscuit.String(op))
-	}
-	return parser.FromStringCheckWithParams(`check if operation($op), {ops}.contains($op)`,
-		parser.ParametersMap{"ops": set})
-}
-
 // Mint signs a new token for s.
 func Mint(root ed25519.PrivateKey, s Scope) (string, error) {
 	if s.Task == "" || s.Holder == "" {
 		return "", errors.New("tasktoken: task and holder are required")
 	}
 	b := biscuit.NewBuilder(root)
-	facts := []biscuit.Fact{fact("task", s.Task), fact("user", s.User), fact("holder", s.Holder)}
+	facts := []biscuit.Fact{fact("task", s.Task), fact("user", s.User), fact("holder", s.Holder),
+		{Predicate: biscuit.Predicate{Name: "expires", IDs: []biscuit.Term{biscuit.Date(s.Expires)}}}}
+	if s.Delegated {
+		facts = append(facts, fact("delegated", "true"))
+	}
 	for _, op := range s.Ops {
 		facts = append(facts, fact("op", op))
 	}
@@ -110,44 +99,32 @@ func Mint(root ed25519.PrivateKey, s Scope) (string, error) {
 	return encode(tok)
 }
 
-// Delegate appends a block that hands the token to holder and narrows its
-// operations to ops. It needs no key: any holder can narrow a token, nobody
-// can widen one.
-func Delegate(token, holder string, ops []string) (string, error) {
-	tok, err := decode(token)
-	if err != nil {
-		return "", err
-	}
-	if tok.BlockCount() > 0 { // BlockCount counts appended blocks, not the authority block
+// Delegate signs a new token handing g's task to holder, with its operations
+// narrowed to those in both g and ops: the same task, user, pins and expiry,
+// marked delegated. g must come from Authorize. A delegated token can't be
+// delegated again. Only the gateway, which holds the root key, delegates.
+func Delegate(root ed25519.PrivateKey, g *Grant, holder string, ops []string) (string, error) {
+	if g.Delegated {
 		return "", errors.New("tasktoken: a delegated token can't be delegated again")
 	}
-	blk := tok.CreateBlock()
-	hc, err := holderCheck(holder)
-	if err != nil {
-		return "", err
-	}
-	oc, err := opsCheck(ops)
-	if err != nil {
-		return "", err
-	}
-	for _, c := range []biscuit.Check{hc, oc} {
-		if err := blk.AddCheck(c); err != nil {
-			return "", err
+	var narrowed []string
+	for _, op := range ops {
+		if slices.Contains(g.Ops, op) && !slices.Contains(narrowed, op) {
+			narrowed = append(narrowed, op)
 		}
 	}
-	next, err := tok.Append(rand.Reader, blk.Build())
-	if err != nil {
-		return "", err
-	}
-	return encode(next)
+	return Mint(root, Scope{Task: g.Task, User: g.User, Holder: holder, Ops: narrowed, Pins: g.Pins,
+		Expires: g.Expires, Delegated: true})
 }
 
 // Grant is what a verified token says.
 type Grant struct {
-	Task string
-	User string
-	Ops  []string                       // operations in the authority block (before narrowing)
-	Pins map[string]map[string][]string // tool -> argument -> allowed values
+	Task      string
+	User      string
+	Ops       []string                       // operations the token allows
+	Pins      map[string]map[string][]string // tool -> argument -> allowed values
+	Expires   time.Time
+	Delegated bool
 }
 
 // Pinned reports whether value is pinned for the tool's argument.
@@ -167,6 +144,11 @@ func Authorize(root ed25519.PublicKey, token, peer, operation string, now time.T
 	tok, err := decode(token)
 	if err != nil {
 		return nil, err
+	}
+	if tok.BlockCount() > 0 { // BlockCount counts appended blocks, not the authority block
+		// Anyone holding a token can append a block; only the gateway's
+		// signature says who holds it.
+		return nil, errors.New("tasktoken: a token with appended blocks isn't accepted")
 	}
 	az, err := tok.Authorizer(root)
 	if err != nil {
@@ -189,17 +171,31 @@ func Authorize(root ed25519.PublicKey, token, peer, operation string, now time.T
 	}
 
 	g := &Grant{Pins: map[string]map[string][]string{}}
-	// Undelegated, the token is bound to its first holder by the signed fact.
-	// Delegated, each block's own check binds it (enforced by Authorize above).
-	if tok.BlockCount() == 0 {
-		holder, err := queryOne(az, `h($x) <- holder($x)`)
-		if err != nil {
-			return nil, err
-		}
-		if holder != peer {
-			return nil, fmt.Errorf("tasktoken: held by %s, presented by %s", holder, peer)
-		}
+	// The token is bound to its holder by the signed fact, on every use.
+	holder, err := queryOne(az, `h($x) <- holder($x)`)
+	if err != nil {
+		return nil, err
 	}
+	if holder != peer {
+		return nil, fmt.Errorf("tasktoken: held by %s, presented by %s", holder, peer)
+	}
+	exp, err := query(az, `e($x) <- expires($x)`)
+	if err != nil {
+		return nil, err
+	}
+	if len(exp) != 1 {
+		return nil, errors.New("tasktoken: no single expiry")
+	}
+	d, ok := exp[0].IDs[0].(biscuit.Date)
+	if !ok {
+		return nil, errors.New("tasktoken: the expiry isn't a date")
+	}
+	g.Expires = time.Time(d)
+	delegated, err := query(az, `d($x) <- delegated($x)`)
+	if err != nil {
+		return nil, err
+	}
+	g.Delegated = len(delegated) > 0
 	if g.Task, err = queryOne(az, `t($x) <- task($x)`); err != nil {
 		return nil, err
 	}
