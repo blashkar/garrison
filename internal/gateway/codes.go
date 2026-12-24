@@ -22,6 +22,7 @@ const (
 	CodeModelNotListed         = "model.not_listed"
 	CodeModelRequest           = "model.bad_request"
 	CodeModelBusy              = "model.busy"
+	CodeProtocolSwitch         = "request.protocol_switch"
 	CodeBodyUnreadable         = "request.body_unreadable"
 	CodeToolsNotAllowed        = "registry.tools_not_allowed"
 	CodeToolNotAllowed         = "registry.tool_not_allowed"
@@ -59,7 +60,7 @@ var Codes = []string{
 	CodeOpNotInScope, CodeDelegationFailed, CodeUnknownTool, CodeUnknownArgument, CodeUnpinnedDestination,
 	CodeToolNotOffered, CodeDeniedBefore, CodeHoldLimit, CodeNotAnApprover, CodeApproverRoutesOnly,
 	CodeNotWaiting, CodeBadDecision, CodeBadList, CodeModelRoute, CodeModelNotListed, CodeModelRequest,
-	CodeModelBusy, CodeBodyUnreadable,
+	CodeModelBusy, CodeBodyUnreadable, CodeProtocolSwitch,
 }
 
 // AllCodes is every code a denial can carry: garrison's, and those of

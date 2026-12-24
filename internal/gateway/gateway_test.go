@@ -1538,3 +1538,102 @@ func TestAnEarlyAnswerDoesntCutAnotherStreamOnTheConnection(t *testing.T) {
 		t.Fatalf("the next call: status %d", status)
 	}
 }
+
+// switchHeaders are ways a request can ask to switch protocols.
+var switchHeaders = map[string][]string{
+	"Upgrade, with Connection: Upgrade": {"Connection", "Upgrade", "Upgrade", "websocket"},
+	"Connection in mixed case, listed":  {"Connection", "keep-alive, uPgRaDe", "Upgrade", "h2c"},
+	"Upgrade alone":                     {"Upgrade", "websocket"},
+	"Connection: upgrade alone":         {"Connection", "upgrade"},
+}
+
+// No route switches protocols. A request asking to (an Upgrade header, a
+// Connection header naming upgrade in any form, or CONNECT) is refused for
+// every caller and route before anything is forwarded, and recorded.
+func TestNoRequestSwitchesProtocols(t *testing.T) {
+	e := setup(t)
+	for _, route := range []struct {
+		as, path string
+		reached  *upstream
+	}{
+		{"planner", "/a2a/executor/", e.executor},
+		{"researcher", "/model/api/chat", e.model},
+		{"researcher", "/mcp", e.tools},
+	} {
+		for name, hdr := range switchHeaders {
+			status, _ := e.do(e.client(id(t, "agent", route.as)), "POST", route.path, chatBody, hdr...)
+			if status != http.StatusBadRequest || route.reached.count() != 0 {
+				t.Fatalf("%s, %s: status %d, upstream reached %d times", route.path, name, status, route.reached.count())
+			}
+			if a := e.lastAudit(); a.Code != CodeProtocolSwitch || a.Decision != "deny" {
+				t.Fatalf("%s, %s: audit = %+v", route.path, name, a)
+			}
+		}
+	}
+	req, _ := http.NewRequest(http.MethodConnect, e.gwURL+"/a2a/executor/", nil)
+	resp, err := e.client(id(t, "agent", "planner")).Do(req)
+	if err == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("CONNECT: status %d", resp.StatusCode)
+		}
+	}
+	if e.executor.count() != 0 {
+		t.Fatal("CONNECT reached the agent")
+	}
+}
+
+// The approver's routes refuse it too.
+func TestTheApprovalRoutesDontSwitchProtocols(t *testing.T) {
+	te := setupHolds(t, time.Second, 5)
+	for name, hdr := range switchHeaders {
+		status, _ := te.do(te.approver(), "GET", "/approvals", "", hdr...)
+		if status != http.StatusBadRequest || te.lastAudit().Code != CodeProtocolSwitch {
+			t.Fatalf("%s: status %d", name, status)
+		}
+	}
+}
+
+// An upstream that answers an ordinary request by switching protocols (101)
+// gets no tunnel: the caller gets an error, never the switched connection.
+func TestAnUpstreamCantSwitchProtocols(t *testing.T) {
+	e := setup(t)
+	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		rw.Flush()
+		io.Copy(conn, conn) // an echo, if anything got through
+	}
+	status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody)
+	if status != http.StatusBadGateway {
+		t.Fatalf("an upstream's 101: status %d", status)
+	}
+}
+
+// The response writer every handler gets can't be taken over: it offers a
+// read deadline and Flush of what's beneath it, never Hijack.
+func TestTheRecorderCantBeHijacked(t *testing.T) {
+	var hijackable atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &recorder{ResponseWriter: w, status: http.StatusOK}
+		rc := http.NewResponseController(rec)
+		if _, _, err := rc.Hijack(); err == nil {
+			hijackable.Store(true)
+			return
+		}
+		if rc.SetReadDeadline(time.Now().Add(time.Second)) != nil || rc.Flush() != nil {
+			hijackable.Store(true) // what it should offer, it doesn't
+		}
+	}))
+	defer srv.Close()
+	if resp, err := http.Get(srv.URL); err == nil {
+		resp.Body.Close()
+	}
+	if hijackable.Load() {
+		t.Fatal("the recorder can be hijacked, or lost its deadline or Flush")
+	}
+}
