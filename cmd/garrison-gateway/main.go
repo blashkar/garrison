@@ -13,10 +13,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/blashkar/portcullis/engine"
@@ -65,7 +63,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := serve.SignalContext(context.Background()) // a second signal stops at once
 	defer stop()
 
 	src, err := workloadapi.NewX509Source(ctx, workloadapi.WithClientOptions(workloadapi.WithAddr(*socket)))
@@ -157,12 +155,8 @@ func run() error {
 	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names(), "tasks", *tasks, "portcullis", *portcullisConfig != "", "guard", *guard, "approvals", *approvals)
 	// On a signal, requests in flight finish (or are canceled after the
 	// grace) and write their completion records before the audit log closes.
-	return serve.Run(ctx, srv, func() error { return srv.ListenAndServeTLS("", "") }, shutdownGrace)
+	return serve.Run(ctx, srv, func() error { return srv.ListenAndServeTLS("", "") }, serve.Grace)
 }
-
-// shutdownGrace is how long requests in flight get to finish on a signal
-// before their contexts are canceled.
-const shutdownGrace = 10 * time.Second
 
 // taskConfig sets up task tokens. The signing key is generated here and never
 // leaves the process: tokens are valid for this gateway's lifetime at most.

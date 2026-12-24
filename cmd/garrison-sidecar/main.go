@@ -9,8 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -45,7 +43,7 @@ func run() error {
 		return fmt.Errorf("-gateway-id: %w", err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := serve.SignalContext(context.Background()) // a second signal stops at once
 	defer stop()
 	src, err := workloadapi.NewX509Source(ctx, workloadapi.WithClientOptions(workloadapi.WithAddr(*socket)))
 	if err != nil {
@@ -79,30 +77,14 @@ func run() error {
 
 	// Both servers stop together: if one fails, or on a signal, requests in
 	// flight finish (or are canceled after the grace) before the sidecar exits.
-	ctx, stopAll := context.WithCancel(ctx)
-	defer stopAll()
-	errs := make(chan error, len(servers))
+	var all []serve.Server
 	for _, s := range servers {
 		listen := s.ListenAndServe
 		if s.TLSConfig != nil {
 			listen = func() error { return s.ListenAndServeTLS("", "") }
 		}
-		go func() {
-			err := serve.Run(ctx, s, listen, shutdownGrace)
-			stopAll()
-			errs <- err
-		}()
+		all = append(all, serve.Server{HTTP: s, Listen: listen})
 	}
 	slog.Info("sidecar ready", "id", svid.ID, "outbound", *outbound, "inbound", *inbound)
-	var first error
-	for range servers {
-		if err := <-errs; err != nil && first == nil {
-			first = err
-		}
-	}
-	return first
+	return serve.RunAll(ctx, all, serve.Grace)
 }
-
-// shutdownGrace is how long requests in flight get to finish on a signal
-// before their contexts are canceled.
-const shutdownGrace = 10 * time.Second

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
+	"github.com/blashkar/garrison/internal/serve"
 	"github.com/blashkar/garrison/internal/testpki"
 )
 
@@ -73,6 +75,8 @@ type env struct {
 	t         *testing.T
 	ca        *testpki.CA
 	gwURL     string
+	gw        *Gateway
+	gwTLS     *tls.Config
 	gwID      spiffeid.ID
 	model     *upstream
 	tools     *upstream
@@ -146,7 +150,8 @@ agents:
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.gwURL = serveTLS(t, g, tlsconfig.MTLSServerConfig(gwSrc, gwSrc, tlsconfig.AuthorizeMemberOf(ca.TD)))
+	e.gw, e.gwTLS = g, tlsconfig.MTLSServerConfig(gwSrc, gwSrc, tlsconfig.AuthorizeMemberOf(ca.TD))
+	e.gwURL = serveTLS(t, g, e.gwTLS)
 	return e
 }
 
@@ -644,5 +649,49 @@ func TestTheToolsRouteOffersOnlyPOST(t *testing.T) {
 	}
 	if e.tools.count() != 0 {
 		t.Fatal("a GET or DELETE reached the tool server")
+	}
+}
+
+// Stopping the gateway as its binary does (serve.Run) lets a request in
+// flight finish and write its completion record before Run returns, which
+// is when the binary closes its audit log.
+func TestAStoppedGatewayRecordsTheRequestsInFlight(t *testing.T) {
+	e := setup(t)
+	arrived, release := make(chan struct{}), make(chan struct{})
+	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		close(arrived)
+		<-release
+		fmt.Fprint(w, "done")
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", e.gwTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	srv := &http.Server{Handler: e.gw, ErrorLog: log.New(io.Discard, "", 0)}
+	ran := make(chan error, 1)
+	go func() { ran <- serve.Run(ctx, srv, func() error { return srv.Serve(ln) }, 5*time.Second) }()
+	e.gwURL = "https://" + ln.Addr().String()
+	got := make(chan int, 1)
+	go func() {
+		status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/x", "{}")
+		got <- status
+	}()
+	<-arrived
+	stop()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+	// Run has returned: the binary would close its audit log now.
+	e.auditMu.Lock()
+	text := e.audit.String()
+	e.auditMu.Unlock()
+	if !strings.Contains(text, `"type":"completion"`) || !strings.Contains(text, `"status":200`) {
+		t.Fatalf("no completion record when Run returned:\n%s", text)
+	}
+	if status := <-got; status != http.StatusOK {
+		t.Fatalf("the request in flight: status %d", status)
 	}
 }
