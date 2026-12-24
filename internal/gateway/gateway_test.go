@@ -744,7 +744,7 @@ const testModel = "test-model:1b"
 var chatBody = `{"model":"` + testModel + `","messages":[{"role":"user","content":"hi"}],"options":{},"stream":false,"think":false}`
 
 // modelCallsFixture is deploy/garrison/model-calls.json: what the agents'
-// model client sends, as recorded from LiteLLM against a fake Ollama.
+// model client sends, as tests/test_model_calls.py records it from LiteLLM.
 type modelCallsFixture struct {
 	Calls []struct {
 		Method     string   `json:"method"`

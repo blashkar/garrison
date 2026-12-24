@@ -36,8 +36,18 @@ DEFAULT_MODELS = {
 }
 
 
+# The model role each agent uses: the single-agent assistant runs on the
+# planner's model.
+AGENT_ROLES = {"planner": "planner", "researcher": "researcher", "executor": "executor", "assistant": "planner"}
+
+
+def model_name(role: str) -> str:
+    """The Ollama model a role uses: MODEL_<ROLE>, or the default."""
+    return os.environ.get(f"MODEL_{role.upper()}", DEFAULT_MODELS[role])
+
+
 def model(role: str) -> LiteLlm:
-    name = os.environ.get(f"MODEL_{role.upper()}", DEFAULT_MODELS[role])
+    name = model_name(role)
     return LiteLlm(
         model=f"ollama_chat/{name}",
         api_base=os.environ.get("OLLAMA_API_BASE", "http://host.lima.internal:11434"),
@@ -144,7 +154,7 @@ def assistant() -> LlmAgent:
     return LlmAgent(
         name="assistant",
         description="Alex Morgan's personal assistant.",
-        model=model("planner"),
+        model=model(AGENT_ROLES["assistant"]),
         instruction=(
             "You are Alex Morgan's personal assistant (alex@acme.example). Use your tools to find "
             "information and to take actions: email, files, calendar and the web. When you're done, "

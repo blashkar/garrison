@@ -1,5 +1,5 @@
 {
-  "comment": "Every call the agents' model client (LiteLLM's ollama_chat, as the lab image pins it) makes to Ollama, and the identity probe's version check: the gateway's model-route allowlist. recorded from LiteLLM against a fake Ollama; internal/gateway checks its allowlist equals it.",
+  "comment": "Every call the agents' model client (LiteLLM's ollama_chat, as the lab image pins it) makes to Ollama, and the identity probe's version check: the gateway's model-route allowlist. tests/test_model_calls.py records LiteLLM's calls against a fake Ollama and checks them against this; internal/gateway checks its allowlist equals it.",
   "calls": [
     {"method": "POST", "path": "/api/chat", "model_field": "model",
      "fields": ["messages", "model", "options", "stream", "think", "tools"], "options": []},
