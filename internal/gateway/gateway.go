@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -48,9 +49,13 @@ type Config struct {
 	// ModelMaxBody is the largest model request body the gateway reads to
 	// check; a larger one is refused. 0 means DefaultModelMaxBody.
 	ModelMaxBody int
-	// ModelMaxBodies is how many model request bodies may be read and
-	// checked at once; more wait their turn. 0 means DefaultModelMaxBodies.
-	ModelMaxBodies int
+	// ModelMaxCalls is how many model calls may be in flight at once, from
+	// all agents, from the start of their check to the end of the model's
+	// reply; more are refused. 0 means DefaultModelMaxCalls.
+	ModelMaxCalls int
+	// ModelMaxCallsPerAgent is how many of those one agent may hold, so no
+	// agent can use up the others' share. 0 means DefaultModelMaxCallsPerAgent.
+	ModelMaxCallsPerAgent int
 	// Tasks turns on task tokens and the sink rule. Nil: identity and
 	// registry only.
 	Tasks *TaskConfig
@@ -73,12 +78,12 @@ type Config struct {
 type Gateway struct {
 	cfg   Config
 	model *httputil.ReverseProxy
-	// modelBodies bounds the model request bodies being checked at once,
-	// and so the memory they hold.
-	modelBodies chan struct{}
-	tools       *httputil.ReverseProxy
-	agents      map[string]*httputil.ReverseProxy
-	taints      taints
+	// modelCalls bounds the model calls in flight, and so the memory their
+	// bodies hold, in all and per agent.
+	modelCalls *slots
+	tools      *httputil.ReverseProxy
+	agents     map[string]*httputil.ReverseProxy
+	taints     taints
 	// offered is the tools portcullis offered on the latest listing.
 	offered offered
 	holds   holds
@@ -91,13 +96,16 @@ func New(cfg Config) (*Gateway, error) {
 	if g.cfg.ModelMaxBody == 0 {
 		g.cfg.ModelMaxBody = DefaultModelMaxBody
 	}
-	if g.cfg.ModelMaxBodies == 0 {
-		g.cfg.ModelMaxBodies = DefaultModelMaxBodies
+	if g.cfg.ModelMaxCalls == 0 {
+		g.cfg.ModelMaxCalls = DefaultModelMaxCalls
 	}
-	if g.cfg.ModelMaxBody < 0 || g.cfg.ModelMaxBodies < 0 {
-		return nil, errors.New("model body limits must be positive")
+	if g.cfg.ModelMaxCallsPerAgent == 0 {
+		g.cfg.ModelMaxCallsPerAgent = DefaultModelMaxCallsPerAgent
 	}
-	g.modelBodies = make(chan struct{}, g.cfg.ModelMaxBodies)
+	if g.cfg.ModelMaxBody < 0 || g.cfg.ModelMaxCalls < 0 || g.cfg.ModelMaxCallsPerAgent < 0 {
+		return nil, errors.New("model limits must be positive")
+	}
+	g.modelCalls = &slots{max: g.cfg.ModelMaxCalls, perAgent: g.cfg.ModelMaxCallsPerAgent, held: map[string]int{}}
 	if cfg.Tasks != nil && !cfg.Registry.HasCatalog() {
 		return nil, errors.New("task tokens need a tools catalog in the registry")
 	}
@@ -184,13 +192,92 @@ var modelCalls = map[string]modelCall{
 // 4 MiB. Set ModelMaxBody (-model-max-body) for models with longer contexts.
 const DefaultModelMaxBody = 4 << 20
 
-// DefaultModelMaxBodies is the default number of model bodies checked at
-// once. Checking a body at the 4 MiB cap holds 40-46 MiB at its peak, the
-// test's client and fake model server included (read, decoded, re-encoded;
-// TestModelBodyMemory), so 8 at once stays under about 370 MiB, within a
-// 512 MiB budget for the gateway. Lower it, or ModelMaxBody, for a smaller
-// budget.
-const DefaultModelMaxBodies = 8
+// DefaultModelMaxCalls is the default number of model calls in flight at
+// once. A call holds its body from its check until the model's reply ends:
+// checking a body at the 4 MiB cap peaks at 40-46 MiB, the test's client and
+// fake model server included (read, decoded, re-encoded; TestModelBodyMemory),
+// and the call then keeps its encoded body, at most 4 MiB. So 8 calls stay
+// under about 370 MiB, within a 512 MiB budget for the gateway. Lower it, or
+// ModelMaxBody, for a smaller budget.
+const DefaultModelMaxCalls = 8
+
+// DefaultModelMaxCallsPerAgent is how many of those one agent may hold by
+// default: an agent's calls are one at a time per task it serves, and 2
+// leaves the rest for the others.
+const DefaultModelMaxCallsPerAgent = 2
+
+// slots counts calls in flight, in all and per agent. Full is refused at
+// once, not queued: a caller that would wait has no bound on how long.
+type slots struct {
+	mu            sync.Mutex
+	max, perAgent int
+	total         int
+	held          map[string]int
+}
+
+// take reserves a slot for agent, or reports why it can't.
+func (s *slots) take(agent string) (ok bool, why string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.held[agent] >= s.perAgent:
+		return false, fmt.Sprintf("this agent already has %d model calls in flight", s.perAgent)
+	case s.total >= s.max:
+		return false, fmt.Sprintf("%d model calls are in flight", s.max)
+	}
+	s.held[agent]++
+	s.total++
+	return true, ""
+}
+
+func (s *slots) give(agent string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.held[agent]--
+	s.total--
+	if s.held[agent] == 0 {
+		delete(s.held, agent)
+	}
+}
+
+// minBodyRate is the slowest a request body may arrive, and bodyReadBase the
+// time allowed on top: a body must be read within bodyReadBase + its limit
+// at minBodyRate, or it's refused. A caller trickling a body can't hold a
+// connection, a goroutine and its memory for longer.
+const minBodyRate = 64 << 10 // bytes a second
+
+var bodyReadBase = 5 * time.Second // a var only so tests can shorten it
+
+// readLimited reads at most max bytes of r's body, within a deadline sized
+// from max, then clears the deadline so a long reply isn't cut. A body over
+// max is an error; so is one that can't be read in time.
+func readLimited(w http.ResponseWriter, r *http.Request, max int) ([]byte, error) {
+	rc := http.NewResponseController(w)
+	if err := rc.SetReadDeadline(time.Now().Add(bodyReadBase + time.Duration(max/minBodyRate)*time.Second)); err != nil {
+		return nil, fmt.Errorf("the read can't be bounded: %w", err) // fail closed
+	}
+	defer rc.SetReadDeadline(time.Time{})
+	body, err := io.ReadAll(io.LimitReader(r.Body, int64(max)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > max {
+		return nil, errTooLarge
+	}
+	return body, nil
+}
+
+var errTooLarge = errors.New("too large")
+
+// readFailed denies a request whose body couldn't be read: too large, or not
+// in time.
+func readFailed(rec *recordState, err error, what string) {
+	if errors.Is(err, errTooLarge) {
+		rec.deny(http.StatusRequestEntityTooLarge, CodeRequestTooLarge, what)
+		return
+	}
+	rec.deny(http.StatusRequestTimeout, CodeBodyUnreadable, "the request body wasn't read in time, or couldn't be read")
+}
 
 // clip bounds a caller-written value (a path, a model name) for the audit,
 // as refused destinations are (bounded).
@@ -217,6 +304,17 @@ func (g *Gateway) checkModel(r *http.Request, agent *registry.Agent, rec *record
 		return refuse(http.StatusForbidden, CodeModelRoute, r.Method+" "+clip(r.URL.Path)+" isn't served on the model route")
 	}
 	if call.modelField == "" {
+		// Nothing is cleaned: a body on a call that has none is refused.
+		if r.ContentLength > 0 {
+			return refuse(http.StatusBadRequest, CodeModelRequest, "this call takes no body")
+		}
+		if r.ContentLength < 0 { // chunked: read one byte to see
+			b, err := readLimited(rec.w, r, 0)
+			if err != nil || len(b) > 0 {
+				return refuse(http.StatusBadRequest, CodeModelRequest, "this call takes no body")
+			}
+		}
+		r.Body, r.ContentLength = http.NoBody, 0
 		return r, true
 	}
 	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
@@ -228,16 +326,10 @@ func (g *Gateway) checkModel(r *http.Request, agent *registry.Agent, rec *record
 		return refuse(http.StatusRequestEntityTooLarge, CodeRequestTooLarge,
 			fmt.Sprintf("model requests over %d bytes aren't inspected", max))
 	}
-	select { // at most ModelMaxBodies bodies in memory at once
-	case g.modelBodies <- struct{}{}:
-		defer func() { <-g.modelBodies }()
-	case <-r.Context().Done():
-		return refuse(http.StatusServiceUnavailable, CodeModelRequest, "gave up waiting to be checked")
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, int64(max)+1))
-	if err != nil || len(body) > max {
-		return refuse(http.StatusRequestEntityTooLarge, CodeRequestTooLarge,
-			fmt.Sprintf("model requests over %d bytes aren't inspected", max))
+	body, err := readLimited(rec.w, r, max)
+	if err != nil {
+		readFailed(rec, err, fmt.Sprintf("model requests over %d bytes aren't inspected", max))
+		return nil, false
 	}
 	// Ollama decodes with encoding/json, which matches keys regardless of
 	// case: "Model" beside "model" would be two models to two parsers.
@@ -348,9 +440,9 @@ func (s *recordState) denyAs(status int, code, reason, told string) {
 // readBody reads a request body the gateway must inspect and puts it back for
 // forwarding. Too large to inspect is a denial (I8).
 func readBody(r *http.Request, rec *recordState) ([]byte, bool) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxToolBody+1))
-	if err != nil || len(body) > maxToolBody {
-		rec.deny(http.StatusRequestEntityTooLarge, CodeRequestTooLarge, "request too large to inspect")
+	body, err := readLimited(rec.w, r, maxToolBody)
+	if err != nil {
+		readFailed(rec, err, "request too large to inspect")
 		return nil, false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
@@ -365,6 +457,10 @@ type recorder struct {
 }
 
 func (r *recorder) WriteHeader(code int) { r.status = code; r.ResponseWriter.WriteHeader(code) }
+
+// Unwrap lets http.ResponseController reach the connection (read deadlines).
+func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (r *recorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
@@ -466,7 +562,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		r.Header.Del(tasktoken.Header) // the model never sees task tokens
-		var ok bool
+		ok, why := g.modelCalls.take(agent.Name)
+		if !ok {
+			rw.Header().Set("Retry-After", "1")
+			deny(http.StatusTooManyRequests, CodeModelBusy, why)
+			return
+		}
+		defer g.modelCalls.give(agent.Name) // held until the model's reply ends
 		if r, ok = g.checkModel(r, agent, st); !ok {
 			return
 		}

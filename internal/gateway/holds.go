@@ -383,7 +383,7 @@ func (g *Gateway) serveApprover(w http.ResponseWriter, r *http.Request, a *regis
 		st.deny(http.StatusMethodNotAllowed, CodeRequestMethod, "POST only")
 		return
 	}
-	approve, err := readDecision(r)
+	approve, err := readDecision(w, r)
 	if err != nil {
 		st.deny(http.StatusBadRequest, CodeBadDecision, "a decision is {\"approve\": true|false}: "+err.Error())
 		return
@@ -434,10 +434,10 @@ func listWait(r *http.Request) (time.Duration, error) {
 }
 
 // readDecision reads {"approve": true|false}, and nothing else.
-func readDecision(r *http.Request) (bool, error) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxDecisionBody+1))
-	if err != nil || len(body) > maxDecisionBody {
-		return false, errors.New("too large")
+func readDecision(w http.ResponseWriter, r *http.Request) (bool, error) {
+	body, err := readLimited(w, r, maxDecisionBody)
+	if err != nil {
+		return false, err
 	}
 	if err := strictjson.CheckFields(body, strictjson.Fields{"approve"}); err != nil {
 		return false, err

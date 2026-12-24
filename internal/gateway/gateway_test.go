@@ -1019,3 +1019,159 @@ func TestModelBodyMemory(t *testing.T) {
 		t.Fatalf("checking one body held %d MiB", held>>20)
 	}
 }
+
+// h2client is client over HTTP/2.
+func (e *env) h2client(as spiffeid.ID) *http.Client {
+	src := e.ca.For(e.t, as)
+	return &http.Client{Transport: &http.Transport{
+		TLSClientConfig:   tlsconfig.MTLSClientConfig(src, src, tlsconfig.AuthorizeID(e.gwID)),
+		ForceAttemptHTTP2: true,
+	}}
+}
+
+// shortReads shortens the body read deadline for a test.
+func shortReads(t *testing.T, d time.Duration) {
+	old := bodyReadBase
+	bodyReadBase = d
+	t.Cleanup(func() { bodyReadBase = old })
+}
+
+// slowChat starts a chat whose body stops after its first bytes, and returns
+// a channel with the status it ends with.
+func slowChat(t *testing.T, e *env, c *http.Client) chan int {
+	t.Helper()
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { pw.Close() })
+	req, _ := http.NewRequest("POST", e.gwURL+"/model/api/chat", pr)
+	out := make(chan int, 1)
+	go func() {
+		resp, err := c.Do(req)
+		if err != nil {
+			out <- 0
+			return
+		}
+		resp.Body.Close()
+		out <- resp.StatusCode
+	}()
+	_, _ = pw.Write([]byte(`{"model":`))
+	return out
+}
+
+// An agent sending bodies slowly holds only its own share of model calls:
+// another agent's chat is served at once, the slow agent's next call is
+// refused at once, and the slow bodies are refused when their read deadline
+// passes, after which the agent is served again. Over HTTP/1.1 and HTTP/2.
+func TestASlowAgentCantStarveTheOthers(t *testing.T) {
+	shortReads(t, 500*time.Millisecond)
+	for name, client := range map[string]func(*env, spiffeid.ID) *http.Client{
+		"HTTP/1.1": (*env).client, "HTTP/2": (*env).h2client,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setupWith(t, func(c *Config) { c.ModelMaxBody = 1 << 10 })
+			slow, planner := client(e, id(t, "agent", "researcher")), client(e, id(t, "agent", "planner"))
+			first, second := slowChat(t, e, slow), slowChat(t, e, slow)
+			time.Sleep(100 * time.Millisecond) // both have their slots
+			start := time.Now()
+			if status, _ := e.do(planner, "POST", "/model/api/chat", chatBody); status != http.StatusOK || time.Since(start) > 2*time.Second {
+				t.Fatalf("the planner waited %s, status %d", time.Since(start), status)
+			}
+			if status, _ := e.do(slow, "POST", "/model/api/chat", chatBody); status != http.StatusTooManyRequests {
+				t.Fatalf("a third call from the slow agent: status %d", status)
+			}
+			if a := e.lastAudit(); a.Code != CodeModelBusy {
+				t.Fatalf("audit = %+v", a)
+			}
+			for _, ch := range []chan int{first, second} {
+				select {
+				case status := <-ch:
+					if status != http.StatusRequestTimeout && status != 0 {
+						t.Fatalf("a slow body ended with status %d", status)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("a slow body wasn't cut off at its read deadline")
+				}
+			}
+			if status, _ := e.do(slow, "POST", "/model/api/chat", chatBody); status != http.StatusOK {
+				t.Fatalf("after the slow bodies, the agent's chat: status %d", status)
+			}
+		})
+	}
+}
+
+// A call holds its slot until the model's reply ends, not only while it's
+// checked: the in-flight cap bounds the bodies held while the model works.
+func TestACallHoldsItsSlotUntilTheReplyEnds(t *testing.T) {
+	e := setupWith(t, func(c *Config) { c.ModelMaxCalls = 1 })
+	release := make(chan struct{})
+	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		<-release
+		fmt.Fprint(w, "ok")
+	}
+	done := make(chan int, 1)
+	go func() {
+		status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody)
+		done <- status
+	}()
+	for e.model.count() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if status, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/model/api/chat", chatBody); status != http.StatusTooManyRequests {
+		close(release)
+		t.Fatalf("a second call while the first was with the model: status %d", status)
+	}
+	close(release)
+	if status := <-done; status != http.StatusOK {
+		t.Fatalf("the first call: status %d", status)
+	}
+	if status, _ := e.do(e.client(id(t, "agent", "planner")), "POST", "/model/api/chat", chatBody); status != http.StatusOK {
+		t.Fatalf("after the first call ended: status %d", status)
+	}
+}
+
+// The read deadline covers the request body only: a reply that streams for
+// longer than it reaches the agent whole.
+func TestALongReplyOutlivesTheReadDeadline(t *testing.T) {
+	shortReads(t, 100*time.Millisecond)
+	for name, client := range map[string]func(*env, spiffeid.ID) *http.Client{
+		"HTTP/1.1": (*env).client, "HTTP/2": (*env).h2client,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+				for i := 0; i < 4; i++ {
+					fmt.Fprintf(w, "chunk %d\n", i)
+					w.(http.Flusher).Flush()
+					time.Sleep(200 * time.Millisecond)
+				}
+			}
+			status, body := e.do(client(e, id(t, "agent", "researcher")), "POST", "/model/api/chat",
+				`{"model":"`+testModel+`","messages":[],"stream":true}`)
+			if status != http.StatusOK || strings.Count(body, "chunk") != 4 {
+				t.Fatalf("status %d, body %q", status, body)
+			}
+		})
+	}
+}
+
+// A call that takes no body is refused with one, declared or chunked.
+func TestABodyOnTheVersionCallIsRefused(t *testing.T) {
+	e := setup(t)
+	c := e.client(id(t, "agent", "researcher"))
+	if status, _ := e.do(c, "GET", "/model/api/version", "x"); status != http.StatusBadRequest {
+		t.Fatalf("a declared body: status %d", status)
+	}
+	req, _ := http.NewRequest("GET", e.gwURL+"/model/api/version", io.MultiReader(strings.NewReader(strings.Repeat("x", 5<<20))))
+	resp, err := c.Do(req)
+	if err == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("a chunked body: status %d", resp.StatusCode)
+		}
+	}
+	if e.model.count() != 0 {
+		t.Fatal("a body reached the model server")
+	}
+	if status, _ := e.do(c, "GET", "/model/api/version", ""); status != http.StatusOK || e.model.count() != 1 {
+		t.Fatalf("no body: status %d", status)
+	}
+}
