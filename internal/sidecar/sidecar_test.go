@@ -130,3 +130,33 @@ func TestRequireLoopback(t *testing.T) {
 		}
 	}
 }
+
+// The sidecar reaches the gateway over HTTP/2, which the gateway offers (as
+// ListenAndServeTLS does): what the gateway's tests exercise over HTTP/2 is
+// what agents' traffic is.
+func TestTheSidecarReachesTheGatewayOverHTTP2(t *testing.T) {
+	ca := testpki.NewCA(t, "garrison.test")
+	_, gwID, agentID, _ := ids(t)
+	gwSrc := ca.For(t, gwID)
+	cfg := tlsconfig.MTLSServerConfig(gwSrc, gwSrc, tlsconfig.AuthorizeAny())
+	cfg.NextProtos = []string{"h2", "http/1.1"}
+	var proto int
+	gateway := serveTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proto = r.ProtoMajor
+	}), cfg)
+	agentSrc := ca.For(t, agentID)
+	h, err := Proxy(gateway, ToGateway(tlsconfig.MTLSClientConfig(agentSrc, agentSrc, tlsconfig.AuthorizeID(gwID))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := httptest.NewServer(h)
+	defer local.Close()
+	resp, err := http.Post(local.URL+"/model/api/chat", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if proto != 2 {
+		t.Fatalf("the gateway saw HTTP/%d", proto)
+	}
+}
