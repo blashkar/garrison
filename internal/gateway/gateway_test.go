@@ -687,10 +687,16 @@ func TestAStoppedGatewayRecordsTheRequestsInFlight(t *testing.T) {
 	e.gwURL = "https://" + ln.Addr().String()
 	got := make(chan int, 1)
 	go func() {
-		status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/x", "{}")
+		status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody)
 		got <- status
 	}()
-	<-arrived
+	select {
+	case <-arrived:
+	case status := <-got:
+		t.Fatalf("the call never reached the model: status %d", status)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call never reached the model")
+	}
 	stop()
 	time.Sleep(100 * time.Millisecond)
 	close(release)
@@ -706,6 +712,9 @@ func TestAStoppedGatewayRecordsTheRequestsInFlight(t *testing.T) {
 	}
 	if status := <-got; status != http.StatusOK {
 		t.Fatalf("the request in flight: status %d", status)
+	}
+}
+
 // testModel is the model the test registry gives the planner and researcher.
 const testModel = "test-model:1b"
 
@@ -1350,5 +1359,44 @@ func TestABodyOnTheVersionCallIsRefused(t *testing.T) {
 	}
 	if status, _ := e.do(c, "GET", "/model/api/version", ""); status != http.StatusOK || e.model.count() != 1 {
 		t.Fatalf("no body: status %d", status)
+	}
+}
+
+// While the gateway stops, a body still trickling in is cut at its read
+// deadline, its caller gets the answer, and the stop doesn't wait on it.
+func TestASlowBodyIsAnsweredWhileTheGatewayStops(t *testing.T) {
+	shortReads(t, 300*time.Millisecond)
+	e := setup(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", e.gwTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	srv := &http.Server{Handler: e.gw, ErrorLog: log.New(io.Discard, "", 0)}
+	ran := make(chan error, 1)
+	go func() { ran <- serve.Run(ctx, srv, func() error { return srv.Serve(ln) }, 5*time.Second) }()
+	e.gwURL = "https://" + ln.Addr().String()
+	slow := slowChat(t, e, e.client(id(t, "agent", "researcher")))
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	stop()
+	select {
+	case status := <-slow:
+		if status != http.StatusRequestTimeout {
+			t.Fatalf("the slow body: status %d", status)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("no answer to the slow body while stopping")
+	}
+	select {
+	case err := <-ran:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("the stop waited on the slow body")
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("stopping took %s", d)
 	}
 }
