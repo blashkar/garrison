@@ -13,10 +13,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/blashkar/portcullis/engine"
@@ -28,6 +26,7 @@ import (
 	"github.com/blashkar/garrison/internal/gateway"
 	"github.com/blashkar/garrison/internal/registry"
 	"github.com/blashkar/garrison/internal/scope"
+	"github.com/blashkar/garrison/internal/serve"
 	"gopkg.in/yaml.v3"
 )
 
@@ -64,7 +63,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := serve.SignalContext(context.Background()) // a second signal stops at once
 	defer stop()
 
 	src, err := workloadapi.NewX509Source(ctx, workloadapi.WithClientOptions(workloadapi.WithAddr(*socket)))
@@ -153,17 +152,10 @@ func run() error {
 		TLSConfig:         tlsconfig.MTLSServerConfig(src, src, tlsconfig.AuthorizeMemberOf(reg.TrustDomain)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdown)
-	}()
 	slog.Info("gateway listening", "addr", *listen, "id", svid.ID, "agents", reg.Names(), "tasks", *tasks, "portcullis", *portcullisConfig != "", "guard", *guard, "approvals", *approvals)
-	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	// On a signal, requests in flight finish (or are canceled after the
+	// grace) and write their completion records before the audit log closes.
+	return serve.Run(ctx, srv, func() error { return srv.ListenAndServeTLS("", "") }, serve.Grace)
 }
 
 // taskConfig sets up task tokens. The signing key is generated here and never

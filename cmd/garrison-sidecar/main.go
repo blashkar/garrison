@@ -4,20 +4,18 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/workloadapi"
 
+	"github.com/blashkar/garrison/internal/serve"
 	"github.com/blashkar/garrison/internal/sidecar"
 )
 
@@ -45,7 +43,7 @@ func run() error {
 		return fmt.Errorf("-gateway-id: %w", err)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := serve.SignalContext(context.Background()) // a second signal stops at once
 	defer stop()
 	src, err := workloadapi.NewX509Source(ctx, workloadapi.WithClientOptions(workloadapi.WithAddr(*socket)))
 	if err != nil {
@@ -77,28 +75,16 @@ func run() error {
 		})
 	}
 
-	errs := make(chan error, len(servers))
+	// Both servers stop together: if one fails, or on a signal, requests in
+	// flight finish (or are canceled after the grace) before the sidecar exits.
+	var all []serve.Server
 	for _, s := range servers {
-		go func() {
-			var err error
-			if s.TLSConfig != nil {
-				err = s.ListenAndServeTLS("", "")
-			} else {
-				err = s.ListenAndServe()
-			}
-			if !errors.Is(err, http.ErrServerClosed) {
-				errs <- err
-			}
-		}()
+		listen := s.ListenAndServe
+		if s.TLSConfig != nil {
+			listen = func() error { return s.ListenAndServeTLS("", "") }
+		}
+		all = append(all, serve.Server{HTTP: s, Listen: listen})
 	}
 	slog.Info("sidecar ready", "id", svid.ID, "outbound", *outbound, "inbound", *inbound)
-	select {
-	case err := <-errs:
-		return err
-	case <-ctx.Done():
-		for _, s := range servers {
-			_ = s.Close()
-		}
-		return nil
-	}
+	return serve.RunAll(ctx, all, serve.Grace)
 }
