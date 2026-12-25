@@ -32,7 +32,9 @@ until spire healthcheck >/dev/null 2>&1; do
 done
 
 # Files are written whole and then renamed, so an agent starting meanwhile
-# never reads half of one.
+# never reads half of one. Each workload's SPIRE agent mounts only its own
+# folder: its config (with its join token) and the trust bundle, never
+# another workload's token.
 spire bundle show -format pem > "$STATE/bundle.pem.new"
 mv "$STATE/bundle.pem.new" "$STATE/bundle.pem"
 
@@ -54,7 +56,12 @@ for w in $WORKLOADS; do
     state="enrolled"
   fi
 
-  cat > "$STATE/$w.conf.new" <<EOF
+  mkdir -p "$STATE/$w" && chmod 755 "$STATE/$w"
+  cp "$STATE/bundle.pem" "$STATE/$w/bundle.pem.new"
+  chmod 644 "$STATE/$w/bundle.pem.new"
+  mv "$STATE/$w/bundle.pem.new" "$STATE/$w/bundle.pem"
+  rm -f "$STATE/$w.conf" # the old layout, one folder for all
+  cat > "$STATE/$w/$w.conf.new" <<EOF
 agent {
     data_dir = "/run/spire/data"
     log_level = "WARN"
@@ -71,7 +78,7 @@ plugins {
     WorkloadAttestor "unix" { plugin_data {} }
 }
 EOF
-  chmod 644 "$STATE/$w.conf.new"
-  mv "$STATE/$w.conf.new" "$STATE/$w.conf"
+  chmod 644 "$STATE/$w/$w.conf.new"
+  mv "$STATE/$w/$w.conf.new" "$STATE/$w/$w.conf"
   echo "$state $w as $id"
 done
