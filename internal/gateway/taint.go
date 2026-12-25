@@ -61,24 +61,40 @@ type held struct {
 
 // keep adds tt to what h holds: it replaces an expired taint of its kind, or
 // one that only reached the holder when tt is the holder's own read, and
-// otherwise extends it to last as long as tt. Callers hold mu.
+// otherwise extends it to last as long as tt. Either way the reads behind
+// it are merged: those still live last as long as the taint now does, and
+// those that have expired stay, with their own expiry, so a reply that began
+// while they were live still passes them on. Callers hold mu.
 func (h *held) keep(tt taint, now time.Time) {
 	slot := &h.untrusted
 	if tt.byEngine {
 		slot = &h.engine
 	}
-	if !(*slot).liveAt(now) || (tt.via == "" && (*slot).via != "") {
-		c := tt
-		c.reads = slices.Clone(tt.reads)
-		if old := *slot; old.liveAt(now) {
+	old := *slot
+	var c taint
+	if !old.liveAt(now) || (tt.via == "" && old.via != "") {
+		c = tt
+		if old.liveAt(now) {
 			c.until = later(c.until, old.until)
-			c.reads = addReads(c.reads, old.reads)
 		}
-		*slot = &c
-		return
+	} else {
+		c = *old
+		c.until = later(c.until, tt.until)
 	}
-	(*slot).until = later((*slot).until, tt.until)
-	(*slot).reads = addReads((*slot).reads, tt.reads)
+	c.reads = nil
+	if old != nil {
+		c.reads = slices.Clone(old.reads)
+	}
+	for i := range c.reads {
+		if now.Before(c.reads[i].until) {
+			c.reads[i].until = c.until
+		}
+	}
+	for _, r := range tt.reads {
+		r.until = c.until
+		c.reads = addReads(c.reads, []readAt{r})
+	}
+	*slot = &c
 }
 
 // keepOnTask keeps tt on task entry e until at least the task's tokens end:
@@ -86,6 +102,38 @@ func (h *held) keep(tt taint, now time.Time) {
 func (e *taskTaint) keepOnTask(tt taint, now time.Time) {
 	tt.until = later(tt.until, e.until)
 	e.keep(tt, now)
+}
+
+// passOn is the taint that hs pass on at at, one per kind (untrusted output
+// first): the first live taint of each kind, lasting as long as the latest,
+// with the reads of every source of that kind live at at. Whatever passes
+// taint on (a message, a reply, a task keeping what it found) uses it, so no
+// source's reads are lost. Callers hold mu.
+func passOn(at time.Time, hs ...*held) []taint {
+	var out []taint
+	for _, engine := range []bool{false, true} {
+		var c *taint
+		for _, h := range hs {
+			tt := h.untrusted
+			if engine {
+				tt = h.engine
+			}
+			if !tt.liveAt(at) {
+				continue
+			}
+			if c == nil {
+				cp := *tt
+				cp.reads = nil
+				c = &cp
+			}
+			c.until = later(c.until, tt.until)
+			c.reads = addReads(c.reads, tt.readsAt(at))
+		}
+		if c != nil {
+			out = append(out, *c)
+		}
+	}
+	return out
 }
 
 // best is h's taint that applies at now, untrusted output first, or nil.
@@ -132,17 +180,20 @@ type taint struct {
 	reads []readAt
 }
 
-// readAt is the earliest read by one agent behind a taint: when, and whether
-// any of its reads has values that aren't kept for provenance (the engine's
-// finding in a result the registry trusts).
+// readAt is the earliest read by one agent behind a taint: when, whether any
+// of its reads has values that aren't kept for provenance (the engine's
+// finding in a result the registry trusts), and until when it's behind the
+// taint.
 type readAt struct {
 	agent  string
 	at     time.Time
 	unkept bool
+	until  time.Time
 }
 
-// addReads adds rs to reads, keeping one per agent: its earliest read, and
-// whether any of its reads has values that aren't kept.
+// addReads adds rs to reads, keeping one per agent: its earliest read,
+// whether any of its reads has values that aren't kept, and the latest
+// expiry.
 func addReads(reads []readAt, rs []readAt) []readAt {
 	for _, r := range rs {
 		i := slices.IndexFunc(reads, func(e readAt) bool { return e.agent == r.agent })
@@ -154,8 +205,23 @@ func addReads(reads []readAt, rs []readAt) []readAt {
 			reads[i].at = r.at
 		}
 		reads[i].unkept = reads[i].unkept || r.unkept
+		reads[i].until = later(reads[i].until, r.until)
 	}
 	return reads
+}
+
+// readsAt is the reads behind tt that are live at at.
+func (tt *taint) readsAt(at time.Time) []readAt {
+	if tt == nil {
+		return nil
+	}
+	var out []readAt
+	for _, r := range tt.reads {
+		if at.Before(r.until) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func (tt *taint) liveAt(now time.Time) bool { return tt != nil && now.Before(tt.until) }
@@ -260,7 +326,7 @@ func (t *taints) readIn(gen uint64, agent, tool, task string, now time.Time, ttl
 func (t *taints) readLocked(agent, tool, task string, now time.Time, ttl time.Duration, byEngine, unkept bool) {
 	t.prune(now)
 	tt := taint{agent: agent, tool: tool, task: task, at: now, until: now.Add(ttl), byEngine: byEngine,
-		reads: []readAt{{agent, now, unkept}}}
+		reads: []readAt{{agent, now, unkept, now.Add(ttl)}}}
 	t.rec(agent).keep(tt, now)
 	e := t.task(task, now, ttl)
 	e.members[agent] = true
@@ -283,24 +349,10 @@ func (t *taints) message(caller, target, task string, now time.Time, ttl time.Du
 	if t.ingress[target] {
 		return
 	}
-	src := best(now, &t.rec(caller).held, &t.task(task, now, ttl).held)
-	if src == nil {
-		return
+	for _, tt := range passOn(now, &t.rec(caller).held, &t.task(task, now, ttl).held) {
+		tt.via, tt.until = "a message from "+caller+" under "+task, now.Add(ttl)
+		t.rec(target).keep(tt, now)
 	}
-	tt := *src
-	tt.via, tt.until = "a message from "+caller+" under "+task, now.Add(ttl)
-	t.rec(target).keep(tt, now)
-}
-
-// best is the taint of hs that applies at now, untrusted output first, or nil.
-func best(now time.Time, hs ...*held) *taint {
-	var b *taint
-	for _, h := range hs {
-		if tt := h.best(now); tt != nil && (b == nil || (b.byEngine && !tt.byEngine)) {
-			b = tt
-		}
-	}
-	return b
 }
 
 // replyWatch is what a reply in flight needs to apply rule 3: the target's
@@ -328,27 +380,26 @@ func (t *taints) watch(caller, target, task string, now time.Time, ttl time.Dura
 
 // reply taints the caller of a reply in flight (rule 3) if the target, or
 // the task, was tainted at any time since the reply began: a taint counts if
-// it lasted past the reply's start, even if it has expired by now.
+// it lasted past the reply's start, even if it has expired by now, and so do
+// the reads behind it.
 func (t *taints) reply(w *replyWatch, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if w.gen != t.gen || t.ingress[w.caller] {
 		return
 	}
-	src := best(w.start, &w.targetRec.held, &w.taskRec.held)
-	if src == nil {
-		return
+	for _, tt := range passOn(w.start, &w.targetRec.held, &w.taskRec.held) {
+		tt.via, tt.until = "a reply from "+w.target+" under "+w.task, now.Add(w.ttl)
+		t.rec(w.caller).keep(tt, now)
 	}
-	tt := *src
-	tt.via, tt.until = "a reply from "+w.target+" under "+w.task, now.Add(w.ttl)
-	t.rec(w.caller).keep(tt, now)
 }
 
 // get reports whether a call by agent under task is tainted, and by what:
 // the agent's own taint, the task's, or another member's, whichever ranks
-// highest. A taint found through a member is copied onto the task, so the
-// task stays tainted until that taint expires or a reset clears it, even
-// once the member's own taint has ended.
+// highest. Every taint found, of each kind, is copied onto the task with the
+// reads behind it, so the task stays tainted, and keeps those reads, until
+// that taint expires or a reset clears it, even once the member's own taint
+// has ended.
 func (t *taints) get(agent, task string, now time.Time) (taint, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -361,16 +412,18 @@ func (t *taints) get(agent, task string, now time.Time) (taint, bool) {
 			cands = append(cands, &t.rec(m).held)
 		}
 	}
-	b := best(now, cands...)
-	if b == nil {
+	found := passOn(now, cands...)
+	if len(found) == 0 {
 		return taint{}, false
 	}
 	if e != nil {
-		// A taint found through an agent stays on the task while it lasts:
-		// waiting for the agent's own taint to expire mustn't clear a call.
-		e.keepOnTask(*b, now)
+		// What's found stays on the task while it lasts: waiting for an
+		// agent's own taint to expire mustn't clear a call, or lose a read.
+		for _, tt := range found {
+			e.keepOnTask(tt, now)
+		}
 	}
-	return *b, true
+	return found[0], true
 }
 
 // members returns the agents that have acted under task.
@@ -400,11 +453,8 @@ func (t *taints) readers(agent, task string, now time.Time) (reads []readAt) {
 		}
 	}
 	for _, h := range cands {
-		for _, tt := range []*taint{h.untrusted, h.engine} {
-			if tt.liveAt(now) {
-				reads = addReads(reads, tt.reads)
-			}
-		}
+		reads = addReads(reads, h.untrusted.readsAt(now))
+		reads = addReads(reads, h.engine.readsAt(now))
 	}
 	return reads
 }

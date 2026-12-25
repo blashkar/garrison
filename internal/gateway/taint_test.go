@@ -3,15 +3,16 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -201,7 +202,14 @@ func TestAReplyFromBeforeAResetMarksNothing(t *testing.T) {
 
 // ref is a deliberately naive model of the rules as ADR-0009 states them,
 // written from the rules, not from taints: every grant of taint is kept in a
-// list with its expiry, and each question is answered by scanning them.
+// list with its expiry and the reads behind it, and each question is
+// answered by scanning them.
+//
+// A holder's grants of one kind form runs: a grant given while an earlier
+// one is live continues its run, which then lasts as long as its latest
+// grant. A read behind a grant stays behind the holder's taint until its
+// run ends; a read is named by agent, with the earliest time and whether any
+// of its values aren't kept.
 type ref struct {
 	ingress map[string]bool
 	grants  map[string][]grant // agent -> taints it was given
@@ -210,8 +218,15 @@ type ref struct {
 }
 
 type grant struct {
-	until    time.Time
-	byEngine bool
+	at, until time.Time
+	byEngine  bool
+	reads     []refRead
+}
+
+type refRead struct {
+	agent  string
+	at     time.Time
+	unkept bool
 }
 
 type refTask struct {
@@ -266,8 +281,91 @@ func live(at time.Time, gs ...[]grant) (any, engineOnly bool) {
 	return any, any && engineOnly
 }
 
-func (r *ref) give(agent string, now time.Time, byEngine bool) {
-	r.grants[agent] = append(r.grants[agent], grant{now.Add(ttl), byEngine})
+func (r *ref) give(agent string, now time.Time, byEngine bool, reads []refRead) {
+	r.grants[agent] = append(r.grants[agent], grant{now, now.Add(ttl), byEngine, reads})
+}
+
+// entries is the reads behind gs's grants of one kind, by agent: the
+// earliest time, whether any is unkept, and when the last run holding one
+// ends.
+func entries(gs []grant, byEngine bool) map[string]refEntry {
+	out := map[string]refEntry{}
+	var run []grant
+	var end time.Time
+	flush := func() {
+		for _, g := range run {
+			for _, rd := range g.reads {
+				e, ok := out[rd.agent]
+				if !ok || rd.at.Before(e.at) {
+					e.at = rd.at
+				}
+				e.unkept = e.unkept || rd.unkept
+				if end.After(e.until) {
+					e.until = end
+				}
+				out[rd.agent] = e
+			}
+		}
+		run = nil
+	}
+	for _, g := range gs {
+		if g.byEngine != byEngine {
+			continue
+		}
+		if len(run) > 0 && !g.at.Before(end) {
+			flush()
+		}
+		if len(run) == 0 || g.until.After(end) {
+			end = g.until
+		}
+		run = append(run, g)
+	}
+	flush()
+	return out
+}
+
+type refEntry struct {
+	at, until time.Time
+	unkept    bool
+}
+
+// passed is, for each kind live at at among gs, the reads behind it then,
+// and the latest expiry of its grants.
+func passed(at time.Time, gs ...[]grant) map[bool]struct {
+	reads []refRead
+	until time.Time
+} {
+	out := map[bool]struct {
+		reads []refRead
+		until time.Time
+	}{}
+	for _, eng := range []bool{false, true} {
+		var reads []refRead
+		var until time.Time
+		live := false
+		for _, g := range gs {
+			for _, e := range g {
+				if e.byEngine == eng && at.Before(e.until) {
+					live = true
+					if e.until.After(until) {
+						until = e.until
+					}
+				}
+			}
+			for a, en := range entries(g, eng) {
+				if at.Before(en.until) {
+					reads = append(reads, refRead{a, en.at, en.unkept})
+				}
+			}
+		}
+		if live {
+			out[eng] = struct {
+				reads []refRead
+				until time.Time
+			}{reads, until}
+		}
+	}
+	return out
 }
 
 func (r *ref) join(task, agent string, now time.Time) {
@@ -278,19 +376,20 @@ func (r *ref) join(task, agent string, now time.Time) {
 	}
 }
 
-func (r *ref) read(agent, task string, now time.Time, byEngine bool) {
+func (r *ref) read(agent, task string, now time.Time, byEngine, unkept bool) {
 	r.prune(now)
 	tk := r.task(task, now)
-	r.give(agent, now, byEngine)
+	reads := []refRead{{agent, now, unkept}}
+	r.give(agent, now, byEngine, reads)
 	tk.members[agent] = true
 	until := now.Add(ttl) // a task's taint lasts at least as long as its tokens
 	if tk.until.After(until) {
 		until = tk.until
 	}
-	tk.grants = append(tk.grants, grant{until, byEngine})
+	tk.grants = append(tk.grants, grant{now, until, byEngine, reads})
 	for m := range tk.members {
 		if m != agent {
-			r.give(m, now, byEngine)
+			r.give(m, now, byEngine, reads)
 		}
 	}
 }
@@ -301,8 +400,8 @@ func (r *ref) message(caller, target, task string, now time.Time) {
 	if r.ingress[target] {
 		return
 	}
-	if any, eng := live(now, r.grants[caller], tk.grants); any {
-		r.give(target, now, eng)
+	for eng, p := range passed(now, r.grants[caller], tk.grants) {
+		r.give(target, now, eng, p.reads)
 	}
 }
 
@@ -320,8 +419,8 @@ func (r *ref) reply(w *refWatch, now time.Time) {
 	}
 	// Grants the target got before or during the reply, live at its start or
 	// after: any that lasted past the start.
-	if any, eng := live(w.start, r.grants[w.target], *w.taskGrants); any {
-		r.give(w.caller, now, eng)
+	for eng, p := range passed(w.start, r.grants[w.target], *w.taskGrants) {
+		r.give(w.caller, now, eng, p.reads)
 	}
 }
 
@@ -336,20 +435,47 @@ func (r *ref) get(agent, task string, now time.Time) (bool, bool) {
 		}
 	}
 	any, eng := live(now, gs...)
-	if any && tk != nil {
-		// What's found stays on the task while the task lasts: until the
-		// later of when the taint found ends and when the task does.
-		until := tk.until
-		for _, g := range gs {
-			for _, e := range g {
-				if now.Before(e.until) && e.byEngine == eng && e.until.After(until) {
-					until = e.until
-				}
+	if tk != nil {
+		// What's found, of each kind, stays on the task with its reads while
+		// the task lasts: until the later of when the taint found ends and
+		// when the task does.
+		for k, p := range passed(now, gs...) {
+			until := tk.until
+			if p.until.After(until) {
+				until = p.until
 			}
+			tk.grants = append(tk.grants, grant{now, until, k, p.reads})
 		}
-		tk.grants = append(tk.grants, grant{until, eng})
 	}
 	return any, eng
+}
+
+// readers is the reads behind a call by agent under task, as the rules say.
+func (r *ref) readers(agent, task string, now time.Time) map[string]refRead {
+	gs := [][]grant{r.grants[agent]}
+	if tk := r.tasks[task]; tk != nil {
+		gs = append(gs, tk.grants)
+		for m := range tk.members {
+			gs = append(gs, r.grants[m])
+		}
+	}
+	out := map[string]refRead{}
+	for _, g := range gs {
+		for _, eng := range []bool{false, true} {
+			for a, en := range entries(g, eng) {
+				if !now.Before(en.until) {
+					continue
+				}
+				e, ok := out[a]
+				if !ok || en.at.Before(e.at) {
+					e.at = en.at
+				}
+				e.agent, e.unkept = a, e.unkept || en.unkept
+				out[a] = e
+			}
+		}
+	}
+	return out
 }
 
 func (r *ref) reset() {
@@ -379,8 +505,9 @@ func TestTaintsAgreeWithTheRules(t *testing.T) {
 				now = now.Add(time.Duration(rng.Int63n(int64(ttl / 2))))
 			case op == 1:
 				a, k, eng := pick(agents[1:]), pick(tasks), rng.Intn(3) == 0
-				ts.read(a, "tool", k, now, ttl, eng)
-				rf.read(a, k, now, eng)
+				unkept := eng && rng.Intn(2) == 0 // only an engine finding in a trusted result
+				ts.readIn(ts.generation(), a, "tool", k, now, ttl, eng, unkept)
+				rf.read(a, k, now, eng, unkept)
 			case op <= 4:
 				a, k := pick(agents), pick(tasks)
 				ts.join(k, a, now, ttl)
@@ -415,6 +542,13 @@ func TestTaintsAgreeWithTheRules(t *testing.T) {
 				if got != want || (got && tt.byEngine != wantEngine) {
 					t.Fatalf("seed %d step %d: get(%s, %s) = %v (engine %v), the rules say %v (engine %v)",
 						seed, step, a, k, got, tt.byEngine, want, wantEngine)
+				}
+				gotReads := map[string]refRead{}
+				for _, rd := range ts.readers(a, k, now) {
+					gotReads[rd.agent] = refRead{rd.agent, rd.at, rd.unkept}
+				}
+				if wantReads := rf.readers(a, k, now); !maps.Equal(gotReads, wantReads) {
+					t.Fatalf("seed %d step %d: readers(%s, %s) = %v, the rules say %v", seed, step, a, k, gotReads, wantReads)
 				}
 			}
 		}
@@ -652,26 +786,40 @@ func TestAReplysHeadersTaintTheirCallerFirst(t *testing.T) {
 }
 
 // The reply writer can't be taken over either: it offers Flush and a read
-// deadline of what's beneath it, and no Hijack.
+// deadline of the server's writer beneath it, and no Hijack.
 func TestTheReplyWriterCantBeHijacked(t *testing.T) {
-	var bad atomic.Bool
+	ran := make(chan error, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rw := &replyWriter{ResponseWriter: &recorder{ResponseWriter: w, status: http.StatusOK}, mark: func() {}}
-		rc := http.NewResponseController(rw)
-		if _, _, err := rc.Hijack(); err == nil {
-			bad.Store(true)
+		rc := http.NewResponseController(&replyWriter{ResponseWriter: w, mark: func() {}})
+		if conn, _, err := rc.Hijack(); err == nil {
+			conn.Close()
+			ran <- errors.New("the reply writer can be hijacked")
 			return
 		}
-		if rc.SetReadDeadline(time.Now().Add(time.Second)) != nil || rc.Flush() != nil {
-			bad.Store(true)
+		switch {
+		case rc.SetReadDeadline(time.Now().Add(time.Second)) != nil:
+			ran <- errors.New("the reply writer lost its read deadline")
+		case rc.Flush() != nil:
+			ran <- errors.New("the reply writer lost Flush")
+		default:
+			ran <- nil
 		}
 	}))
 	defer srv.Close()
-	if resp, err := http.Get(srv.URL); err == nil {
+	resp, getErr := http.Get(srv.URL)
+	if getErr == nil {
 		resp.Body.Close()
 	}
-	if bad.Load() {
-		t.Fatal("the reply writer can be hijacked, or lost its read deadline or Flush")
+	select {
+	case err := <-ran:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("the handler never ran")
+	}
+	if getErr != nil {
+		t.Fatal(getErr)
 	}
 }
 
@@ -701,5 +849,140 @@ func TestAWorkersSwitchIsRefusedWhileItsReplyIsWatched(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("a worker's 101 under tasks: status %d", resp.StatusCode)
+	}
+}
+
+// readerSet is the reads behind a call by agent under task, by agent.
+func readerSet(ts *taints, agent, task string, now time.Time) map[string]readAt {
+	out := map[string]readAt{}
+	for _, r := range ts.readers(agent, task, now) {
+		out[r.agent] = r
+	}
+	return out
+}
+
+// Passing taint on carries the reads of every live source, of both kinds:
+// a worker that read untrusted output and also had the engine flag a
+// trusted result passes both on, so provenance behind them stays unknown.
+func TestPassingTaintOnKeepsEveryReadBehindIt(t *testing.T) {
+	for _, how := range []string{"reply", "message"} {
+		t.Run(how, func(t *testing.T) {
+			ts := store()
+			ts.readIn(ts.generation(), "worker", "read_email", "a0", t0, ttl, false, false)
+			ts.readIn(ts.generation(), "worker", "list_files", "a0", t0, ttl, true, true) // values not kept
+			if how == "reply" {
+				ts.reply(ts.watch("planner", "worker", "a", t0, ttl), t0)
+			} else {
+				ts.message("worker", "planner", "a", t0, ttl)
+			}
+			w, ok := readerSet(ts, "planner", "b", t0)["worker"]
+			if !ok || !w.unkept {
+				t.Fatalf("the planner's reads behind the worker: %+v, %v", w, ok)
+			}
+			var s seen
+			s.record(0, "a0", "worker", "read_email", "q", []string{"nothing"}, t0.Add(-time.Minute), ttl)
+			if _, canSay := s.lookup("b", []string{"planner"}, ts.readers("planner", "b", t0), "x@evil.example"); canSay {
+				t.Fatal("not_seen claimed behind a result whose values aren't kept")
+			}
+		})
+	}
+}
+
+// A message from a caller tainted elsewhere, under a task another agent
+// tainted, passes on both readers.
+func TestAMessagePassesOnTheCallersAndTheTasksReads(t *testing.T) {
+	ts := store()
+	ts.read("planner", "read_email", "z", t0, ttl, false)
+	ts.read("researcher", "fetch_url", "a", t0.Add(time.Second), ttl, false)
+	ts.join("a", "planner", t0.Add(time.Second), ttl) // after the read: joining moves no text
+	ts.message("planner", "executor", "a", t0.Add(2*time.Second), ttl)
+	got := readerSet(ts, "executor", "b", t0.Add(3*time.Second))
+	if _, ok := got["planner"]; !ok {
+		t.Fatalf("the caller's read is lost: %v", got)
+	}
+	if _, ok := got["researcher"]; !ok {
+		t.Fatalf("the task's read is lost: %v", got)
+	}
+}
+
+// A task keeps the reads of every member's taint it finds, not only the
+// one that ranks highest, after the members' own taints end.
+func TestATaskKeepsEveryReadItFinds(t *testing.T) {
+	ts := store()
+	ts.read("r1", "read_email", "x", t0, ttl, false)
+	ts.read("r2", "fetch_url", "y", t0, ttl, false)
+	later := t0.Add(ttl / 2)
+	ts.join("a", "r1", later, ttl)
+	ts.join("a", "r2", later, ttl)
+	if _, ok := ts.get("r1", "a", later); !ok {
+		t.Fatal("the task isn't tainted")
+	}
+	after := t0.Add(ttl + time.Minute) // r1's and r2's own taints have ended; the task hasn't
+	got := readerSet(ts, "planner", "a", after)
+	if _, ok := got["r1"]; !ok {
+		t.Fatalf("r1's read is lost from the task: %v", got)
+	}
+	if _, ok := got["r2"]; !ok {
+		t.Fatalf("r2's read is lost from the task: %v", got)
+	}
+}
+
+// A reply passes on the reads of a taint live when it began, even one that
+// has expired and been replaced by the time its first chunk passes.
+func TestAReplyPassesOnReadsFromWhenItBegan(t *testing.T) {
+	ts := store()
+	ts.read("worker", "read_email", "a0", t0, ttl, false)
+	w := ts.watch("planner", "worker", "a", t0.Add(time.Second), ttl)
+	end := t0.Add(ttl + time.Minute) // the first read's taint has ended
+	ts.read("worker", "fetch_url", "a1", end, ttl, false)
+	ts.reply(w, end)
+	got := readerSet(ts, "planner", "b", end)
+	if r, ok := got["worker"]; !ok || !r.at.Equal(t0) {
+		t.Fatalf("the read live when the reply began is lost: %v", got)
+	}
+}
+
+// The route marks once more after the reply's last byte, before its trailers
+// go: a target tainted after the body has all passed, while the reply is
+// still under way, taints its caller.
+func TestAReplyTaintsItsCallerAtTheEnd(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	root := te.start()
+	gotBody := make(chan struct{})
+	te.agents["worker"].respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		w.Header().Set("Trailer", "X-Done")
+		io.WriteString(w, "the whole reply")
+		w.(http.Flusher).Flush()
+		select {
+		case <-gotBody:
+		case <-time.After(5 * time.Second):
+			t.Error("the caller never got the body")
+		}
+		te.gw.taints.read("worker", "read_email", "elsewhere", te.gw.cfg.Tasks.now(), time.Hour, false)
+		w.Header().Set("X-Done", "yes")
+	}
+	req, _ := http.NewRequest("POST", te.gwURL+"/a2a/worker/", strings.NewReader(sendMessage("look")))
+	req.Header.Set(tasktoken.Header, root)
+	resp, err := te.client(id(t, "agent", "planner")).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	buf := make([]byte, len("the whole reply"))
+	if _, err := io.ReadFull(resp.Body, buf); err != nil {
+		t.Fatal(err)
+	}
+	if tainted(&te.gw.taints, "planner", "q", te.gw.cfg.Tasks.now()) {
+		t.Fatal("the caller was tainted before the worker was")
+	}
+	close(gotBody)
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Trailer.Get("X-Done") != "yes" {
+		t.Fatalf("the trailer didn't arrive: %v", resp.Trailer)
+	}
+	if !tainted(&te.gw.taints, "planner", "q", te.gw.cfg.Tasks.now()) {
+		t.Fatal("the reply ended without tainting its caller")
 	}
 }
