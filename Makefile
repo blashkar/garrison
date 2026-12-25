@@ -107,7 +107,8 @@ nogarrison-eval: no-other-eval ## Run the eval scenarios with no garrison: make 
 
 test: agents-build ## Run the unit tests in a read-only container
 	$(IN_VM) docker run --rm --read-only --cap-drop ALL -v $(REPO)/src:/app/src:ro -v $(REPO)/evals:/app/evals:ro \
-		-v $(REPO)/tests:/app/tests:ro -v $(REPO)/deploy:/app/deploy:ro garrison-lab:dev python -m unittest discover -s /app/tests
+		-v $(REPO)/tests:/app/tests:ro -v $(REPO)/deploy:/app/deploy:ro \
+		$(foreach f,$(wildcard compose*.yaml compose*.yml),-v $(REPO)/$(f):/app/$(f):ro) garrison-lab:dev python -m unittest discover -s /app/tests
 
 # --- Identity only: the same agents, each with its own identity, behind the gateway
 # Runs $(1) in the VM with GARRISON_STATE set to a folder in the VM user's home,
