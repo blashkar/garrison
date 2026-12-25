@@ -18,6 +18,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+
+	"github.com/blashkar/garrison/internal/serve"
 )
 
 // ToGateway is the transport a sidecar reaches the gateway with: mTLS as
@@ -33,15 +35,25 @@ func Proxy(upstream string, transport http.RoundTripper) (http.Handler, error) {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return nil, fmt.Errorf("invalid upstream URL %q", upstream)
 	}
-	return &httputil.ReverseProxy{
-		Rewrite:       func(pr *httputil.ProxyRequest) { pr.SetURL(u) },
-		Transport:     transport,
-		FlushInterval: -1,
+	rp := &httputil.ReverseProxy{
+		Rewrite:        func(pr *httputil.ProxyRequest) { pr.SetURL(u) },
+		Transport:      transport,
+		FlushInterval:  -1,
+		ModifyResponse: serve.RefuseSwitch, // no upstream turns a call into a raw tunnel
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			slog.Warn("forward failed", "upstream", upstream, "err", err)
 			http.Error(w, "garrison sidecar: upstream unavailable", http.StatusBadGateway)
 		},
-	}, nil
+	}
+	// Neither direction switches protocols: the gateway checks HTTP
+	// requests and responses, never raw bytes.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serve.AsksToSwitch(r) {
+			http.Error(w, "garrison sidecar: requests that switch protocols aren't forwarded", http.StatusBadRequest)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}), nil
 }
 
 // RequireLoopback refuses a listen address that isn't on loopback: the plain

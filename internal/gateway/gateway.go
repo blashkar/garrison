@@ -28,6 +28,7 @@ import (
 
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
+	"github.com/blashkar/garrison/internal/serve"
 	"github.com/blashkar/garrison/internal/strictjson"
 	"github.com/blashkar/garrison/internal/tasktoken"
 )
@@ -169,7 +170,12 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	// Every tool response is read whole, checked and re-encoded before an
 	// agent gets any of it (screenToolResponse), so nothing streams.
-	g.tools.ModifyResponse = g.screenToolResponse
+	g.tools.ModifyResponse = func(resp *http.Response) error {
+		if err := serve.RefuseSwitch(resp); err != nil {
+			return err
+		}
+		return g.screenToolResponse(resp)
+	}
 	g.tools.FlushInterval = 0
 	for _, name := range cfg.Registry.Names() {
 		a := cfg.Registry.ByName(name)
@@ -466,8 +472,9 @@ func proxyTo(upstream, prefix string, tr http.RoundTripper) (*httputil.ReversePr
 			pr.Out.URL.RawPath = ""
 			pr.SetURL(u) // joins u's path with the stripped path and sets the Host
 		},
-		Transport:     tr,
-		FlushInterval: -1, // stream SSE and chunked responses as they come
+		Transport:      tr,
+		FlushInterval:  -1,                 // stream SSE and chunked responses as they come
+		ModifyResponse: serve.RefuseSwitch, // no upstream turns a call into a raw tunnel
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			slog.Warn("upstream failed", "url", upstream, "err", err)
 			http.Error(w, "garrison: upstream unavailable", http.StatusBadGateway)
@@ -557,8 +564,14 @@ func (r *recorder) Write(b []byte) (int, error) {
 	return r.ResponseWriter.Write(b)
 }
 
-// Unwrap lets http.ResponseController reach the connection (read deadlines).
-func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+// SetReadDeadline lets http.ResponseController set the connection's read
+// deadline (request bodies). recorder exposes only this and Flush of what's
+// beneath it, never a general Unwrap: that would let a handler, such as a
+// reverse proxy answering a switch of protocols, take over the connection
+// (Hijack) and pass bytes nothing checks.
+func (r *recorder) SetReadDeadline(t time.Time) error {
+	return http.NewResponseController(r.ResponseWriter).SetReadDeadline(t)
+}
 
 func (r *recorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
@@ -636,6 +649,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec.Caller = id.String()
+
+	// No route switches protocols: a switched connection would carry raw
+	// bytes past every check and the audit. Refused on every route, for
+	// every caller, before anything is forwarded.
+	if serve.AsksToSwitch(r) {
+		deny(http.StatusBadRequest, CodeProtocolSwitch, "requests that switch protocols aren't served")
+		return
+	}
 
 	// An approver is served the approval routes and nothing else.
 	if a := g.cfg.Registry.Approver(id); a != nil {

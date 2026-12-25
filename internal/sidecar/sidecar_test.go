@@ -7,6 +7,8 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -158,5 +160,57 @@ func TestTheSidecarReachesTheGatewayOverHTTP2(t *testing.T) {
 	resp.Body.Close()
 	if proto != 2 {
 		t.Fatalf("the gateway saw HTTP/%d", proto)
+	}
+}
+
+// Neither of the sidecar's directions switches protocols: a request asking to
+// is refused before it's forwarded, and an upstream's 101 isn't passed on.
+func TestTheSidecarDoesntSwitchProtocols(t *testing.T) {
+	var reached atomic.Int32
+	switching := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Add(1)
+		if !switching {
+			return
+		}
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		rw.Flush()
+	}))
+	defer upstream.Close()
+	h, err := Proxy(upstream.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	front := httptest.NewServer(h)
+	defer front.Close()
+	for name, hdr := range map[string][2]string{
+		"Upgrade":              {"Upgrade", "websocket"},
+		"Connection, listed":   {"Connection", "keep-alive, Upgrade"},
+		"Connection, any case": {"Connection", "UPGRADE"},
+	} {
+		req, _ := http.NewRequest("POST", front.URL+"/a2a/x/", strings.NewReader("{}"))
+		req.Header.Set(hdr[0], hdr[1])
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || reached.Load() != 0 {
+			t.Fatalf("%s: status %d, upstream reached %d times", name, resp.StatusCode, reached.Load())
+		}
+	}
+	switching = true
+	resp, err := http.Post(front.URL+"/a2a/x/", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("an upstream's 101: status %d", resp.StatusCode)
 	}
 }
