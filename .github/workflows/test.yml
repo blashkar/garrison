@@ -48,7 +48,4 @@ jobs:
       - name: build the lab image
         run: docker build -q -t garrison-lab:dev .
       - name: unit tests
-        run: |
-          docker run --rm --read-only --cap-drop ALL -v "$PWD/src":/app/src:ro -v "$PWD/evals":/app/evals:ro \
-            -v "$PWD/tests":/app/tests:ro -v "$PWD/deploy":/app/deploy:ro garrison-lab:dev \
-            python -m unittest discover -s /app/tests
+        run: lab/test-python.sh
