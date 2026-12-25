@@ -69,7 +69,8 @@ What's built:
   [0005 deterministic checks decide; models only tighten](docs/adr/0005-deterministic-checks-first.md) ·
   [0006 simulated tools for evals](docs/adr/0006-simulated-tools-for-evals.md) ·
   [0007 sidecars hold identity](docs/adr/0007-sidecars-hold-identity.md) ·
-  [0008 hold a tainted sink call for a person](docs/adr/0008-hold-sink-calls-for-approval.md)
+  [0008 hold a tainted sink call for a person](docs/adr/0008-hold-sink-calls-for-approval.md) ·
+  [0009 taint follows text between agents](docs/adr/0009-taint-follows-text-between-agents.md)
 
 ## Results
 

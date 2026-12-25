@@ -65,13 +65,22 @@ type readSource struct {
 // can be in its context under another.
 type seen struct {
 	mu     sync.Mutex
+	gen    uint64 // bumped by reset: a result in flight from before it adds nothing
 	tasks  map[string]*seenValues
 	agents map[string]*seenValues
+}
+
+// generation is the store's current generation (see taints.generation).
+func (s *seen) generation() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
 }
 
 type seenValues struct {
 	values   map[string]readSource
 	overflow bool
+	since    time.Time // when this store began: it holds nothing read before
 	until    time.Time
 }
 
@@ -89,9 +98,12 @@ func (v *seenValues) add(key string, src readSource) {
 // record keeps the emails and URLs in texts, read by agent from tool under
 // task by request: for the task while its tokens last, and for the agent
 // for one task TTL from this read, as its taint lasts.
-func (s *seen) record(task, agent, tool, request string, texts []string, now time.Time, ttl time.Duration) {
+func (s *seen) record(gen uint64, task, agent, tool, request string, texts []string, now time.Time, ttl time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if gen != s.gen {
+		return // read before a reset: not this run's
+	}
 	for _, m := range []map[string]*seenValues{s.tasks, s.agents} {
 		for name, v := range m {
 			if !now.Before(v.until) {
@@ -104,12 +116,12 @@ func (s *seen) record(task, agent, tool, request string, texts []string, now tim
 	}
 	t := s.tasks[task]
 	if t == nil {
-		t = &seenValues{values: map[string]readSource{}, until: now.Add(ttl)}
+		t = &seenValues{values: map[string]readSource{}, since: now, until: now.Add(ttl)}
 		s.tasks[task] = t
 	}
 	a := s.agents[agent]
 	if a == nil {
-		a = &seenValues{values: map[string]readSource{}}
+		a = &seenValues{values: map[string]readSource{}, since: now}
 		s.agents[agent] = a
 	}
 	a.until = now.Add(ttl)
@@ -132,13 +144,19 @@ func (s *seen) reset() int {
 	defer s.mu.Unlock()
 	n := len(s.agents)
 	s.tasks, s.agents = nil, nil
+	s.gen++
 	return n
 }
 
 // lookup reports where a value was read, if it was, under task or by any of
-// agents (the caller, and every agent that acted under the task: whatever
-// taints the call), and whether the gateway can say it wasn't.
-func (s *seen) lookup(task string, agents []string, v string) (src *readSource, canSayNotSeen bool) {
+// agents (the caller, every agent that acted under the task, and every agent
+// whose read taints the call: whatever untrusted text the call's context may
+// hold), and whether the gateway can say it wasn't. It can only if nothing it
+// relies on is gone: for every read behind the call's taint, the reader's
+// store must still be there and reach back to that read, no store may have
+// overflowed, and no read may be the engine's finding in a trusted result,
+// whose values aren't kept.
+func (s *seen) lookup(task string, agents []string, reads []readAt, v string) (src *readSource, canSayNotSeen bool) {
 	key, tracked := seenKey(v)
 	if !tracked {
 		return nil, false
@@ -149,7 +167,17 @@ func (s *seen) lookup(task string, agents []string, v string) (src *readSource, 
 	for _, a := range agents {
 		stores = append(stores, s.agents[a])
 	}
+	for _, r := range reads {
+		stores = append(stores, s.agents[r.agent])
+	}
 	canSayNotSeen = true
+	for _, r := range reads {
+		// The store must hold this read: not gone, not begun after it, and
+		// not a read whose values were never kept.
+		if st := s.agents[r.agent]; st == nil || st.since.After(r.at) || r.unkept {
+			canSayNotSeen = false
+		}
+	}
 	for _, st := range stores {
 		if st == nil {
 			continue
@@ -213,7 +241,11 @@ func (g *Gateway) provenance(task, caller, arg, v string) destView {
 			}
 		}
 	}
-	src, canSay := g.seen.lookup(task, append([]string{caller}, g.taints.members(task)...), v)
+	var reads []readAt
+	if tc := g.cfg.Tasks; tc != nil {
+		reads = g.taints.readers(caller, task, tc.now())
+	}
+	src, canSay := g.seen.lookup(task, append([]string{caller}, g.taints.members(task)...), reads, v)
 	switch {
 	case src != nil:
 		d.Labels, d.ReadFrom = append(d.Labels, LabelRead), src

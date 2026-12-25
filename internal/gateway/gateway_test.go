@@ -1637,3 +1637,15 @@ func TestTheRecorderCantBeHijacked(t *testing.T) {
 		t.Fatal("the recorder can be hijacked, or lost its deadline or Flush")
 	}
 }
+
+// lastDecision returns the last decision record.
+func (e *env) lastDecision() audit.Record {
+	e.t.Helper()
+	var last audit.Record
+	for _, r := range e.auditRecords() {
+		if r.Type == audit.Decision {
+			last = r
+		}
+	}
+	return last
+}

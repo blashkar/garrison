@@ -133,6 +133,12 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	g.modelCalls = &slots{perAgent: g.cfg.ModelMaxCallsPerAgent, maxWaiting: g.cfg.ModelMaxWaitingPerAgent,
 		wait: g.cfg.ModelWait, agents: map[string]*agentSlots{}}
+	g.taints.ingress = map[string]bool{}
+	for _, name := range cfg.Registry.Names() {
+		if cfg.Registry.ByName(name).Ingress {
+			g.taints.ingress[name] = true // stands in for the user: never tainted (ADR-0009)
+		}
+	}
 	if cfg.Tasks != nil && !cfg.Registry.HasCatalog() {
 		return nil, errors.New("task tokens need a tools catalog in the registry")
 	}
@@ -612,7 +618,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			detail = rec.Detail
 		}
 		r := audit.Record{ID: rec.ID, Type: audit.Hold, Time: time.Now().UTC(), Caller: rec.Caller,
-			Route: rec.Route, Target: rec.Target, Method: rec.Method, Task: rec.Task, Detail: detail, TaintBy: rec.TaintBy}
+			Route: rec.Route, Target: rec.Target, Method: rec.Method, Task: rec.Task, Detail: detail, TaintBy: rec.TaintBy, TaintVia: rec.TaintVia}
 		if err := g.cfg.Audit.Write(r); err != nil {
 			slog.Error("audit write failed; not holding the call", "err", err)
 			return err
@@ -729,6 +735,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !st.commit() {
 			return
 		}
+		if w, ok := r.Context().Value(replyKey{}).(*replyWatch); ok {
+			// The reply taints its caller before any of it is written (ADR-0009).
+			mark := func() { g.taints.reply(w, g.cfg.Tasks.now()) }
+			proxy.ServeHTTP(&replyWriter{ResponseWriter: rw, mark: mark}, r)
+			mark() // before the handler returns, when trailers go
+			return
+		}
 		proxy.ServeHTTP(rw, r)
 
 	case path == "/approvals" || strings.HasPrefix(path, "/approvals/"):
@@ -750,7 +763,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !st.commit() {
 			return
 		}
-		tainted := g.taints.reset()
+		tainted := g.taints.reset(g.cfg.Tasks.now())
 		// What agents read goes with their taint: a later run mustn't see
 		// an earlier one's reads (provenance).
 		st.done = fmt.Sprintf("cleared the taint of %d agents and the seen values of %d", tainted, g.seen.reset())
@@ -888,18 +901,23 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
 	// The response is checked as bytes, so it must come as bytes.
 	r.Header.Set("Accept-Encoding", "identity")
+	var readAt time.Time // the read's one time: its taint and its seen values
 	if tc != nil && tc.untrusted {
 		// Tainted before forwarding, so before any of the output comes back.
-		g.markRead(agent.Name, msg.Params.Name, tc.task)
+		readAt = g.cfg.Tasks.now()
+		g.taints.read(agent.Name, msg.Params.Name, tc.task, readAt, g.cfg.Tasks.TTL, false)
 	}
 	if tc != nil && tc.untrusted && g.cfg.Holds != nil {
 		task, reader, tool, reqID, tasks := tc.task, agent.Name, msg.Params.Name, rec.ID, g.cfg.Tasks
-		pc.seen = func(texts []string) { g.seen.record(task, reader, tool, reqID, texts, tasks.now(), tasks.TTL) }
+		// Recorded as of the read, the time its taint was set, so the
+		// reader's store reaches back to the read that tainted it.
+		gen, at := g.seen.generation(), readAt
+		pc.seen = func(texts []string) { g.seen.record(gen, task, reader, tool, reqID, texts, at, tasks.TTL) }
 	}
 	if tc != nil && g.cfg.Portcullis != nil {
 		// What portcullis finds in the response taints the caller too.
-		name, tool, task := agent.Name, msg.Params.Name, tc.task
-		pc.taint = func() { g.markFound(name, tool, task) }
+		name, tool, task, gen, untrusted := agent.Name, msg.Params.Name, tc.task, g.taints.generation(), tc.untrusted
+		pc.taint = func() { g.markFound(gen, name, tool, task, untrusted) }
 	}
 	r = r.WithContext(context.WithValue(r.Context(), toolCallKey{}, pc))
 	rec.Decision = "allow"

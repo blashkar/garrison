@@ -185,18 +185,6 @@ func (pe *portcullisEnv) workerToken() string {
 	return tok
 }
 
-// lastDecision returns the last decision record.
-func (pe *portcullisEnv) lastDecision() audit.Record {
-	pe.t.Helper()
-	var last audit.Record
-	for _, r := range pe.auditRecords() {
-		if r.Type == audit.Decision {
-			last = r
-		}
-	}
-	return last
-}
-
 // lastCompletion returns the completion record of the last forwarded request.
 func (pe *portcullisEnv) lastCompletion() audit.Record {
 	pe.t.Helper()
