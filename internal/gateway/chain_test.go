@@ -32,6 +32,7 @@ func TestTheWholeChainDoesntSwitchProtocols(t *testing.T) {
 		}
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
+			t.Errorf("the worker couldn't answer 101: %v", err)
 			return
 		}
 		defer conn.Close()

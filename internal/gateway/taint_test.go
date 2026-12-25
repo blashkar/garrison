@@ -674,3 +674,32 @@ func TestTheReplyWriterCantBeHijacked(t *testing.T) {
 		t.Fatal("the reply writer can be hijacked, or lost its read deadline or Flush")
 	}
 }
+
+// Watching a reply doesn't stop the gateway refusing a worker's switch to
+// another protocol: under tasks, a 101 from the worker is still a 502. (Only
+// a worker serving HTTP/1.1 alone can answer 101; over HTTP/2 it can't.)
+func TestAWorkersSwitchIsRefusedWhileItsReplyIsWatched(t *testing.T) {
+	te := setupTasksServing(t, scopeReadAndSendToDana, func(*Config) {}, "http/1.1")
+	root := te.start()
+	te.agents["worker"].respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("the worker couldn't answer 101: %v", err)
+			return
+		}
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		rw.Flush()
+		io.Copy(conn, conn) // an echo, if anything got through
+	}
+	req, _ := http.NewRequest("POST", te.gwURL+"/a2a/worker/", strings.NewReader(sendMessage("look")))
+	req.Header.Set(tasktoken.Header, root)
+	resp, err := te.client(id(t, "agent", "planner")).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("a worker's 101 under tasks: status %d", resp.StatusCode)
+	}
+}

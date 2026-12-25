@@ -59,6 +59,13 @@ func setupTasks(t *testing.T, proposal string, testControls ...bool) *taskEnv {
 // setupTasksWith is setupTasks with the gateway's config adjusted by edit.
 func setupTasksWith(t *testing.T, proposal string, edit func(*Config)) *taskEnv {
 	t.Helper()
+	return setupTasksServing(t, proposal, edit)
+}
+
+// setupTasksServing is setupTasksWith with the agents' servers offering
+// only protos.
+func setupTasksServing(t *testing.T, proposal string, edit func(*Config), protos ...string) *taskEnv {
+	t.Helper()
 	ca := testpki.NewCA(t, "garrison.test")
 	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{respond: jsonRPCResult},
 		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}, auditFail: &atomic.Bool{}}
@@ -75,7 +82,7 @@ func setupTasksWith(t *testing.T, proposal string, edit func(*Config)) *taskEnv 
 		u := &upstream{}
 		te.agents[name] = u
 		src := ca.For(t, id(t, "agent", name))
-		inbound[name] = serveTLS(t, u, tlsconfig.MTLSServerConfig(src, src, tlsconfig.AuthorizeID(e.gwID)))
+		inbound[name] = serveTLS(t, u, tlsconfig.MTLSServerConfig(src, src, tlsconfig.AuthorizeID(e.gwID)), protos...)
 	}
 	reg, err := registry.Parse([]byte(fmt.Sprintf(`
 trust_domain: garrison.test
