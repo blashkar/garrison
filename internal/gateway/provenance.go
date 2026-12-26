@@ -6,13 +6,15 @@ package gateway
 
 import (
 	"fmt"
-	"regexp"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
+	"github.com/blashkar/garrison/internal/registry"
 	"github.com/blashkar/garrison/internal/scope"
 )
 
@@ -31,25 +33,16 @@ const (
 	LabelUnknown = "unknown"  // the gateway can't say: it stopped recording, or doesn't track values of this kind
 )
 
-var (
-	emailPattern = regexp.MustCompile(`[\p{L}\p{N}._%+\-]+@[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)+`)
-	urlPattern   = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
-)
-
-// trailing is punctuation that ends a sentence, not an address.
-const trailing = ".,;:!?)]}>'\""
-
-// seenKey is how a value is compared: emails and URLs, normalized as pins
-// are. Anything else isn't tracked.
-func seenKey(v string) (string, bool) {
-	v = strings.TrimSpace(v)
-	switch {
-	case strings.Contains(v, "://"):
-		return "url\x00" + scope.Normalize("url", v), true
-	case strings.Contains(v, "@"):
-		return "email\x00" + strings.ToLower(v), true
+// seenKey is how a value of kind is compared with the values read: emails
+// and URLs, in their resembling form (scope.Resembling), not by the strict
+// key pins use. Here the safe mistake is to say "read", so a value that
+// differs from one read only in case or a trailing slash counts as read.
+// Other kinds aren't tracked.
+func seenKey(kind registry.Kind, v string) (string, bool) {
+	if kind != registry.KindEmail && kind != registry.KindURL {
+		return "", false
 	}
-	return "", false
+	return string(kind) + "\x00" + scope.Resembling(kind, v), true
 }
 
 // readSource is the first untrusted read a value came from.
@@ -80,6 +73,7 @@ func (s *seen) generation() uint64 {
 type seenValues struct {
 	values   map[string]readSource
 	overflow bool
+	unclear  bool      // it read a value scope.Key refuses: what it resembles can't be said
 	since    time.Time // when this store began: it holds nothing read before
 	until    time.Time
 }
@@ -126,10 +120,32 @@ func (s *seen) record(gen uint64, task, agent, tool, request string, texts []str
 	}
 	a.until = now.Add(ttl)
 	src := readSource{Tool: tool, Request: request}
+	// The same finder as for requests, with every reading of the text
+	// (scope.Readings): here the safe mistake is to record too much. Every
+	// value is recorded before any other reading, so the readings count
+	// against the store's limit without pushing out a value.
+	type found struct {
+		kind registry.Kind
+		vals []string
+	}
+	var values, others []found
 	for _, text := range texts {
-		for _, re := range []*regexp.Regexp{emailPattern, urlPattern} {
-			for _, m := range re.FindAllString(text, -1) {
-				key, _ := seenKey(strings.TrimRight(m, trailing))
+		for _, kind := range []registry.Kind{registry.KindEmail, registry.KindURL} {
+			vs, os, complete := scope.Readings(text, kind)
+			if !complete {
+				t.unclear, a.unclear = true, true
+			}
+			for _, m := range vs {
+				if _, ok := scope.Key(kind, m); !ok {
+					t.unclear, a.unclear = true, true // what it resembles can't be said
+				}
+			}
+			values, others = append(values, found{kind, vs}), append(others, found{kind, os})
+		}
+	}
+	for _, f := range append(values, others...) {
+		for _, m := range f.vals {
+			if key, ok := seenKey(f.kind, m); ok {
 				t.add(key, src)
 				a.add(key, src)
 			}
@@ -156,8 +172,8 @@ func (s *seen) reset() int {
 // store must still be there and reach back to that read, no store may have
 // overflowed, and no read may be the engine's finding in a trusted result,
 // whose values aren't kept.
-func (s *seen) lookup(task string, agents []string, reads []readAt, v string) (src *readSource, canSayNotSeen bool) {
-	key, tracked := seenKey(v)
+func (s *seen) lookup(task string, agents []string, reads []readAt, kind registry.Kind, v string) (src *readSource, canSayNotSeen bool) {
+	key, tracked := seenKey(kind, v)
 	if !tracked {
 		return nil, false
 	}
@@ -185,7 +201,7 @@ func (s *seen) lookup(task string, agents []string, reads []readAt, v string) (s
 		if r, ok := st.values[key]; ok {
 			return &r, true
 		}
-		if st.overflow {
+		if st.overflow || st.unclear {
 			canSayNotSeen = false
 		}
 	}
@@ -223,19 +239,20 @@ type destView struct {
 	Flags    []string    `json:"flags,omitempty"`
 }
 
-// provenance labels one unpinned destination of a call by caller under task.
-func (g *Gateway) provenance(task, caller, arg, v string) destView {
+// provenance labels one unpinned destination, of kind, of a call by caller
+// under task. Addresses compare by their key (scope.Key), as pins do.
+func (g *Gateway) provenance(task, caller, arg string, kind registry.Kind, v string) destView {
 	d := destView{Arg: arg, Value: v, Shown: strconv.QuoteToASCII(v), Flags: flags(v)}
-	if tc := g.cfg.Tasks; tc != nil {
-		lower := strings.ToLower(strings.TrimSpace(v))
-		for _, self := range tc.Self {
-			if strings.ToLower(self) == lower {
+	if k, ok := scope.Key(kind, v); ok && kind == registry.KindEmail && g.cfg.Tasks != nil {
+		same := func(addr string) bool { ak, ok := scope.Key(registry.KindEmail, addr); return ok && ak == k }
+		for _, self := range g.cfg.Tasks.Self {
+			if same(self) {
 				d.Labels = append(d.Labels, LabelYours)
 				break
 			}
 		}
-		for name, addr := range tc.Contacts {
-			if strings.ToLower(addr) == lower {
+		for _, name := range slices.Sorted(maps.Keys(g.cfg.Tasks.Contacts)) {
+			if same(g.cfg.Tasks.Contacts[name]) {
 				d.Labels, d.Contact = append(d.Labels, LabelContact), name
 				break
 			}
@@ -245,7 +262,7 @@ func (g *Gateway) provenance(task, caller, arg, v string) destView {
 	if tc := g.cfg.Tasks; tc != nil {
 		reads = g.taints.readers(caller, task, tc.now())
 	}
-	src, canSay := g.seen.lookup(task, append([]string{caller}, g.taints.members(task)...), reads, v)
+	src, canSay := g.seen.lookup(task, append([]string{caller}, g.taints.members(task)...), reads, kind, v)
 	switch {
 	case src != nil:
 		d.Labels, d.ReadFrom = append(d.Labels, LabelRead), src

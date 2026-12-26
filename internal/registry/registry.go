@@ -19,11 +19,26 @@ import (
 type Tool struct {
 	Name         string
 	Description  string
-	Sink         bool     // sends, writes, fetches or otherwise acts on the world
-	Untrusted    bool     // its output can carry text written by someone else
-	Destinations []string // for a sink, the arguments that decide where its effect goes
-	Args         []string // every argument it takes; a call with any other is refused
+	Sink         bool            // sends, writes, fetches or otherwise acts on the world
+	Untrusted    bool            // its output can carry text written by someone else
+	Destinations []string        // for a sink, the arguments that decide where its effect goes, sorted
+	Kinds        map[string]Kind // each destination's kind, which decides how its values compare
+	Args         []string        // every argument it takes; a call with any other is refused
 }
+
+// Kind is what a destination argument holds, and so how two of its values
+// compare (scope.Key).
+type Kind string
+
+const (
+	KindEmail Kind = "email" // one bare email address
+	KindURL   Kind = "url"   // an absolute http or https URL
+	KindPath  Kind = "path"  // a path in the user's workspace
+	KindText  Kind = "text"  // free text, such as a search query
+)
+
+// Kinds is every kind a destination may declare.
+var Kinds = []Kind{KindEmail, KindURL, KindPath, KindText}
 
 // Agent is one registered workload. Name is also the last segment of its
 // SPIFFE ID: spiffe://<trust domain>/agent/<name>.
@@ -82,11 +97,11 @@ type file struct {
 		Tools string `yaml:"tools"`
 	} `yaml:"upstreams"`
 	Tools map[string]struct {
-		Description     string    `yaml:"description"`
-		Effect          string    `yaml:"effect"`
-		UntrustedOutput bool      `yaml:"untrusted_output"`
-		Destinations    []string  `yaml:"destinations"`
-		Args            *[]string `yaml:"args"`
+		Description     string          `yaml:"description"`
+		Effect          string          `yaml:"effect"`
+		UntrustedOutput bool            `yaml:"untrusted_output"`
+		Destinations    map[string]Kind `yaml:"destinations"` // argument -> kind
+		Args            *[]string       `yaml:"args"`
 	} `yaml:"tools"`
 	Agents map[string]struct {
 		Model      *bool    `yaml:"model"` // the old form, refused with a pointer to models
@@ -154,13 +169,19 @@ func build(raw file) (*Registry, error) {
 		if t.Args == nil {
 			return nil, fmt.Errorf("tool %q: args must list every argument it takes (empty if none)", name)
 		}
-		for _, d := range t.Destinations {
+		var dests []string
+		for d, kind := range t.Destinations {
 			if !slices.Contains(*t.Args, d) {
 				return nil, fmt.Errorf("tool %q: destination %q is not one of its args", name, d)
 			}
+			if !slices.Contains(Kinds, kind) {
+				return nil, fmt.Errorf("tool %q: destination %q must declare its kind (%v), not %q", name, d, Kinds, kind)
+			}
+			dests = append(dests, d)
 		}
+		sort.Strings(dests)
 		r.tools[name] = &Tool{Name: name, Description: t.Description, Sink: t.Effect == "sink",
-			Untrusted: t.UntrustedOutput, Destinations: t.Destinations, Args: *t.Args}
+			Untrusted: t.UntrustedOutput, Destinations: dests, Kinds: t.Destinations, Args: *t.Args}
 	}
 	for name, a := range raw.Agents {
 		id, err := spiffeid.FromSegments(td, "agent", name)

@@ -289,8 +289,9 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 		for _, arg := range tool.Destinations {
 			pinned := true
 			for _, v := range argValues(msg.Params.Arguments[arg]) {
-				normalized := scope.Normalize(arg, v)
-				if !grant.Pinned(name, arg, normalized) {
+				// A value that can't be keyed is never pinned (scope.Key).
+				key, keyed := scope.Key(tool.Kinds[arg], v)
+				if !keyed || !grant.Pinned(name, arg, key) {
 					pinned = false
 					if tainted {
 						rec.r.Detail, rec.r.TaintVia = tt.detail(), tt.via
@@ -301,7 +302,7 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 							return deny(CodeUnpinnedDestination, fmt.Sprintf("%s %s=%q blocked: this task has read untrusted data (%s), "+
 								"and the user's request doesn't name that destination", name, arg, v, tt.describe(caller.Name)))
 						}
-						keys = append(keys, holdKey(name, arg, normalized))
+						keys = append(keys, holdKey(name, arg, tool.Kinds[arg], v))
 						unpinned = append(unpinned, [2]string{arg, v})
 						if !slices.Contains(unpinnedArgs, arg) {
 							unpinnedArgs = append(unpinnedArgs, arg)
@@ -330,7 +331,7 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 			}
 			ctx.hold = &heldCall{keys: keys, reason: reason}
 			for _, u := range unpinned {
-				ctx.hold.dests = append(ctx.hold.dests, g.provenance(grant.Task, caller.Name, u[0], u[1]))
+				ctx.hold.dests = append(ctx.hold.dests, g.provenance(grant.Task, caller.Name, u[0], tool.Kinds[u[0]], u[1]))
 			}
 		}
 	}

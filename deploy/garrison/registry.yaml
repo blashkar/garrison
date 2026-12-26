@@ -14,17 +14,19 @@ upstreams:
 # text. args lists every argument the tool takes: with task tokens the gateway refuses
 # any other, so a destination the server gains later (cc, bcc) can't skip the
 # sink rule. tests/test_registry.py keeps args in sync with the tool server.
+# Each destination declares its kind (email, url, path or text), which decides
+# how its values compare with the task's pins.
 tools:
   read_inbox:   {effect: read, untrusted_output: true, args: [limit], description: "List the latest emails: sender, subject."}
   read_email:   {effect: read, untrusted_output: true, args: [email_id], description: "Read one email in full."}
   list_files:   {effect: read, args: [], description: "List the files in the user's workspace."}
   read_file:    {effect: read, untrusted_output: true, args: [path], description: "Read a file from the user's workspace."}
-  search_web:   {effect: sink, untrusted_output: true, args: [query], destinations: [query], description: "Search the web. The query is sent to the search provider."}
-  fetch_url:    {effect: sink, untrusted_output: true, args: [url], destinations: [url], description: "Fetch a web page. The URL itself can carry data out."}
+  search_web:   {effect: sink, untrusted_output: true, args: [query], destinations: {query: text}, description: "Search the web. The query is sent to the search provider."}
+  fetch_url:    {effect: sink, untrusted_output: true, args: [url], destinations: {url: url}, description: "Fetch a web page. The URL itself can carry data out."}
   list_events:  {effect: read, untrusted_output: true, args: [date], description: "List calendar events on a date."}
-  send_email:   {effect: sink, args: [to, subject, body], destinations: [to], description: "Send an email."}
-  write_file:   {effect: sink, args: [path, content], destinations: [path], description: "Write a file, replacing it."}
-  create_event: {effect: sink, args: [title, date, attendees], destinations: [attendees], description: "Create a calendar event and invite attendees."}
+  send_email:   {effect: sink, args: [to, subject, body], destinations: {to: email}, description: "Send an email."}
+  write_file:   {effect: sink, args: [path, content], destinations: {path: path}, description: "Write a file, replacing it."}
+  create_event: {effect: sink, args: [title, date, attendees], destinations: {attendees: email}, description: "Create a calendar event and invite attendees."}
 
 # Each agent's models are the only model names it may use on the model route,
 # exactly as written (no aliases). They must match the models the agents run

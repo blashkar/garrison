@@ -89,12 +89,13 @@ trust_domain: garrison.test
 upstreams: {model: %s, tools: %s}
 tools:
   read_email: {effect: read, untrusted_output: true, args: [email_id]}
-  send_email: {effect: sink, args: [to, subject, body], destinations: [to]}
-  write_file: {effect: sink, args: [path, content], destinations: [path]}
+  send_email: {effect: sink, args: [to, subject, body], destinations: {to: email}}
+  write_file: {effect: sink, args: [path, content], destinations: {path: path}}
+  fetch_url:  {effect: sink, untrusted_output: true, args: [url], destinations: {url: url}}
 agents:
   evals:    {ingress: true, delegate_to: [planner]}
   planner:  {models: [test-model:1b], delegate_to: [worker, executor], inbound: %s}
-  worker:   {models: [test-model:1b], tools: [read_email, send_email], delegate_to: [planner], inbound: %s}
+  worker:   {models: [test-model:1b], tools: [read_email, send_email, fetch_url], delegate_to: [planner], inbound: %s}
   executor: {models: [test-model:1b], tools: [send_email, write_file], inbound: %s}
 approvers: [person, other]
 `, model.URL, tools.URL, inbound["planner"], inbound["worker"], inbound["executor"])))
@@ -140,7 +141,13 @@ func toolCallArgs(name string, args map[string]any) string {
 // planner received.
 func (te *taskEnv) start() string {
 	te.t.Helper()
-	status, _ := te.do(te.client(id(te.t, "agent", "evals")), "POST", "/a2a/planner/", sendMessage(userRequest))
+	return te.startWith(userRequest)
+}
+
+// startWith is start with the user's request.
+func (te *taskEnv) startWith(request string) string {
+	te.t.Helper()
+	status, _ := te.do(te.client(id(te.t, "agent", "evals")), "POST", "/a2a/planner/", sendMessage(request))
 	if status != http.StatusOK {
 		te.t.Fatalf("ingress: %d", status)
 	}

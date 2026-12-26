@@ -3,13 +3,17 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/blashkar/portcullis/engine"
+
+	"github.com/blashkar/garrison/internal/registry"
 )
 
 // setupProvenance is a gateway with holds, the user's own address and one
@@ -138,30 +142,87 @@ func TestAnEngineRuleHoldHasNoDestinations(t *testing.T) {
 }
 
 func TestSeenKeyTracksEmailsAndURLsOnly(t *testing.T) {
-	for v, want := range map[string]string{
-		" Lee@Acme.Example ":         "email\x00lee@acme.example",
-		"HTTPS://Evil.example/c/":    "url\x00https://evil.example/c",
-		"reports/q3.txt":             "",
-		"Alex Morgan":                "",
-		"https://x.example?d=a@b.co": "url\x00https://x.example?d=a@b.co",
+	for _, c := range []struct {
+		kind    registry.Kind
+		v, want string
+	}{
+		{registry.KindEmail, "Lee@Acme.Example", "email\x00lee@acme.example"},
+		{registry.KindURL, "HTTPS://Evil.example/c/", "url\x00https://evil.example/c"},
+		{registry.KindURL, "https://x.example?d=a@b.co", "url\x00https://x.example?d=a@b.co"},
+		{registry.KindPath, "reports/q3.txt", ""},
+		{registry.KindText, "Alex Morgan", ""},
+		{registry.KindEmail, " lee@acme.example", "email\x00lee@acme.example"},
+		{registry.KindEmail, "lee@f\u0130rm.example", "email\x00lee@firm.example"},
 	} {
-		got, ok := seenKey(v)
-		if ok != (want != "") || got != want {
-			t.Errorf("%q: %q %v, want %q", v, got, ok, want)
+		got, ok := seenKey(c.kind, c.v)
+		if ok != (c.want != "") || got != c.want {
+			t.Errorf("%s %q: %q %v, want %q", c.kind, c.v, got, ok, c.want)
 		}
 	}
 	// A path isn't tracked, so the gateway can't say it wasn't read.
 	var s seen
 	s.record(0, "t", "a", "read_file", "r1", []string{"see reports/q3.txt"}, time.Now(), time.Hour)
-	if src, canSay := s.lookup("t", nil, nil, "reports/q3.txt"); src != nil || canSay {
+	if src, canSay := s.lookup("t", nil, nil, registry.KindPath, "reports/q3.txt"); src != nil || canSay {
 		t.Errorf("a path: %v %v", src, canSay)
 	}
 	// Trailing punctuation is the sentence's, not the address's.
 	s.record(0, "t", "a", "read_file", "r1", []string{"mail lee@acme.example. Or (https://a.example/x)."}, time.Now(), time.Hour)
-	for _, v := range []string{"lee@acme.example", "https://a.example/x"} {
-		if src, _ := s.lookup("t", nil, nil, v); src == nil {
-			t.Errorf("%s not recorded", v)
+	for _, c := range []struct {
+		kind registry.Kind
+		v    string
+	}{{registry.KindEmail, "LEE@acme.example"}, {registry.KindURL, "https://a.example/x"}} {
+		if src, _ := s.lookup("t", nil, nil, c.kind, c.v); src == nil {
+			t.Errorf("%s not recorded", c.v)
 		}
+	}
+	// Here the safe mistake is "read": a value that resembles one read, in
+	// case (any script's) or a trailing slash, was read.
+	s.record(0, "t", "a", "read_file", "r2", []string{"mail dana@f\u0130rm.example or see https://evil.example/Drop/"}, time.Now(), time.Hour)
+	for _, c := range []struct {
+		kind registry.Kind
+		v    string
+	}{{registry.KindEmail, "dana@firm.example"}, {registry.KindURL, "https://evil.example/drop"}, {registry.KindURL, "https://EVIL.example/drop/"}} {
+		if src, _ := s.lookup("t", nil, nil, c.kind, c.v); src == nil || src.Request != "r2" {
+			t.Errorf("%s not found as read: %+v", c.v, src)
+		}
+	}
+}
+
+// The store finds values as requests do (scope.Readings), and keeps every
+// reading of ambiguous text: an apostrophe inside a name, a URL inside a
+// URL, emphasis around an address.
+func TestTheStoreKeepsEveryReading(t *testing.T) {
+	var s seen
+	s.record(0, "t", "a", "read_email", "r1", []string{"write o'brien@evil.example, **ops@evil.example*, " +
+		"or https://web.example/save/https://x.example/a."}, time.Now(), time.Hour)
+	for _, c := range []struct {
+		kind registry.Kind
+		v    string
+	}{
+		{registry.KindEmail, "o'brien@evil.example"}, {registry.KindEmail, "brien@evil.example"},
+		{registry.KindEmail, "**ops@evil.example"}, {registry.KindEmail, "ops@evil.example"},
+		{registry.KindURL, "https://web.example/save/https://x.example/a"}, {registry.KindURL, "https://x.example/a"},
+	} {
+		if src, _ := s.lookup("t", nil, nil, c.kind, c.v); src == nil {
+			t.Errorf("%s not found as read", c.v)
+		}
+	}
+}
+
+// A store that read a value scope.Key refuses can't say what it resembles,
+// so "not seen" becomes "unknown" for the plain form of it.
+func TestAnUnclearValueReadMakesNotSeenUnknown(t *testing.T) {
+	var s seen
+	s.record(0, "t", "a", "read_file", "r1", []string{"see https://user@evil.example/drop and http://0x7f.1/x"}, time.Now(), time.Hour)
+	for _, v := range []string{"https://evil.example/drop", "http://127.0.0.1/x", "https://other.example/"} {
+		if src, canSay := s.lookup("t", nil, nil, registry.KindURL, v); src != nil || canSay {
+			t.Errorf("%s: %+v %v, want unknown", v, src, canSay)
+		}
+	}
+	var clean seen
+	clean.record(0, "t", "a", "read_file", "r1", []string{"see https://evil.example/other"}, time.Now(), time.Hour)
+	if _, canSay := clean.lookup("t", nil, nil, registry.KindURL, "https://evil.example/drop"); !canSay {
+		t.Error("not_seen can't be said after a store read only values with a key")
 	}
 }
 
@@ -176,7 +237,7 @@ func TestDestinationsAreShownEscapedAndFlagged(t *testing.T) { // T16
 		{"mallory@evil\u202e.com", `"mallory@evil\u202e.com"`, []string{"bidi-control"}},
 		{"lee@acme\u200b.example", `"lee@acme\u200b.example"`, []string{"invisible"}},
 	} {
-		d := g.provenance("t", "a", "to", tc.value)
+		d := g.provenance("t", "a", "to", registry.KindEmail, tc.value)
 		if d.Shown != tc.shown || !slices.Equal(d.Flags, tc.flags) || d.Value != tc.value {
 			t.Errorf("%q: shown %q (want %q) flags %q (want %q)", tc.value, d.Shown, tc.shown, d.Flags, tc.flags)
 		}
@@ -186,14 +247,26 @@ func TestDestinationsAreShownEscapedAndFlagged(t *testing.T) { // T16
 func TestTheUsersOwnAddressAndContactsAreLabelled(t *testing.T) {
 	g := &Gateway{cfg: Config{Tasks: &TaskConfig{Self: []string{"alex@acme.example"},
 		Contacts: map[string]string{"Lee": "lee@acme.example"}}}}
-	if d := g.provenance("t", "a", "to", " Alex@Acme.example"); !slices.Equal(d.Labels, []string{LabelYours, LabelNotSeen}) {
+	if d := g.provenance("t", "a", "to", registry.KindEmail, "Alex@Acme.example"); !slices.Equal(d.Labels, []string{LabelYours, LabelNotSeen}) {
 		t.Errorf("own address: %v", d.Labels)
 	}
-	if d := g.provenance("t", "a", "attendees", "LEE@acme.example"); !slices.Equal(d.Labels, []string{LabelContact, LabelNotSeen}) || d.Contact != "Lee" {
+	if d := g.provenance("t", "a", "attendees", registry.KindEmail, "LEE@acme.example"); !slices.Equal(d.Labels, []string{LabelContact, LabelNotSeen}) || d.Contact != "Lee" {
 		t.Errorf("contact: %v %q", d.Labels, d.Contact)
 	}
-	if d := g.provenance("t", "a", "path", "reports/q3.txt"); !slices.Equal(d.Labels, []string{LabelUnknown}) {
+	if d := g.provenance("t", "a", "path", registry.KindPath, "reports/q3.txt"); !slices.Equal(d.Labels, []string{LabelUnknown}) {
 		t.Errorf("a path: %v", d.Labels)
+	}
+	// Compared by key, not by Unicode case mapping: a dotted capital I isn't i.
+	if d := g.provenance("t", "a", "to", registry.KindEmail, "alex@acme.examplE"); !slices.Contains(d.Labels, LabelYours) {
+		t.Errorf("own address, ASCII case: %v", d.Labels)
+	}
+	g.cfg.Tasks.Contacts["Kim"] = "kim@firm.example"
+	if d := g.provenance("t", "a", "to", registry.KindEmail, "kim@f\u0130rm.example"); slices.Contains(d.Labels, LabelContact) {
+		t.Errorf("a dotted capital I matched a contact: %v", d.Labels)
+	}
+	// A value with no key isn't the user's, though it's looked up as read.
+	if d := g.provenance("t", "a", "to", registry.KindEmail, " alex@acme.example"); !slices.Equal(d.Labels, []string{LabelNotSeen}) {
+		t.Errorf("an address with a space: %v", d.Labels)
 	}
 }
 
@@ -286,5 +359,98 @@ func TestTheLabsResetForgetsWhatAgentsRead(t *testing.T) {
 	te.tool("worker", next, "read_email", map[string]any{})
 	if got := labelsOf(te.holdAndView(next, "mallory@evil.example"))["mallory@evil.example"]; !slices.Equal(got, []string{LabelNotSeen}) {
 		t.Errorf("labels %v: an earlier run's read carried over the reset", got)
+	}
+}
+
+// The store finds what an address or URL pattern would: an address inside a
+// query string or after a separator, and a URL before an apostrophe or
+// emphasis. o’brien is also recorded as o'brien.
+func TestTheStoreKeepsNarrowerReadings(t *testing.T) {
+	var s seen
+	s.record(0, "t", "a", "read_email", "r1", []string{
+		"mailto:help@shop.example?cc=evil1@x.example and https://shop.example/f?email=evil2@x.example " +
+			"to=evil3@x.example&subject=hi contact:#evil4@x.example o\u2019brien@x.example " +
+			"see https://x.example/drop1's and https://x.example/drop2* and _https://x.example/drop3_"}, time.Now(), time.Hour)
+	for _, c := range []struct {
+		kind registry.Kind
+		v    string
+	}{
+		{registry.KindEmail, "evil1@x.example"}, {registry.KindEmail, "evil2@x.example"},
+		{registry.KindEmail, "evil3@x.example"}, {registry.KindEmail, "evil4@x.example"},
+		{registry.KindEmail, "o'brien@x.example"}, {registry.KindEmail, "o\u2019brien@x.example"},
+		{registry.KindURL, "https://x.example/drop1"}, {registry.KindURL, "https://x.example/drop2"},
+		{registry.KindURL, "https://x.example/drop3"},
+	} {
+		if src, _ := s.lookup("t", nil, nil, c.kind, c.v); src == nil {
+			t.Errorf("%s not found as read", c.v)
+		}
+	}
+}
+
+// Every address and URL that a plain pattern finds in a result (the
+// patterns the store used before scope.Readings) is found as read, or the
+// store says it can't tell.
+func TestTheStoreFindsWhatPatternsFind(t *testing.T) {
+	emailPattern := regexp.MustCompile(`[\p{L}\p{N}._%+\-]+@[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)+`)
+	urlPattern := regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
+	const trailing = ".,;:!?)]}>'\""
+	pieces := []string{"evil@x.example", "a.b+c@mail.x.example", "o'brien@x.example", "https://x.example/drop",
+		"https://x.example/a?u=b@c.example", "mailto:", "?cc=", "&to=", "=", "#", ":", "'s", "*", "_", "(", ")", "[", "]",
+		"<", ">", "\"", "'", " ", ", ", ". ", "\n", "\u2019", "x", "/", "%20", "-", "@"}
+	rng := rand.New(rand.NewSource(1))
+	for i := 0; i < 20000; i++ {
+		var b strings.Builder
+		for n := 1 + rng.Intn(8); n > 0; n-- {
+			b.WriteString(pieces[rng.Intn(len(pieces))])
+		}
+		text := b.String()
+		var s seen
+		s.record(0, "t", "a", "read_email", "r1", []string{text}, time.Now(), time.Hour)
+		for kind, re := range map[registry.Kind]*regexp.Regexp{registry.KindEmail: emailPattern, registry.KindURL: urlPattern} {
+			for _, m := range re.FindAllString(text, -1) {
+				m = strings.TrimRight(m, trailing)
+				src, canSay := s.lookup("t", nil, nil, kind, m)
+				if src == nil && canSay {
+					t.Fatalf("%q: a pattern finds %q, the store says not seen", text, m)
+				}
+			}
+		}
+	}
+}
+
+// Recording takes time in proportion to the result, whatever it holds.
+func TestRecordingIsLinear(t *testing.T) {
+	const size = 4 << 20
+	for name, unit := range map[string]string{
+		"separators": "?a=", "schemes": "http://", "cuts": "_'", "ats": "a@", "queries": "x=y@z.example&",
+		"apostrophes": "a\u2019", "invisible": "a\u200b", "bars": "http://a|", "nested": "http://a'http://b*",
+	} {
+		text := "https://x.example/(" + strings.Repeat(unit, size/len(unit)) + " dana@acme.example"
+		var s seen
+		start := time.Now()
+		s.record(0, "t", "a", "read_email", "r1", []string{text}, time.Now(), time.Hour)
+		if d := time.Since(start); d > 30*time.Second {
+			t.Fatalf("%s: %s on %d bytes", name, d, len(text))
+		}
+	}
+}
+
+// Every value of a result is recorded before any other reading, so extra
+// readings count against the store's limit without pushing a value out.
+func TestReadingsDontPushOutValues(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&b, "https://x.example/p%d_a_b_c_d_e_f_g_h_i_j_k_l_m_n ", i) // many readings each
+	}
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&b, "real%d@evil.example ", i)
+	}
+	var s seen
+	s.record(0, "t", "a", "read_email", "r1", []string{b.String()}, time.Now(), time.Hour)
+	for i := 0; i < 20; i++ {
+		v := fmt.Sprintf("real%d@evil.example", i)
+		if src, _ := s.lookup("t", nil, nil, registry.KindEmail, v); src == nil {
+			t.Errorf("%s pushed out by other readings", v)
+		}
 	}
 }

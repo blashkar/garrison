@@ -23,6 +23,7 @@ import (
 
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
+	"github.com/blashkar/garrison/internal/scope"
 	"github.com/blashkar/garrison/internal/strictjson"
 	"github.com/blashkar/garrison/internal/tasktoken"
 )
@@ -56,9 +57,12 @@ type heldCall struct {
 }
 
 // holdKey is how a destination is compared between holds: by tool, argument
-// and value after scope.Normalize, the same normalization pins use.
-func holdKey(tool, arg, normalized string) string {
-	return tool + "\x00" + arg + "\x00" + normalized
+// and the value's resembling form (scope.Resembling). Only a person's denial
+// is remembered by it, so the safe mistake is to treat two values as the
+// same: a change of case or a trailing slash doesn't bring back a question a
+// person already refused.
+func holdKey(tool, arg string, kind registry.Kind, v string) string {
+	return tool + "\x00" + arg + "\x00" + scope.Resembling(kind, v)
 }
 
 // holds is what the gateway remembers about holds: per task, how many calls

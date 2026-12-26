@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/blashkar/garrison/internal/audit"
 	"github.com/blashkar/garrison/internal/registry"
+	"github.com/blashkar/garrison/internal/scope"
 	"github.com/blashkar/garrison/internal/serve"
 	"github.com/blashkar/garrison/internal/strictjson"
 	"github.com/blashkar/garrison/internal/tasktoken"
@@ -118,6 +120,20 @@ func New(cfg Config) (*Gateway, error) {
 	if g.cfg.ModelMaxBody < 0 || g.cfg.ModelMaxCalls < 0 || g.cfg.ModelMaxCallsPerAgent < 0 ||
 		g.cfg.ModelWait < 0 || g.cfg.ModelMaxWaitingPerAgent < 0 {
 		return nil, errors.New("model limits must be positive")
+	}
+	if tc := cfg.Tasks; tc != nil {
+		// An address with no key could never be pinned or recognised: the
+		// user would find their own address, or a contact's, refused.
+		for _, a := range tc.Self {
+			if _, ok := scope.Key(registry.KindEmail, a); !ok {
+				return nil, fmt.Errorf("the user's address %q isn't one bare email address (see ADR-0010)", a)
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(tc.Contacts)) {
+			if _, ok := scope.Key(registry.KindEmail, tc.Contacts[name]); !ok {
+				return nil, fmt.Errorf("contact %q: %q isn't one bare email address (see ADR-0010)", name, tc.Contacts[name])
+			}
+		}
 	}
 	withModels := 0
 	for _, name := range cfg.Registry.Names() {

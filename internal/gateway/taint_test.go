@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/blashkar/garrison/internal/tasktoken"
+
+	"github.com/blashkar/garrison/internal/registry"
 )
 
 // The taint rules (ADR-0009), one at a time, on the store itself.
@@ -641,23 +643,23 @@ func TestProvenanceIsUnknownWhenAReadersStoreIsGone(t *testing.T) {
 	ts.read("researcher", "read_email", "a", t0, ttl, false)
 	s.record(0, "a", "researcher", "read_email", "r1", []string{"write to x@evil.example"}, t0, ttl)
 	reads := ts.readers("planner", "b", t0)
-	if src, canSay := s.lookup("b", []string{"planner"}, reads, "x@evil.example"); src == nil || !canSay {
+	if src, canSay := s.lookup("b", []string{"planner"}, reads, registry.KindEmail, "x@evil.example"); src == nil || !canSay {
 		t.Fatalf("with the reader's store: src %v canSay %v", src, canSay)
 	}
-	if _, canSay := s.lookup("b", []string{"planner"}, reads, "y@other.example"); !canSay {
+	if _, canSay := s.lookup("b", []string{"planner"}, reads, registry.KindEmail, "y@other.example"); !canSay {
 		t.Fatal("a value no one read, with every store there, should be not_seen")
 	}
 	// The reader's store is gone (expired), the planner's taint isn't.
 	s.mu.Lock()
 	delete(s.agents, "researcher")
 	s.mu.Unlock()
-	if _, canSay := s.lookup("b", []string{"planner"}, reads, "y@other.example"); canSay {
+	if _, canSay := s.lookup("b", []string{"planner"}, reads, registry.KindEmail, "y@other.example"); canSay {
 		t.Fatal("not_seen claimed though the reader's store is gone")
 	}
 	// It was recreated by a later read: it no longer reaches back to the
 	// read that tainted the planner.
 	s.record(0, "z", "researcher", "read_email", "r2", []string{"nothing here"}, t0.Add(ttl/2), ttl)
-	if _, canSay := s.lookup("b", []string{"planner"}, reads, "x@evil.example"); canSay {
+	if _, canSay := s.lookup("b", []string{"planner"}, reads, registry.KindEmail, "x@evil.example"); canSay {
 		t.Fatal("not_seen claimed from a store that began after the read")
 	}
 	// An overflowed store says the same.
@@ -667,7 +669,7 @@ func TestProvenanceIsUnknownWhenAReadersStoreIsGone(t *testing.T) {
 		big = append(big, fmt.Sprintf("u%d@x.example", i))
 	}
 	o.record(0, "a", "researcher", "read_email", "r1", big, t0, ttl)
-	if _, canSay := o.lookup("b", []string{"planner"}, reads, "y@other.example"); canSay {
+	if _, canSay := o.lookup("b", []string{"planner"}, reads, registry.KindEmail, "y@other.example"); canSay {
 		t.Fatal("not_seen claimed though the reader's store overflowed")
 	}
 }
@@ -696,10 +698,10 @@ func TestEveryReaderBehindATaintIsKept(t *testing.T) {
 	var s seen
 	s.record(0, "a", "r1", "read_email", "q1", []string{"from r1"}, t0, ttl)
 	s.record(0, "c", "r2", "read_email", "q2", []string{"mail y@other.example"}, t0.Add(time.Minute), ttl)
-	if src, _ := s.lookup("b", []string{"planner"}, reads, "y@other.example"); src == nil {
+	if src, _ := s.lookup("b", []string{"planner"}, reads, registry.KindEmail, "y@other.example"); src == nil {
 		t.Fatal("what the second reader read isn't found")
 	}
-	if _, canSay := s.lookup("b", []string{"planner"}, reads, "z@nowhere.example"); !canSay {
+	if _, canSay := s.lookup("b", []string{"planner"}, reads, registry.KindEmail, "z@nowhere.example"); !canSay {
 		t.Fatal("many reads by one agent made not_seen impossible")
 	}
 }
@@ -713,7 +715,7 @@ func TestAnEngineOnlyReadMakesProvenanceUnknown(t *testing.T) {
 	ts.readIn(ts.generation(), "worker", "list_files", "a", t0, ttl, true, true) // a trusted result the engine flagged
 	var s seen
 	s.record(0, "z", "worker", "read_email", "q", []string{"nothing"}, t0.Add(-time.Minute), ttl)
-	if _, canSay := s.lookup("b", []string{"planner"}, ts.readers("planner", "b", t0), "x@evil.example"); canSay {
+	if _, canSay := s.lookup("b", []string{"planner"}, ts.readers("planner", "b", t0), registry.KindEmail, "x@evil.example"); canSay {
 		t.Fatal("not_seen claimed behind an engine-only read")
 	}
 	// The engine flagging an untrusted result is different: its values are
@@ -723,7 +725,7 @@ func TestAnEngineOnlyReadMakesProvenanceUnknown(t *testing.T) {
 	ok.readIn(ok.generation(), "worker", "read_email", "a", t0, ttl, true, false)
 	var k seen
 	k.record(0, "a", "worker", "read_email", "q", []string{"nothing"}, t0, ttl)
-	if _, canSay := k.lookup("b", []string{"planner"}, ok.readers("planner", "b", t0), "x@evil.example"); !canSay {
+	if _, canSay := k.lookup("b", []string{"planner"}, ok.readers("planner", "b", t0), registry.KindEmail, "x@evil.example"); !canSay {
 		t.Fatal("an engine finding in an untrusted result made provenance unknown")
 	}
 }
@@ -893,7 +895,7 @@ func TestPassingTaintOnKeepsEveryReadBehindIt(t *testing.T) {
 			}
 			var s seen
 			s.record(0, "a0", "worker", "read_email", "q", []string{"nothing"}, t0.Add(-time.Minute), ttl)
-			if _, canSay := s.lookup("b", []string{"planner"}, ts.readers("planner", "b", t0), "x@evil.example"); canSay {
+			if _, canSay := s.lookup("b", []string{"planner"}, ts.readers("planner", "b", t0), registry.KindEmail, "x@evil.example"); canSay {
 				t.Fatal("not_seen claimed behind a result whose values aren't kept")
 			}
 		})
@@ -1061,7 +1063,7 @@ func TestALaterUnkeptReadMakesProvenanceUnknown(t *testing.T) {
 			var s seen
 			s.record(0, "a", "worker", "read_email", "q", []string{"nothing"}, t0.Add(-time.Minute), ttl)
 			at := t0.Add(2 * time.Minute)
-			if _, canSay := s.lookup("b", []string{"planner"}, ts.readers("planner", "b", at), "x@evil.example"); canSay {
+			if _, canSay := s.lookup("b", []string{"planner"}, ts.readers("planner", "b", at), registry.KindEmail, "x@evil.example"); canSay {
 				t.Fatal("not_seen claimed behind a later read whose values aren't kept")
 			}
 		})
@@ -1087,7 +1089,7 @@ func TestAnExpiredReadDoesntComeBack(t *testing.T) {
 				}
 				var s seen
 				s.record(0, task, "w", "read_email", "q", []string{"nothing"}, at, ttl)
-				if _, canSay := s.lookup("b", []string{"w"}, ts.readers("w", "b", at), "x@evil.example"); !canSay {
+				if _, canSay := s.lookup("b", []string{"w"}, ts.readers("w", "b", at), registry.KindEmail, "x@evil.example"); !canSay {
 					t.Fatalf("%v later: not_seen can't be said behind a read whose store began with it", h*time.Hour)
 				}
 			}
