@@ -97,7 +97,7 @@ func (v *seenValues) add(key string, src readSource) {
 // read's audit record: "full" if it filled one, "unclear" if it made one
 // unable to say what a value it read resembles, or both; from then on that
 // store answers "unknown", not "not seen".
-func (s *seen) record(gen uint64, task, agent, tool, request string, texts []string, now time.Time, ttl time.Duration) (became string) {
+func (s *seen) record(gen uint64, task, agent, tool, request string, texts []string, now time.Time, ttl time.Duration) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if gen != s.gen {
@@ -124,17 +124,7 @@ func (s *seen) record(gen uint64, task, agent, tool, request string, texts []str
 		s.agents[agent] = a
 	}
 	a.until = now.Add(ttl)
-	wasFull, wasUnclear := t.overflow || a.overflow, t.unclear || a.unclear
-	defer func() {
-		var what []string
-		if !wasFull && (t.overflow || a.overflow) {
-			what = append(what, "full")
-		}
-		if !wasUnclear && (t.unclear || a.unclear) {
-			what = append(what, "unclear")
-		}
-		became = strings.Join(what, " ")
-	}()
+	before := [2]seenValues{*t, *a} // each store's state, compared separately at the end
 	src := readSource{Tool: tool, Request: request}
 	// The same finder as for requests, with every reading of the text
 	// (scope.Readings): here the safe mistake is to record too much. Every
@@ -167,7 +157,14 @@ func (s *seen) record(gen uint64, task, agent, tool, request string, texts []str
 			}
 		}
 	}
-	return became // set as it returns
+	var what []string
+	if !before[0].overflow && t.overflow || !before[1].overflow && a.overflow {
+		what = append(what, "full")
+	}
+	if !before[0].unclear && t.unclear || !before[1].unclear && a.unclear {
+		what = append(what, "unclear")
+	}
+	return strings.Join(what, " ")
 }
 
 // reset forgets every seen value, of every task and agent, and returns how

@@ -44,7 +44,8 @@ const maxStarts = 8
 // Readings returns the values of kind written in a result's text, for the
 // store of values read: each value as a request's would be read (values),
 // and its other readings (others), since there the safe mistake is to record
-// too much, and a text with percent-escapes is decoded once and read again.
+// too much, and a text with percent-escapes is decoded once and read again:
+// the values found there are values too.
 // For an address: with and without emphasis, with ' for ’, what
 // follows a separator or apostrophe inside it (?cc=, #, o'), and with a
 // hyphen at its domain's end. For a URL: before trimming, ending at an
@@ -68,7 +69,7 @@ func Readings(text string, kind registry.Kind) (values, others []string, complet
 		} else {
 			vs, os, ok = findURLs(decoded, true)
 		}
-		others = append(append(others, vs...), os...)
+		values, others = append(values, vs...), append(others, os...)
 		complete = complete && ok
 	}
 	return values, others, complete
@@ -269,6 +270,11 @@ func findURLs(text string, all bool) (out, others []string, complete bool) {
 			}
 			for _, st := range starts {
 				u := text[st:end]
+				if st > i {
+					// A URL inside another is a value read too: one with no
+					// key makes the store unclear, as it would on its own.
+					out = append(out, trimURL(u, ""))
+				}
 				others = append(others, u, trimURL(u, ""))
 				// A URL inside another, as a query value, also ends at the
 				// next parameter (url=https://evil.example/drop&id=9).

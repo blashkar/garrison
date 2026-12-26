@@ -518,3 +518,42 @@ func TestAReadSaysWhenTheStoreStopsSayingNotSeen(t *testing.T) {
 		}
 	}
 }
+
+// Each store is compared on its own: with the reader's store already full, a
+// read that fills a new task's store still says so, and one that fills
+// nothing new says nothing.
+func TestEachStoreSaysWhenItFills(t *testing.T) {
+	many := func(n int) string {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "u%d@evil.example ", i)
+		}
+		return b.String()
+	}
+	var s seen
+	now := time.Now()
+	if got := s.record(0, "a", "w", "read_email", "r1", []string{many(maxSeenPerTask + 5)}, now, time.Hour); got != "full" {
+		t.Fatalf("filling both stores: %q", got)
+	}
+	if got := s.record(0, "b", "w", "read_email", "r2", []string{many(3)}, now, time.Hour); got != "" {
+		t.Fatalf("filling nothing new: %q", got)
+	}
+	if got := s.record(0, "c", "w", "read_email", "r3", []string{many(maxSeenPerTask + 5)}, now, time.Hour); got != "full" {
+		t.Fatalf("filling a new task's store, the reader's already full: %q", got)
+	}
+}
+
+// A value with no key makes the store unclear whether it was written plainly,
+// percent-encoded, or inside another URL.
+func TestAnEscapedValueWithNoKeyMakesTheStoreUnclear(t *testing.T) {
+	for _, text := range []string{"see https://user@evil.example/drop", "see https://t.example/r?u=https%3A%2F%2Fuser%40evil.example%2Fdrop",
+		"see https://t.example/r?u=https://user@evil.example/drop"} {
+		var s seen
+		if got := s.record(0, "t", "a", "read_email", "r1", []string{text}, time.Now(), time.Hour); got != "unclear" {
+			t.Errorf("%q: %q, want unclear", text, got)
+		}
+		if _, canSay := s.lookup("t", nil, nil, registry.KindURL, "https://evil.example/drop"); canSay {
+			t.Errorf("%q: not_seen can be said", text)
+		}
+	}
+}

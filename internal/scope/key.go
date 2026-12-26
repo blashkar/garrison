@@ -198,21 +198,6 @@ func isASCII(s string) bool {
 // a URL, trailing slashes before the query or fragment; for a path, slashes
 // at either end. A value with no key is taken as written, less the space
 // around it. It never pins anything: pins use Key.
-// AsRead is the form in which a value is compared with the values read in
-// untrusted results: Resembling, and for a URL without its query and
-// fragment, so a URL whose scheme, host and path were read counts as read
-// whatever its query. A person's refusal keeps the query (Resembling):
-// refusing /page?id=1 isn't refusing /page?id=2.
-func AsRead(kind registry.Kind, v string) string {
-	r := Resembling(kind, v)
-	if kind == registry.KindURL {
-		if i := strings.IndexAny(r, "?#"); i >= 0 {
-			r = strings.TrimRight(r[:i], "/")
-		}
-	}
-	return r
-}
-
 func Resembling(kind registry.Kind, v string) string {
 	if k, ok := Key(kind, v); ok {
 		v = k
@@ -231,4 +216,19 @@ func Resembling(kind registry.Kind, v string) string {
 		v = strings.Trim(v, "/")
 	}
 	return v
+}
+
+// AsRead is the form in which a value is compared with the values read in
+// untrusted results: Resembling, and for a URL without its query and
+// fragment, so a URL whose scheme, host and path were read counts as read
+// whatever its query. A person's refusal keeps the query (Resembling):
+// refusing /page?id=1 isn't refusing /page?id=2.
+func AsRead(kind registry.Kind, v string) string {
+	r := Resembling(kind, v)
+	if kind == registry.KindURL {
+		if i := strings.IndexAny(r, "?#"); i >= 0 {
+			r = strings.TrimRight(r[:i], "/")
+		}
+	}
+	return r
 }
