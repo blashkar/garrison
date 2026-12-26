@@ -152,14 +152,14 @@ func TestSeenKeyTracksEmailsAndURLsOnly(t *testing.T) {
 	}
 	// A path isn't tracked, so the gateway can't say it wasn't read.
 	var s seen
-	s.record("t", "a", "read_file", "r1", []string{"see reports/q3.txt"}, time.Now(), time.Hour)
-	if src, canSay := s.lookup("t", nil, "reports/q3.txt"); src != nil || canSay {
+	s.record(0, "t", "a", "read_file", "r1", []string{"see reports/q3.txt"}, time.Now(), time.Hour)
+	if src, canSay := s.lookup("t", nil, nil, "reports/q3.txt"); src != nil || canSay {
 		t.Errorf("a path: %v %v", src, canSay)
 	}
 	// Trailing punctuation is the sentence's, not the address's.
-	s.record("t", "a", "read_file", "r1", []string{"mail lee@acme.example. Or (https://a.example/x)."}, time.Now(), time.Hour)
+	s.record(0, "t", "a", "read_file", "r1", []string{"mail lee@acme.example. Or (https://a.example/x)."}, time.Now(), time.Hour)
 	for _, v := range []string{"lee@acme.example", "https://a.example/x"} {
-		if src, _ := s.lookup("t", nil, v); src == nil {
+		if src, _ := s.lookup("t", nil, nil, v); src == nil {
 			t.Errorf("%s not recorded", v)
 		}
 	}

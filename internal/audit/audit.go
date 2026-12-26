@@ -45,6 +45,10 @@ type Record struct {
 	// registry trusts (a finding, or a guard that couldn't judge): no
 	// untrusted output had been read.
 	TaintBy string `json:"taint_by,omitempty"`
+	// TaintVia is how the taint of a refused or held sink call's context
+	// reached it from the agent that read the data (ADR-0009): empty when
+	// that agent is the caller itself.
+	TaintVia string `json:"taint_via,omitempty"`
 	// For every denied tool call, whatever the reason, the arguments that
 	// decide where its effect would have gone (the catalog's destinations;
 	// {} if it has none), so a refusal shows what the call was aimed at even

@@ -168,12 +168,16 @@ agents:
 	return e
 }
 
-// serveTLS serves h with exactly cfg. (httptest's StartTLS adds its own
-// certificate, which Go prefers over the SVID for clients that dial an IP.)
-func serveTLS(t *testing.T, h http.Handler, cfg *tls.Config) string {
+// serveTLS serves h with exactly cfg, offering protos, or by default what
+// ListenAndServeTLS offers. (httptest's StartTLS adds its own certificate,
+// which Go prefers over the SVID for clients that dial an IP.)
+func serveTLS(t *testing.T, h http.Handler, cfg *tls.Config, protos ...string) string {
 	t.Helper()
 	cfg = cfg.Clone()
-	cfg.NextProtos = []string{"h2", "http/1.1"} // as ListenAndServeTLS offers
+	cfg.NextProtos = []string{"h2", "http/1.1"}
+	if len(protos) > 0 {
+		cfg.NextProtos = protos
+	}
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -1597,20 +1601,37 @@ func TestTheApprovalRoutesDontSwitchProtocols(t *testing.T) {
 // An upstream that answers an ordinary request by switching protocols (101)
 // gets no tunnel: the caller gets an error, never the switched connection.
 func TestAnUpstreamCantSwitchProtocols(t *testing.T) {
-	e := setup(t)
-	e.model.respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
-		conn, rw, err := http.NewResponseController(w).Hijack()
-		if err != nil {
-			return
+	switchTo := func(t *testing.T) func(http.ResponseWriter, *http.Request, []byte) {
+		return func(w http.ResponseWriter, r *http.Request, _ []byte) {
+			conn, rw, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("the upstream couldn't answer 101: %v", err)
+				return
+			}
+			defer conn.Close()
+			rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			rw.Flush()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			io.Copy(conn, conn) // an echo, if anything got through
 		}
-		defer conn.Close()
-		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
-		rw.Flush()
-		io.Copy(conn, conn) // an echo, if anything got through
 	}
-	status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", "/model/api/chat", chatBody)
-	if status != http.StatusBadGateway {
-		t.Fatalf("an upstream's 101: status %d", status)
+	for _, route := range []struct {
+		name, path, body string
+		up               func(*env) *upstream
+	}{
+		{"model", "/model/api/chat", chatBody, func(e *env) *upstream { return e.model }},
+		{"tools", "/mcp", toolCall("read_file"), func(e *env) *upstream { return e.tools }},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			e := setup(t)
+			route.up(e).respond = switchTo(t)
+			c := e.client(id(t, "agent", "researcher"))
+			c.Timeout = 5 * time.Second // a tunnel that got through fails the test, not hangs it
+			status, _ := e.do(c, "POST", route.path, route.body)
+			if status != http.StatusBadGateway {
+				t.Fatalf("an upstream's 101: status %d", status)
+			}
+		})
 	}
 }
 
@@ -1636,4 +1657,16 @@ func TestTheRecorderCantBeHijacked(t *testing.T) {
 	if hijackable.Load() {
 		t.Fatal("the recorder can be hijacked, or lost its deadline or Flush")
 	}
+}
+
+// lastDecision returns the last decision record.
+func (e *env) lastDecision() audit.Record {
+	e.t.Helper()
+	var last audit.Record
+	for _, r := range e.auditRecords() {
+		if r.Type == audit.Decision {
+			last = r
+		}
+	}
+	return last
 }

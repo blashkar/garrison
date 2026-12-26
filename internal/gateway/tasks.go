@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/blashkar/garrison/internal/registry"
@@ -41,208 +40,6 @@ func (c *TaskConfig) now() time.Time {
 		return c.Now()
 	}
 	return time.Now()
-}
-
-// taints records which tasks, and which agents, have read untrusted data.
-//
-// The sink rule applies to a call when any of these has:
-//
-//   - its task. Once anything under a task reads untrusted data, every call
-//     under that task's token is tainted, for as long as the task's tokens
-//     last. The gateway sees calls, not what an agent's model carries from
-//     one message into the next, nor what one agent leaves in a file or an
-//     email for another to read. A label on the task as a whole doesn't
-//     depend on any of that, or on when an A2A reply arrives.
-//   - the calling agent itself. An agent process can hold several live task
-//     tokens, and its memory isn't partitioned by task: a context tainted in
-//     task B could otherwise present task A's clean token (adversary A2
-//     controls the agent). Its own taint lasts until no token that was live
-//     when it was set can still be used: the task TTL from the moment it's set.
-//   - any other agent that has acted under the task, for the same reason:
-//     its reply carries whatever its context holds.
-//
-// Which agent read what, under which task and when, is kept to explain a
-// refusal in the audit; it doesn't change what's refused.
-type taints struct {
-	mu     sync.Mutex
-	agents map[string]taint      // agent -> its own taint
-	tasks  map[string]*taskTaint // task -> its taint and the agents that acted under it
-}
-
-type taskTaint struct {
-	taint   *taint // nil until something under the task reads untrusted data
-	members map[string]bool
-	until   time.Time // when every token of the task has expired
-}
-
-// taint is one read of untrusted data: who read which tool, under which task,
-// and when. It's set again by each later read, so it names the latest.
-//
-// byEngine marks a taint set only because portcullis's engine found something
-// in a result the registry trusts. A later untrusted read replaces it; it
-// never replaces an untrusted read, so a context it names was tainted by the
-// engine alone.
-type taint struct {
-	agent    string
-	tool     string
-	task     string
-	at       time.Time
-	until    time.Time
-	byEngine bool
-}
-
-// describe names the taint to the agent refused: the tool, and the agent
-// that read it when that isn't the one being refused.
-func (tt taint) describe(caller string) string {
-	if tt.agent == caller {
-		return tt.tool
-	}
-	return tt.tool + ", read by " + tt.agent
-}
-
-// detail is the audit's fuller account.
-func (tt taint) detail() string {
-	what := tt.tool
-	if tt.byEngine {
-		what = "portcullis's finding in " + tt.tool
-	}
-	return fmt.Sprintf("tainted by %s, read by %s under %s at %s", what, tt.agent, tt.task,
-		tt.at.UTC().Format(time.RFC3339))
-}
-
-// join records that agent acts under task, whose tokens last ttl from now at
-// most.
-func (t *taints) join(task, agent string, now time.Time, ttl time.Duration) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.prune(now)
-	t.task(task, now, ttl).members[agent] = true
-}
-
-// task returns task's entry, made if it's new. Callers hold mu.
-func (t *taints) task(task string, now time.Time, ttl time.Duration) *taskTaint {
-	if t.tasks == nil {
-		t.tasks = map[string]*taskTaint{}
-	}
-	tt, ok := t.tasks[task]
-	if !ok {
-		tt = &taskTaint{members: map[string]bool{}, until: now.Add(ttl)}
-		t.tasks[task] = tt
-	}
-	return tt
-}
-
-// read taints agent, and task, for agent reading tool's untrusted output;
-// with byEngine, for what portcullis's engine found in tool's result. An
-// engine taint doesn't replace a taint from untrusted output.
-func (t *taints) read(agent, tool, task string, now time.Time, ttl time.Duration, byEngine bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.prune(now)
-	tt := taint{agent: agent, tool: tool, task: task, at: now, until: now.Add(ttl), byEngine: byEngine}
-	if t.agents == nil {
-		t.agents = map[string]taint{}
-	}
-	if prev, ok := t.agents[agent]; byEngine && ok && !prev.byEngine {
-		// Keep the untrusted read as the source, but never shorten the taint:
-		// the finding lasts a full TTL from now, like any other.
-		prev.until = later(prev.until, tt.until)
-		t.agents[agent] = prev
-	} else {
-		t.agents[agent] = tt
-	}
-	e := t.task(task, now, ttl)
-	e.members[agent] = true
-	if byEngine && e.taint != nil && !e.taint.byEngine {
-		kept := *e.taint
-		kept.until = later(kept.until, tt.until)
-		e.taint = &kept
-	} else {
-		e.taint = &tt
-	}
-}
-
-func later(a, b time.Time) time.Time {
-	if b.After(a) {
-		return b
-	}
-	return a
-}
-
-// get reports whether a call by agent under task is tainted, and by what.
-// A taint found through an agent is kept on the task: it never drops back.
-// Where the task, the agent or another member has a taint from untrusted
-// output, that's the one named, so an engine taint is named only when the
-// engine alone tainted the context.
-func (t *taints) get(agent, task string, now time.Time) (taint, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.prune(now)
-	var best *taint
-	consider := func(tt taint) {
-		if best == nil || (best.byEngine && !tt.byEngine) {
-			best = &tt
-		}
-	}
-	e := t.tasks[task]
-	if e != nil && e.taint != nil {
-		consider(*e.taint)
-	}
-	if tt, ok := t.agents[agent]; ok {
-		consider(tt)
-	}
-	if e != nil {
-		for member := range e.members {
-			if tt, ok := t.agents[member]; ok {
-				consider(tt)
-			}
-		}
-	}
-	if best == nil {
-		return taint{}, false
-	}
-	if e != nil && (e.taint == nil || (e.taint.byEngine && !best.byEngine)) {
-		kept := *best
-		e.taint = &kept
-	}
-	return *best, true
-}
-
-// members returns the agents that have acted under task.
-func (t *taints) members(task string) []string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	var out []string
-	if e := t.tasks[task]; e != nil {
-		for m := range e.members {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-// reset clears every taint and returns how many agents were tainted. Only the
-// lab's test control calls it (Config.TestControls).
-func (t *taints) reset() int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	n := len(t.agents)
-	t.agents, t.tasks = nil, nil
-	return n
-}
-
-// prune drops what can no longer apply to a usable token. Callers hold mu.
-func (t *taints) prune(now time.Time) {
-	for agent, tt := range t.agents {
-		if !now.Before(tt.until) {
-			delete(t.agents, agent)
-		}
-	}
-	for task, e := range t.tasks {
-		if !now.Before(e.until) {
-			delete(t.tasks, task)
-		}
-	}
 }
 
 // a2aStartsWork are the A2A methods that send a message, and so start work:
@@ -422,11 +219,14 @@ func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *
 		return nil, false
 	}
 	r.Header.Set(tasktoken.Header, next)
-	// Both now act under the task: what either has read taints it, whenever
-	// and however the reply comes back (see taints).
+	// Both now act under the task: what either has read taints it. The
+	// message taints the target before it gets it (rule 2), and the reply
+	// taints the caller as it comes back (rule 3, replyWriter).
 	g.taints.join(grant.Task, caller.Name, tc.now(), tc.TTL)
 	g.taints.join(grant.Task, target.Name, tc.now(), tc.TTL)
-	return r, true
+	g.taints.message(caller.Name, target.Name, grant.Task, tc.now(), tc.TTL)
+	w := g.taints.watch(caller.Name, target.Name, grant.Task, tc.now(), tc.TTL)
+	return r.WithContext(context.WithValue(r.Context(), replyKey{}, w)), true
 }
 
 // toolTask applies the token and the sink rule (I6) to a tool call. It
@@ -493,7 +293,7 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 				if !grant.Pinned(name, arg, normalized) {
 					pinned = false
 					if tainted {
-						rec.r.Detail = tt.detail()
+						rec.r.Detail, rec.r.TaintVia = tt.detail(), tt.via
 						if tt.byEngine {
 							rec.r.TaintBy = "portcullis"
 						}
@@ -537,18 +337,40 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 	return ctx, true
 }
 
-// markRead taints the caller, and its task, for reading a tool's untrusted
-// output: when the call is forwarded, before any of the output comes back.
-func (g *Gateway) markRead(caller, tool, task string) {
-	tc := g.cfg.Tasks
-	g.taints.read(caller, tool, task, tc.now(), tc.TTL, false)
-}
-
 // markFound taints caller and task because portcullis's engine found
 // something in tool's result, or couldn't judge it with the guard model.
-func (g *Gateway) markFound(caller, tool, task string) {
+func (g *Gateway) markFound(gen uint64, caller, tool, task string, untrusted bool) {
 	tc := g.cfg.Tasks
-	g.taints.read(caller, tool, task, tc.now(), tc.TTL, true)
+	g.taints.readIn(gen, caller, tool, task, tc.now(), tc.TTL, true, !untrusted) // a trusted result's values aren't kept
+}
+
+// replyKey carries a reply's watch (taints.watch) from a2aTask to the route.
+type replyKey struct{}
+
+// replyWriter applies rule 3 where a reply reaches its caller: it taints the
+// caller, if the replying agent or the task was tainted while the reply was
+// under way, before anything of the reply is written: each header (a 1xx
+// included), each chunk of the body. The route marks once more before the
+// handler returns, when trailers go. Like recorder, it offers Flush and a read
+// deadline of what's beneath it and nothing else: no Unwrap, so no Hijack.
+type replyWriter struct {
+	http.ResponseWriter
+	mark func()
+}
+
+func (w *replyWriter) WriteHeader(code int) { w.mark(); w.ResponseWriter.WriteHeader(code) }
+
+func (w *replyWriter) Write(b []byte) (int, error) { w.mark(); return w.ResponseWriter.Write(b) }
+
+func (w *replyWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// SetReadDeadline passes a read deadline on to the writer beneath.
+func (w *replyWriter) SetReadDeadline(t time.Time) error {
+	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(t)
 }
 
 // argValues returns a destination argument's values: a string, or a list of strings.

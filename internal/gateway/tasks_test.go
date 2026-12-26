@@ -59,6 +59,13 @@ func setupTasks(t *testing.T, proposal string, testControls ...bool) *taskEnv {
 // setupTasksWith is setupTasks with the gateway's config adjusted by edit.
 func setupTasksWith(t *testing.T, proposal string, edit func(*Config)) *taskEnv {
 	t.Helper()
+	return setupTasksServing(t, proposal, edit)
+}
+
+// setupTasksServing is setupTasksWith with the agents' servers offering
+// only protos.
+func setupTasksServing(t *testing.T, proposal string, edit func(*Config), protos ...string) *taskEnv {
+	t.Helper()
 	ca := testpki.NewCA(t, "garrison.test")
 	e := &env{t: t, ca: ca, gwID: id(t, "gateway"), model: &upstream{}, tools: &upstream{respond: jsonRPCResult},
 		audit: &bytes.Buffer{}, auditMu: &sync.Mutex{}, auditFail: &atomic.Bool{}}
@@ -75,7 +82,7 @@ func setupTasksWith(t *testing.T, proposal string, edit func(*Config)) *taskEnv 
 		u := &upstream{}
 		te.agents[name] = u
 		src := ca.For(t, id(t, "agent", name))
-		inbound[name] = serveTLS(t, u, tlsconfig.MTLSServerConfig(src, src, tlsconfig.AuthorizeID(e.gwID)))
+		inbound[name] = serveTLS(t, u, tlsconfig.MTLSServerConfig(src, src, tlsconfig.AuthorizeID(e.gwID)), protos...)
 	}
 	reg, err := registry.Parse([]byte(fmt.Sprintf(`
 trust_domain: garrison.test
@@ -400,22 +407,25 @@ func TestTaintDoesNotDependOnReplyTiming(t *testing.T) {
 	}
 }
 
-// One task's taint doesn't reach another task, unless an agent in it is
-// tainted itself.
-func TestTasksDontTaintEachOther(t *testing.T) {
+// A task stays clean while nothing reaches its agents' contexts. Once the
+// planner is acting under a task whose worker reads untrusted data, the
+// planner is tainted (ADR-0009), and a task it delegates in next is too:
+// its message carries the planner's context. The refusal says how.
+func TestTaintFollowsTheDelegatorIntoItsOtherTasks(t *testing.T) {
 	te := setupTasks(t, scopeReadAndSendToDana)
 	a, b := te.start(), te.start()
-	te.tool("worker", te.delegate(a, "worker"), "read_email", map[string]any{})
-
 	if ok, body := te.tool("executor", te.delegate(b, "executor"), "send_email",
 		map[string]any{"to": "lee@acme.example"}); !ok {
-		t.Fatalf("a clean task was tainted by another: %s", body)
+		t.Fatalf("a clean task was refused: %s", body)
 	}
-	// The tainted worker now acts in b too: its context comes with it.
-	te.delegate(b, "worker")
+	te.tool("worker", te.delegate(a, "worker"), "read_email", map[string]any{})
 	if ok, _ := te.tool("executor", te.delegate(b, "executor"), "send_email",
 		map[string]any{"to": "lee@acme.example"}); ok {
-		t.Fatal("a task a tainted agent joined stayed clean")
+		t.Fatal("the planner's other task stayed clean after its worker read untrusted data")
+	}
+	if d := te.lastDecision(); d.TaintVia == "" || !strings.Contains(d.Detail, "read by worker") ||
+		!strings.Contains(d.TaintVia, "a message from planner") {
+		t.Fatalf("refusal = %+v", d)
 	}
 }
 
@@ -675,8 +685,11 @@ func TestA2ARequestsTheGatewayCantReadAsOneAreRefused(t *testing.T) {
 	}
 }
 
-// An engine finding renews the agent's taint for a full TTL, even when an
-// untrusted read stays its source.
+// An engine finding taints the agent for a full TTL from the finding, even
+// when an untrusted read tainted it before. Each lasts its own TTL: once the
+// read's has passed, the finding is what applies, so the context is named as
+// tainted by the engine, never as by untrusted output it no longer holds a
+// live taint for.
 func TestAnEngineFindingRenewsTheTaint(t *testing.T) {
 	var ts taints
 	t0, ttl := time.Unix(1_000_000, 0), time.Hour
@@ -686,8 +699,11 @@ func TestAnEngineFindingRenewsTheTaint(t *testing.T) {
 	if !ok {
 		t.Fatal("the agent's taint expired before the engine finding's TTL")
 	}
-	if tt.byEngine || tt.tool != "read_email" {
-		t.Fatalf("taint = %+v, want the untrusted read as its source", tt)
+	if !tt.byEngine || tt.tool != "send_email" {
+		t.Fatalf("taint = %+v, want the engine's finding, the read's TTL having passed", tt)
+	}
+	if tt, _ := ts.get("worker", "c", t0.Add(30*time.Minute)); tt.byEngine || tt.tool != "read_email" {
+		t.Fatalf("while the read's taint lasts, it applies: %+v", tt)
 	}
 }
 
