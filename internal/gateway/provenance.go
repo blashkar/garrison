@@ -34,15 +34,15 @@ const (
 )
 
 // seenKey is how a value of kind is compared with the values read: emails
-// and URLs, in their resembling form (scope.Resembling), not by the strict
-// key pins use. Here the safe mistake is to say "read", so a value that
-// differs from one read only in case or a trailing slash counts as read.
-// Other kinds aren't tracked.
+// and URLs, in the form scope.AsRead gives, not by the strict key pins use.
+// Here the safe mistake is to say "read", so a value that differs from one
+// read only in case, a trailing slash, or a URL's query or fragment counts
+// as read. Other kinds aren't tracked.
 func seenKey(kind registry.Kind, v string) (string, bool) {
 	if kind != registry.KindEmail && kind != registry.KindURL {
 		return "", false
 	}
-	return string(kind) + "\x00" + scope.Resembling(kind, v), true
+	return string(kind) + "\x00" + scope.AsRead(kind, v), true
 }
 
 // readSource is the first untrusted read a value came from.
@@ -92,11 +92,16 @@ func (v *seenValues) add(key string, src readSource) {
 // record keeps the emails and URLs in texts, read by agent from tool under
 // task by request: for the task while its tokens last, and for the agent
 // for one task TTL from this read, as its taint lasts.
-func (s *seen) record(gen uint64, task, agent, tool, request string, texts []string, now time.Time, ttl time.Duration) {
+//
+// It returns what this read did to the stores it was recorded in, for the
+// read's audit record: "full" if it filled one, "unclear" if it made one
+// unable to say what a value it read resembles, or both; from then on that
+// store answers "unknown", not "not seen".
+func (s *seen) record(gen uint64, task, agent, tool, request string, texts []string, now time.Time, ttl time.Duration) (became string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if gen != s.gen {
-		return // read before a reset: not this run's
+		return "" // read before a reset: not this run's
 	}
 	for _, m := range []map[string]*seenValues{s.tasks, s.agents} {
 		for name, v := range m {
@@ -119,6 +124,17 @@ func (s *seen) record(gen uint64, task, agent, tool, request string, texts []str
 		s.agents[agent] = a
 	}
 	a.until = now.Add(ttl)
+	wasFull, wasUnclear := t.overflow || a.overflow, t.unclear || a.unclear
+	defer func() {
+		var what []string
+		if !wasFull && (t.overflow || a.overflow) {
+			what = append(what, "full")
+		}
+		if !wasUnclear && (t.unclear || a.unclear) {
+			what = append(what, "unclear")
+		}
+		became = strings.Join(what, " ")
+	}()
 	src := readSource{Tool: tool, Request: request}
 	// The same finder as for requests, with every reading of the text
 	// (scope.Readings): here the safe mistake is to record too much. Every
@@ -151,6 +167,7 @@ func (s *seen) record(gen uint64, task, agent, tool, request string, texts []str
 			}
 		}
 	}
+	return became // set as it returns
 }
 
 // reset forgets every seen value, of every task and agent, and returns how

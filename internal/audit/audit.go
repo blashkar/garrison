@@ -61,6 +61,11 @@ type Record struct {
 	Portcullis *Engine `json:"portcullis,omitempty"`
 	// Approval is how a call garrison held for a person ended (ADR-0008).
 	Approval *Approval `json:"approval,omitempty"`
+	// Seen, on an untrusted read's completion, is what the read did to the
+	// store of values read for its task or reader (ADR-0008): "full" if it
+	// filled one, "unclear" if it held a value whose form can't be said, or
+	// both. From then on, that store's "not seen" is "unknown".
+	Seen string `json:"seen,omitempty"`
 }
 
 // Engine is one of portcullis's decisions, as returned by its engine: codes,
