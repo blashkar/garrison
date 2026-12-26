@@ -1,0 +1,29 @@
+{
+ "recorded_from": "RemoteA2aAgent: first turn",
+ "headers": {
+  "a2a-version": "1.0",
+  "accept": "text/event-stream",
+  "cache-control": "no-store",
+  "content-type": "application/json"
+ },
+ "body": {
+  "method": "SendStreamingMessage",
+  "params": {
+   "message": {
+    "messageId": "MSG-ID",
+    "role": "ROLE_USER",
+    "parts": [
+     {
+      "text": "do it",
+      "metadata": {
+       "is_user_input": true
+      }
+     }
+    ]
+   },
+   "configuration": {}
+  },
+  "id": "RPC-ID",
+  "jsonrpc": "2.0"
+ }
+}

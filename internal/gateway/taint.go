@@ -364,6 +364,7 @@ type replyWatch struct {
 	targetRec            *agentRec
 	taskRec              *taskTaint
 	seen                 held
+	via                  string // how the reply reaches the caller, for the audit
 	gen                  uint64
 	ttl                  time.Duration
 }
@@ -374,7 +375,25 @@ func (t *taints) watch(caller, target, task string, now time.Time, ttl time.Dura
 	defer t.mu.Unlock()
 	t.prune(now)
 	w := &replyWatch{caller: caller, target: target, task: task, targetRec: t.rec(target),
-		taskRec: t.task(task, now, ttl), gen: t.gen, ttl: ttl}
+		taskRec: t.task(task, now, ttl), via: "a reply from " + target + " under " + task, gen: t.gen, ttl: ttl}
+	return t.register(w, now)
+}
+
+// watchCard starts watching target's agent card on its way to caller. A
+// card is text the target chose, so it's a reply under rule 3; with no task
+// on the request, only the target's own taint counts.
+func (t *taints) watchCard(caller, target string, now time.Time, ttl time.Duration) *replyWatch {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	w := &replyWatch{caller: caller, target: target, targetRec: t.rec(target),
+		taskRec: &taskTaint{members: map[string]bool{}}, // no task: never tainted
+		via:     "the agent card of " + target, gen: t.gen, ttl: ttl}
+	return t.register(w, now)
+}
+
+// register takes what w's target and task hold now, and keeps w until it's
+// released. Callers hold mu.
+func (t *taints) register(w *replyWatch, now time.Time) *replyWatch {
 	for _, tt := range passOn(now, &w.targetRec.held, &w.taskRec.held) {
 		w.seen.add(tt)
 	}
@@ -407,7 +426,7 @@ func (t *taints) reply(w *replyWatch, now time.Time) {
 			continue
 		}
 		tt := *seen // keepOn clones its reads
-		tt.via, tt.until = "a reply from "+w.target+" under "+w.task, now.Add(w.ttl)
+		tt.via, tt.until = w.via, now.Add(w.ttl)
 		t.keepOn(&t.rec(w.caller).held, tt, now)
 	}
 }

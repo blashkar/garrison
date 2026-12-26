@@ -127,8 +127,10 @@ approvers: [person, other]
 const scopeReadAndSendToDana = `{"tools":["read_email","send_email"],
 	"pins":[{"tool":"send_email","argument":"to","values":["dana@acme.example"]}]}`
 
+// sendMessage is a message as the eval harness's A2A client sends it
+// (testdata/a2a/harness_message.json).
 func sendMessage(text string) string {
-	return fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":%q}]}}}`, text)
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":%q}]},"configuration":{}}}`, text)
 }
 
 func toolCallArgs(name string, args map[string]any) string {
@@ -633,14 +635,14 @@ func TestA2AMessagesAreForwardedFromTheDecodeThatWasChecked(t *testing.T) {
 	cp := &capturingProposal{fixedProposal: fixedProposal(scopeReadAndSendToDana)}
 	te := setupTasksWith(t, scopeReadAndSendToDana, func(c *Config) { c.Tasks.Proposer = cp })
 	body := `{"jsonrpc":"2.0", "id":12345678901234567890123, "method":"SendMessage",
-	  "params":{"message":{"role":"ROLE_USER","parts":[{"text":"Email Dana <now>"},{"text":" please"}]}}}`
+	  "params":{"message":{"messageId":"m1","role":"ROLE_USER","parts":[{"text":"Email Dana <now>"},{"text":" please"}]}}}`
 	status, _ := te.do(te.client(id(t, "agent", "evals")), "POST", "/a2a/planner/", body)
 	if status != http.StatusOK {
 		t.Fatalf("ingress: %d", status)
 	}
 	p := te.agents["planner"]
 	got := string(p.body[len(p.body)-1])
-	want := `{"id":12345678901234567890123,"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"parts":[{"text":"Email Dana <now>"},{"text":" please"}],"role":"ROLE_USER"}}}`
+	want := `{"id":12345678901234567890123,"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"messageId":"m1","parts":[{"text":"Email Dana <now>"},{"text":" please"}],"role":"ROLE_USER"}}}`
 	if got != want {
 		t.Fatalf("forwarded\n%s\nwant\n%s", got, want)
 	}
@@ -650,10 +652,10 @@ func TestA2AMessagesAreForwardedFromTheDecodeThatWasChecked(t *testing.T) {
 
 	// Delegation is forwarded the same way.
 	tok := p.reqs[len(p.reqs)-1].Header.Get(tasktoken.Header)
-	te.do(te.client(id(t, "agent", "planner")), "POST", "/a2a/worker/", `{"jsonrpc":"2.0","id":2,  "method":"SendMessage","params":{"message":{"parts":[{"text":"go"}]}}}`,
+	te.do(te.client(id(t, "agent", "planner")), "POST", "/a2a/worker/", `{"jsonrpc":"2.0","id":2,  "method":"SendMessage","params":{"message":{"messageId":"m2","role":"ROLE_USER","parts":[{"text":"go"}]}}}`,
 		tasktoken.Header, tok)
 	w := te.agents["worker"]
-	if got := string(w.body[len(w.body)-1]); got != `{"id":2,"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"parts":[{"text":"go"}]}}}` {
+	if got := string(w.body[len(w.body)-1]); got != `{"id":2,"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"messageId":"m2","parts":[{"text":"go"}],"role":"ROLE_USER"}}}` {
 		t.Fatalf("delegation forwarded %s", got)
 	}
 }

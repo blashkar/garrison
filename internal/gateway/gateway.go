@@ -749,9 +749,22 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// An agent's A2A route serves its card and messages to it, and
-		// nothing else: no other path, no other method.
+		// nothing else: no other path, no other method. The path is matched
+		// as sent, as on the model route: an encoded form or a query is
+		// refused, and so is a card request with a body.
+		if r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+			deny(http.StatusForbidden, CodeA2ARoute, "the A2A route takes plain paths without a query")
+			return
+		}
+		// A2A extensions change what a message means; none are allowed.
+		r.Header.Del("A2A-Extensions")
+		r.Header.Del("X-A2A-Extensions")
 		switch sub := strings.TrimPrefix(path, "/a2a/"+name); {
 		case r.Method == http.MethodGet && sub == "/.well-known/agent-card.json":
+			if r.ContentLength != 0 {
+				deny(http.StatusBadRequest, CodeA2ARoute, "a card request takes no body")
+				return
+			}
 		case r.Method == http.MethodPost && (sub == "" || sub == "/"):
 		default:
 			deny(http.StatusForbidden, CodeA2ARoute, fmt.Sprintf("%s %s isn't served on the A2A route", r.Method, bounded(sub).(string)))
@@ -816,6 +829,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // rpcFields are the keys the gateway decodes from JSON-RPC bodies (MCP and A2A).
 var rpcFields = strictjson.Fields{"jsonrpc", "id", "method", "params", "name", "arguments", "message", "parts", "text"}
+
+// a2aFields are rpcFields and every field an A2A message is checked for
+// (a2aFieldNotAllowed), so no key differs from one of them only in case.
+var a2aFields = append(slices.Clone(rpcFields), "configuration", "messageId", "role", "kind", "metadata",
+	"is_user_input", "taskId", "contextId", "referenceTaskIds", "extensions", "pushNotificationConfig",
+	"taskPushNotificationConfig", "file", "data", "raw", "url")
 
 // mcpMethods are the MCP methods the gateway forwards: tools only.
 var mcpMethods = map[string]bool{
