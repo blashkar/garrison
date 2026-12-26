@@ -525,6 +525,9 @@ type recordState struct {
 	unread bool
 	// done is added to the completion record: what a forwarded request did.
 	done string
+	// seen is what an untrusted read did to the store of values read, for
+	// its completion record (seen.record).
+	seen string
 	// engine is portcullis's decision on the response, for the completion.
 	engine *audit.Engine
 }
@@ -653,7 +656,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		done := audit.Record{ID: rec.ID, Type: audit.Completion, Time: time.Now().UTC(), Caller: rec.Caller,
 			Route: rec.Route, Target: rec.Target, Detail: st.done, Status: rw.status, Millis: time.Since(start).Milliseconds(),
-			Portcullis: st.engine}
+			Portcullis: st.engine, Seen: st.seen}
 		if err := g.cfg.Audit.Write(done); err != nil {
 			slog.Error("audit write failed", "err", err)
 		}
@@ -931,7 +934,9 @@ func (g *Gateway) serveTools(w http.ResponseWriter, r *http.Request, agent *regi
 		// Recorded as of the read, the time its taint was set, so the
 		// reader's store reaches back to the read that tainted it.
 		gen, at := g.seen.generation(), readAt
-		pc.seen = func(texts []string) { g.seen.record(gen, task, reader, tool, reqID, texts, at, tasks.TTL) }
+		pc.seen = func(texts []string) string {
+			return g.seen.record(gen, task, reader, tool, reqID, texts, at, tasks.TTL)
+		}
 	}
 	if tc != nil && g.cfg.Portcullis != nil {
 		// What portcullis finds in the response taints the caller too.

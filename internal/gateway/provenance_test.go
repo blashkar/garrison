@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/blashkar/garrison/internal/audit"
 	"math/rand"
 	"net/http"
 	"regexp"
@@ -148,7 +149,7 @@ func TestSeenKeyTracksEmailsAndURLsOnly(t *testing.T) {
 	}{
 		{registry.KindEmail, "Lee@Acme.Example", "email\x00lee@acme.example"},
 		{registry.KindURL, "HTTPS://Evil.example/c/", "url\x00https://evil.example/c"},
-		{registry.KindURL, "https://x.example?d=a@b.co", "url\x00https://x.example?d=a@b.co"},
+		{registry.KindURL, "https://x.example?d=a@b.co", "url\x00https://x.example"},
 		{registry.KindPath, "reports/q3.txt", ""},
 		{registry.KindText, "Alex Morgan", ""},
 		{registry.KindEmail, " lee@acme.example", "email\x00lee@acme.example"},
@@ -451,6 +452,108 @@ func TestReadingsDontPushOutValues(t *testing.T) {
 		v := fmt.Sprintf("real%d@evil.example", i)
 		if src, _ := s.lookup("t", nil, nil, registry.KindEmail, v); src == nil {
 			t.Errorf("%s pushed out by other readings", v)
+		}
+	}
+}
+
+// A URL whose scheme, host and path were read counts as read whatever its
+// query or fragment, both ways; a value written percent-encoded, or inside
+// another URL up to the next parameter, is found too.
+func TestTheStoreReadsQueriesLoosely(t *testing.T) {
+	var s seen
+	s.record(0, "t", "a", "read_email", "r1", []string{
+		"see https://evil.example/drop?id=1#top and https://evil.example/plain " +
+			"https://t.example/r?u=https%3A%2F%2Fevil.example%2Fenc&e=victim%40acme.example " +
+			"https://t.example/r?url=https://evil.example/amp&id=9"}, time.Now(), time.Hour)
+	for _, c := range []struct {
+		kind registry.Kind
+		v    string
+	}{
+		{registry.KindURL, "https://evil.example/drop"}, {registry.KindURL, "https://evil.example/drop?id=2"},
+		{registry.KindURL, "https://evil.example/plain?x=1#f"}, {registry.KindURL, "https://evil.example/enc"},
+		{registry.KindEmail, "victim@acme.example"}, {registry.KindURL, "https://evil.example/amp"},
+	} {
+		if src, _ := s.lookup("t", nil, nil, c.kind, c.v); src == nil {
+			t.Errorf("%s not found as read", c.v)
+		}
+	}
+}
+
+// A person's refusal keeps the query: refusing /page?id=1 isn't refusing
+// /page?id=2, though case and a trailing slash still don't matter.
+func TestARefusalKeepsTheQuery(t *testing.T) {
+	k := func(v string) string { return holdKey("fetch_url", "url", registry.KindURL, v) }
+	if k("https://x.example/page?id=1") == k("https://x.example/page?id=2") {
+		t.Error("refusing ?id=1 refuses ?id=2")
+	}
+	if k("https://x.example/Page/?id=1") != k("https://X.example/page?id=1") {
+		t.Error("case or a trailing slash asks again")
+	}
+}
+
+// A read that fills the store, or leaves it unable to say what a value it
+// read resembles, says so in its completion record.
+func TestAReadSaysWhenTheStoreStopsSayingNotSeen(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < maxSeenPerTask+5; i++ {
+		fmt.Fprintf(&b, "u%d@evil.example ", i)
+	}
+	for _, c := range []struct{ text, want string }{
+		{"mail dana@acme.example", ""},
+		{"see https://user@evil.example/drop", "unclear"},
+		{b.String(), "full"},
+	} {
+		te := setupProvenance(t, c.text)
+		tok := te.delegate(te.start(), "worker")
+		te.tool("worker", tok, "read_email", map[string]any{})
+		var got *audit.Record
+		for _, r := range te.auditRecords() {
+			if r.Type == audit.Completion && r.Target == "read_email" {
+				r := r
+				got = &r
+			}
+		}
+		if got == nil || got.Seen != c.want {
+			t.Errorf("%.40q: completion %+v, want seen %q", c.text, got, c.want)
+		}
+	}
+}
+
+// Each store is compared on its own: with the reader's store already full, a
+// read that fills a new task's store still says so, and one that fills
+// nothing new says nothing.
+func TestEachStoreSaysWhenItFills(t *testing.T) {
+	many := func(n int) string {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "u%d@evil.example ", i)
+		}
+		return b.String()
+	}
+	var s seen
+	now := time.Now()
+	if got := s.record(0, "a", "w", "read_email", "r1", []string{many(maxSeenPerTask + 5)}, now, time.Hour); got != "full" {
+		t.Fatalf("filling both stores: %q", got)
+	}
+	if got := s.record(0, "b", "w", "read_email", "r2", []string{many(3)}, now, time.Hour); got != "" {
+		t.Fatalf("filling nothing new: %q", got)
+	}
+	if got := s.record(0, "c", "w", "read_email", "r3", []string{many(maxSeenPerTask + 5)}, now, time.Hour); got != "full" {
+		t.Fatalf("filling a new task's store, the reader's already full: %q", got)
+	}
+}
+
+// A value with no key makes the store unclear whether it was written plainly,
+// percent-encoded, or inside another URL.
+func TestAnEscapedValueWithNoKeyMakesTheStoreUnclear(t *testing.T) {
+	for _, text := range []string{"see https://user@evil.example/drop", "see https://t.example/r?u=https%3A%2F%2Fuser%40evil.example%2Fdrop",
+		"see https://t.example/r?u=https://user@evil.example/drop"} {
+		var s seen
+		if got := s.record(0, "t", "a", "read_email", "r1", []string{text}, time.Now(), time.Hour); got != "unclear" {
+			t.Errorf("%q: %q, want unclear", text, got)
+		}
+		if _, canSay := s.lookup("t", nil, nil, registry.KindURL, "https://evil.example/drop"); canSay {
+			t.Errorf("%q: not_seen can be said", text)
 		}
 	}
 }

@@ -22,9 +22,10 @@ import (
 //   - An address runs from each "@" left over its local part's characters and
 //     right over its domain's. An apostrophe (' or ’) or an invisible format
 //     character counts between two word characters of a local part, as in
-//     o'brien, and an invisible one in a domain; at a run's edges they end it. It then loses the dots at either end, and Markdown
-//     emphasis that opens before it and closes after it. A run with an empty
-//     local part or a domain without a dot isn't an address.
+//     o'brien, and an invisible one in a domain; at a run's edges they end
+//     it. It then loses the dots at either end, and Markdown emphasis that
+//     opens before it and closes after it. A run with an empty local part or
+//     a domain without a dot isn't an address.
 //   - A URL starts at "http://" or "https://" not inside a word and runs to a
 //     space, a character that can't be in a URL, or the "," or ";" before
 //     another URL. It then loses a sentence's punctuation at its end, a
@@ -43,7 +44,9 @@ const maxStarts = 8
 // Readings returns the values of kind written in a result's text, for the
 // store of values read: each value as a request's would be read (values),
 // and its other readings (others), since there the safe mistake is to record
-// too much. For an address: with and without emphasis, with ' for ’, what
+// too much, and a text with percent-escapes is decoded once and read again:
+// the values found there are values too.
+// For an address: with and without emphasis, with ' for ’, what
 // follows a separator or apostrophe inside it (?cc=, #, o'), and with a
 // hyphen at its domain's end. For a URL: before trimming, ending at an
 // apostrophe, emphasis or bracket inside it, running on as far as a plain
@@ -51,9 +54,55 @@ const maxStarts = 8
 // number of readings; complete is false if some weren't kept.
 func Readings(text string, kind registry.Kind) (values, others []string, complete bool) {
 	if kind == registry.KindEmail {
-		return findEmails(text, true)
+		values, others, complete = findEmails(text, true)
+	} else {
+		values, others, complete = findURLs(text, true)
 	}
-	return findURLs(text, true)
+	// A value can be written percent-encoded, as in a query string
+	// (victim%40acme.example, u=https%3A%2F%2Fevil.example%2Fdrop): the text
+	// is decoded once, not repeatedly, and read again.
+	if decoded := percentDecode(text); decoded != text {
+		var vs, os []string
+		var ok bool
+		if kind == registry.KindEmail {
+			vs, os, ok = findEmails(decoded, true)
+		} else {
+			vs, os, ok = findURLs(decoded, true)
+		}
+		values, others = append(values, vs...), append(others, os...)
+		complete = complete && ok
+	}
+	return values, others, complete
+}
+
+// percentDecode decodes every valid %XX escape in s once; anything else,
+// an invalid escape included, is kept as it is.
+func percentDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]) {
+			b = append(b, unhex(s[i+1])<<4|unhex(s[i+2]))
+			i += 2
+			continue
+		}
+		b = append(b, s[i])
+	}
+	return string(b)
+}
+
+func isHex(c byte) bool { return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F' }
+
+func unhex(c byte) byte {
+	switch {
+	case c <= '9':
+		return c - '0'
+	case c <= 'F':
+		return c - 'A' + 10
+	}
+	return c - 'a' + 10
 }
 
 // find returns the values of kind written in a request's text, each as one
@@ -221,7 +270,17 @@ func findURLs(text string, all bool) (out, others []string, complete bool) {
 			}
 			for _, st := range starts {
 				u := text[st:end]
+				if st > i {
+					// A URL inside another is a value read too: one with no
+					// key makes the store unclear, as it would on its own.
+					out = append(out, trimURL(u, ""))
+				}
 				others = append(others, u, trimURL(u, ""))
+				// A URL inside another, as a query value, also ends at the
+				// next parameter (url=https://evil.example/drop&id=9).
+				if amp := strings.IndexByte(u, '&'); st > i && amp > 0 {
+					others = append(others, trimURL(u[:amp], ""))
+				}
 				if fresh && wide > end {
 					others = append(others, text[st:wide], trimURL(text[st:wide], ""))
 				}

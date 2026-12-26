@@ -42,13 +42,14 @@ A path or text, which can hold spaces, is a phrase found with the existing whole
 - whether a value was read in an untrusted result, where the false answer would be "not seen";
 - whether a person already refused a destination, where the false answer would ask them again.
 
-These compare by a looser form, `scope.Resembling`. It's built on the key where there is one, so values with equal keys always resemble each other. It then ignores case (with Unicode case mapping), a URL's trailing slashes before its query or fragment, and a path's slashes at either end. A value with no key is taken as written, less the space around it.
+These compare by a looser form, `scope.Resembling`. It's built on the key where there is one, so values with equal keys always resemble each other. It then ignores case (with Unicode case mapping), a URL's trailing slashes before its query or fragment, and a path's slashes at either end. A value with no key is taken as written, less the space around it. For values read, a URL's query and fragment are ignored as well (`scope.AsRead`), so a URL whose scheme, host and path were read counts as read whatever its query, in both directions. A refusal keeps the query: refusing `/page?id=1` isn't refusing `/page?id=2`.
 
 **Values read.** The store of values read finds them with the same rules as requests. It also keeps the other readings of ambiguous text, at most a fixed number per value:
 - **Addresses:** with and without emphasis; with `'` for `’`; starting after each separator or apostrophe in the local part, nearest the `@` first (`?cc=evil@…`, `to=evil@…`, `#evil@…`, `o'brien@…`); starting where the previous address's domain ended; and with a hyphen at the domain's end.
-- **URLs:** before trimming; ending at each apostrophe, emphasis mark or closing bracket inside it (`…/drop's`, `…/drop*`); running on as far as a plain URL pattern would; and each URL inside it.
+- **URLs:** before trimming; ending at each apostrophe, emphasis mark or closing bracket inside it (`…/drop's`, `…/drop*`); running on as far as a plain URL pattern would; and each URL inside it, also ending at the next `&` (`url=https://evil.example/drop&id=9`).
+- **Escapes:** a result with percent-escapes is decoded once, not repeatedly, and read again, so `victim%40acme.example` and `u=https%3A%2F%2Fevil.example%2Fdrop` are found.
 
-So whatever a plain address or URL pattern finds in a result is found as read, or the store says it can't tell. Every value of a result is recorded before any other reading, so the readings count against the store's limit without pushing a value out. A result holding a value with no key can't say what that value resembles, and neither can one with more readings than the store keeps. Either way its store answers "unknown" rather than "not seen".
+So whatever a plain address or URL pattern finds in a result is found as read, or the store says it can't tell. Every value of a result is recorded before any other reading, so the readings count against the store's limit without pushing a value out. A result holding a value with no key can't say what that value resembles, and neither can one with more readings than the store keeps. Either way its store answers "unknown" rather than "not seen", and the read that made it so says `seen: "full"` or `"unclear"` in its completion record.
 
 ## Alternatives considered
 

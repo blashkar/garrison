@@ -32,8 +32,9 @@ type pendingCall struct {
 	// response.
 	taint func()
 	// seen, if set, records the emails and URLs in what the agent gets of
-	// an untrusted result, for provenance (with holds).
-	seen func(texts []string)
+	// an untrusted result, for provenance (with holds), and returns what that
+	// did to the store (seen.record).
+	seen func(texts []string) string
 }
 
 // screenToolResponse reads a tool server's response whole and passes on only
@@ -100,7 +101,7 @@ func (g *Gateway) screenToolResponse(resp *http.Response) error {
 	if tc.seen != nil {
 		// What the agent gets: after portcullis's redaction, so a value it
 		// withheld was never where the agent found a destination.
-		tc.seen(jsonStrings(msg, nil))
+		tc.st.seen = tc.seen(jsonStrings(msg, nil))
 	}
 	out, err := encodeJSON(msg)
 	if err != nil {

@@ -242,3 +242,31 @@ func TestFindingIsLinear(t *testing.T) {
 		}
 	}
 }
+
+// AsRead ignores a URL's query and fragment, as well as what Resembling does.
+func TestAsRead(t *testing.T) {
+	for _, c := range [][2]string{
+		{"https://evil.example/drop?id=1", "https://evil.example/drop"},
+		{"https://evil.example/drop/#top", "https://EVIL.example/drop?x"},
+		{"https://evil.example?d=1", "https://evil.example/"},
+	} {
+		if a, b := AsRead(urlK, c[0]), AsRead(urlK, c[1]); a != b {
+			t.Errorf("%q -> %q, %q -> %q", c[0], a, c[1], b)
+		}
+	}
+	if AsRead(email, "Dana@Acme.example") != Resembling(email, "dana@acme.example") {
+		t.Error("an address's read form isn't its resembling form")
+	}
+}
+
+// percentDecode decodes valid escapes once and keeps the rest.
+func TestPercentDecode(t *testing.T) {
+	for in, want := range map[string]string{
+		"victim%40acme.example": "victim@acme.example", "%2540": "%40", "100%": "100%", "%zz%4": "%zz%4", "plain": "plain",
+		"https%3A%2F%2Fx.example%2Fa": "https://x.example/a",
+	} {
+		if got := percentDecode(in); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+}
