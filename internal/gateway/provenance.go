@@ -120,24 +120,34 @@ func (s *seen) record(gen uint64, task, agent, tool, request string, texts []str
 	}
 	a.until = now.Add(ttl)
 	src := readSource{Tool: tool, Request: request}
+	// The same finder as for requests, with every reading of the text
+	// (scope.Readings): here the safe mistake is to record too much. Every
+	// value is recorded before any other reading, so the readings count
+	// against the store's limit without pushing out a value.
+	type found struct {
+		kind registry.Kind
+		vals []string
+	}
+	var values, others []found
 	for _, text := range texts {
-		// The same finder as for requests, with every reading of the text
-		// (scope.Readings): here the safe mistake is to record too much.
 		for _, kind := range []registry.Kind{registry.KindEmail, registry.KindURL} {
-			values, others, complete := scope.Readings(text, kind)
+			vs, os, complete := scope.Readings(text, kind)
 			if !complete {
 				t.unclear, a.unclear = true, true
 			}
-			for _, m := range values {
+			for _, m := range vs {
 				if _, ok := scope.Key(kind, m); !ok {
 					t.unclear, a.unclear = true, true // what it resembles can't be said
 				}
 			}
-			for _, m := range append(values, others...) {
-				if key, ok := seenKey(kind, m); ok {
-					t.add(key, src)
-					a.add(key, src)
-				}
+			values, others = append(values, found{kind, vs}), append(others, found{kind, os})
+		}
+	}
+	for _, f := range append(values, others...) {
+		for _, m := range f.vals {
+			if key, ok := seenKey(f.kind, m); ok {
+				t.add(key, src)
+				a.add(key, src)
 			}
 		}
 	}

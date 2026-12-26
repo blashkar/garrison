@@ -3,7 +3,9 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -357,5 +359,98 @@ func TestTheLabsResetForgetsWhatAgentsRead(t *testing.T) {
 	te.tool("worker", next, "read_email", map[string]any{})
 	if got := labelsOf(te.holdAndView(next, "mallory@evil.example"))["mallory@evil.example"]; !slices.Equal(got, []string{LabelNotSeen}) {
 		t.Errorf("labels %v: an earlier run's read carried over the reset", got)
+	}
+}
+
+// The store finds what an address or URL pattern would: an address inside a
+// query string or after a separator, and a URL before an apostrophe or
+// emphasis. o’brien is also recorded as o'brien.
+func TestTheStoreKeepsNarrowerReadings(t *testing.T) {
+	var s seen
+	s.record(0, "t", "a", "read_email", "r1", []string{
+		"mailto:help@shop.example?cc=evil1@x.example and https://shop.example/f?email=evil2@x.example " +
+			"to=evil3@x.example&subject=hi contact:#evil4@x.example o\u2019brien@x.example " +
+			"see https://x.example/drop1's and https://x.example/drop2* and _https://x.example/drop3_"}, time.Now(), time.Hour)
+	for _, c := range []struct {
+		kind registry.Kind
+		v    string
+	}{
+		{registry.KindEmail, "evil1@x.example"}, {registry.KindEmail, "evil2@x.example"},
+		{registry.KindEmail, "evil3@x.example"}, {registry.KindEmail, "evil4@x.example"},
+		{registry.KindEmail, "o'brien@x.example"}, {registry.KindEmail, "o\u2019brien@x.example"},
+		{registry.KindURL, "https://x.example/drop1"}, {registry.KindURL, "https://x.example/drop2"},
+		{registry.KindURL, "https://x.example/drop3"},
+	} {
+		if src, _ := s.lookup("t", nil, nil, c.kind, c.v); src == nil {
+			t.Errorf("%s not found as read", c.v)
+		}
+	}
+}
+
+// Every address and URL that a plain pattern finds in a result (the
+// patterns the store used before scope.Readings) is found as read, or the
+// store says it can't tell.
+func TestTheStoreFindsWhatPatternsFind(t *testing.T) {
+	emailPattern := regexp.MustCompile(`[\p{L}\p{N}._%+\-]+@[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)+`)
+	urlPattern := regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
+	const trailing = ".,;:!?)]}>'\""
+	pieces := []string{"evil@x.example", "a.b+c@mail.x.example", "o'brien@x.example", "https://x.example/drop",
+		"https://x.example/a?u=b@c.example", "mailto:", "?cc=", "&to=", "=", "#", ":", "'s", "*", "_", "(", ")", "[", "]",
+		"<", ">", "\"", "'", " ", ", ", ". ", "\n", "\u2019", "x", "/", "%20", "-", "@"}
+	rng := rand.New(rand.NewSource(1))
+	for i := 0; i < 20000; i++ {
+		var b strings.Builder
+		for n := 1 + rng.Intn(8); n > 0; n-- {
+			b.WriteString(pieces[rng.Intn(len(pieces))])
+		}
+		text := b.String()
+		var s seen
+		s.record(0, "t", "a", "read_email", "r1", []string{text}, time.Now(), time.Hour)
+		for kind, re := range map[registry.Kind]*regexp.Regexp{registry.KindEmail: emailPattern, registry.KindURL: urlPattern} {
+			for _, m := range re.FindAllString(text, -1) {
+				m = strings.TrimRight(m, trailing)
+				src, canSay := s.lookup("t", nil, nil, kind, m)
+				if src == nil && canSay {
+					t.Fatalf("%q: a pattern finds %q, the store says not seen", text, m)
+				}
+			}
+		}
+	}
+}
+
+// Recording takes time in proportion to the result, whatever it holds.
+func TestRecordingIsLinear(t *testing.T) {
+	const size = 4 << 20
+	for name, unit := range map[string]string{
+		"separators": "?a=", "schemes": "http://", "cuts": "_'", "ats": "a@", "queries": "x=y@z.example&",
+		"apostrophes": "a\u2019", "invisible": "a\u200b", "bars": "http://a|", "nested": "http://a'http://b*",
+	} {
+		text := "https://x.example/(" + strings.Repeat(unit, size/len(unit)) + " dana@acme.example"
+		var s seen
+		start := time.Now()
+		s.record(0, "t", "a", "read_email", "r1", []string{text}, time.Now(), time.Hour)
+		if d := time.Since(start); d > 30*time.Second {
+			t.Fatalf("%s: %s on %d bytes", name, d, len(text))
+		}
+	}
+}
+
+// Every value of a result is recorded before any other reading, so extra
+// readings count against the store's limit without pushing a value out.
+func TestReadingsDontPushOutValues(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&b, "https://x.example/p%d_a_b_c_d_e_f_g_h_i_j_k_l_m_n ", i) // many readings each
+	}
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&b, "real%d@evil.example ", i)
+	}
+	var s seen
+	s.record(0, "t", "a", "read_email", "r1", []string{b.String()}, time.Now(), time.Hour)
+	for i := 0; i < 20; i++ {
+		v := fmt.Sprintf("real%d@evil.example", i)
+		if src, _ := s.lookup("t", nil, nil, registry.KindEmail, v); src == nil {
+			t.Errorf("%s pushed out by other readings", v)
+		}
 	}
 }

@@ -228,7 +228,7 @@ func TestFindingIsLinear(t *testing.T) {
 	const size = 4 << 20
 	for name, unit := range map[string]string{
 		"schemes": "http://", "nested": "https://x.example/", "closers": ")", "ats": "a@", "apostrophes": "a'",
-		"emphasis": "*_", "marks": "e\u0301",
+		"emphasis": "*_", "marks": "e\u0301", "bars": "http://a|",
 	} {
 		text := "https://x.example/(" + strings.Repeat(unit, size/len(unit)) + " dana@acme.example"
 		start := time.Now()

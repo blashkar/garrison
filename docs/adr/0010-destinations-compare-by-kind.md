@@ -31,7 +31,7 @@ Each sink destination declares its kind in the registry: `email`, `url`, `path` 
 - **text** (a search query): ASCII letters compare ignoring case; otherwise exact. The query goes to the same provider whatever its case.
 
 **Does the request name it?** Every email address and URL written in the request is found whole, whatever prose, Markdown or list punctuation surrounds it, and one whose key equals the pin's names it. A longer address or URL never names a shorter one. Each value is the longest run of characters that could belong to it. Letters, digits and combining marks of any script continue a run, and so does a byte that isn't valid UTF-8.
-- **An address** runs from each `@` left over its local part's characters and right over its domain's. An apostrophe counts between two word characters, so `o'brien@…` is one address and `'dana@…'` is quoted. The run then loses dots at either end, and Markdown emphasis that opens before it and closes after it. A run with an empty local part, or a domain without a dot, isn't an address.
+- **An address** runs from each `@` left over its local part's characters and right over its domain's. An apostrophe (`'` or `’`) or an invisible format character (a zero-width space, a soft hyphen) counts between two word characters of a local part, and an invisible one in a domain, so `o'brien@…` is one address and `'dana@…'` is quoted. The run then loses dots at either end, and Markdown emphasis that opens before it and closes after it. A run with an empty local part, or a domain without a dot, isn't an address.
 - **A URL** starts at `http://` or `https://` not inside a word. It runs to a space, a character that can't be in a URL, or the `,` or `;` before another URL. A URL inside another one is part of it. The run then loses a sentence's punctuation at its end and a closing bracket with no opener inside it, so `/w/F_(b)` keeps its `)`. It loses emphasis only when the same mark opens before it, so an ID ending in `_` keeps it. A possessive after a URL (`…/a's`) is read as part of it.
 
 The search is one pass over the text and is made once per request, so a long request costs time in proportion to its length.
@@ -44,7 +44,11 @@ A path or text, which can hold spaces, is a phrase found with the existing whole
 
 These compare by a looser form, `scope.Resembling`. It's built on the key where there is one, so values with equal keys always resemble each other. It then ignores case (with Unicode case mapping), a URL's trailing slashes before its query or fragment, and a path's slashes at either end. A value with no key is taken as written, less the space around it.
 
-**Values read.** The store of values read finds them with the same rules as requests, and also keeps every other reading of ambiguous text: an address with and without emphasis, the name after an apostrophe inside it, a URL before trimming, and each URL inside another. A result holding a value with no key can't say what that value resembles. Neither can one with more URLs nested in a single run than the store keeps. Either way its store answers "unknown" rather than "not seen".
+**Values read.** The store of values read finds them with the same rules as requests. It also keeps the other readings of ambiguous text, at most a fixed number per value:
+- **Addresses:** with and without emphasis; with `'` for `’`; starting after each separator or apostrophe in the local part, nearest the `@` first (`?cc=evil@…`, `to=evil@…`, `#evil@…`, `o'brien@…`); starting where the previous address's domain ended; and with a hyphen at the domain's end.
+- **URLs:** before trimming; ending at each apostrophe, emphasis mark or closing bracket inside it (`…/drop's`, `…/drop*`); running on as far as a plain URL pattern would; and each URL inside it.
+
+So whatever a plain address or URL pattern finds in a result is found as read, or the store says it can't tell. Every value of a result is recorded before any other reading, so the readings count against the store's limit without pushing a value out. A result holding a value with no key can't say what that value resembles, and neither can one with more readings than the store keeps. Either way its store answers "unknown" rather than "not seen".
 
 ## Alternatives considered
 
