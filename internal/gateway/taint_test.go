@@ -285,48 +285,37 @@ func (r *ref) give(agent string, now time.Time, byEngine bool, reads []refRead) 
 	r.grants[agent] = append(r.grants[agent], grant{now, now.Add(ttl), byEngine, reads})
 }
 
-// entries is the reads behind gs's grants of one kind, by agent: the
-// earliest time, whether any is unkept, and when the last run holding one
-// ends.
-func entries(gs []grant, byEngine bool) map[string]refEntry {
-	out := map[string]refEntry{}
-	var run []grant
-	var end time.Time
-	flush := func() {
-		for _, g := range run {
-			for _, rd := range g.reads {
-				e, ok := out[rd.agent]
-				if !ok || rd.at.Before(e.at) {
-					e.at = rd.at
-				}
-				e.unkept = e.unkept || rd.unkept
-				if end.After(e.until) {
-					e.until = end
-				}
-				out[rd.agent] = e
-			}
-		}
-		run = nil
-	}
+// runs is gs's grants of one kind grouped into runs, each with when it ends
+// and the reads behind it, by agent: the earliest time, and whether any of
+// its values aren't kept. Separate runs are never merged.
+func runs(gs []grant, byEngine bool) []refRun {
+	var out []refRun
 	for _, g := range gs {
 		if g.byEngine != byEngine {
 			continue
 		}
-		if len(run) > 0 && !g.at.Before(end) {
-			flush()
+		if len(out) == 0 || !g.at.Before(out[len(out)-1].end) {
+			out = append(out, refRun{reads: map[string]refRead{}})
 		}
-		if len(run) == 0 || g.until.After(end) {
-			end = g.until
+		run := &out[len(out)-1]
+		if g.until.After(run.end) {
+			run.end = g.until
 		}
-		run = append(run, g)
+		for _, rd := range g.reads {
+			e, ok := run.reads[rd.agent]
+			if !ok || rd.at.Before(e.at) {
+				e.at = rd.at
+			}
+			e.agent, e.unkept = rd.agent, e.unkept || rd.unkept
+			run.reads[rd.agent] = e
+		}
 	}
-	flush()
 	return out
 }
 
-type refEntry struct {
-	at, until time.Time
-	unkept    bool
+type refRun struct {
+	end   time.Time
+	reads map[string]refRead
 }
 
 // passed is, for each kind live at at among gs, the reads behind it then,
@@ -352,9 +341,11 @@ func passed(at time.Time, gs ...[]grant) map[bool]struct {
 					}
 				}
 			}
-			for a, en := range entries(g, eng) {
-				if at.Before(en.until) {
-					reads = append(reads, refRead{a, en.at, en.unkept})
+			for _, run := range runs(g, eng) {
+				if at.Before(run.end) {
+					for _, rd := range run.reads {
+						reads = append(reads, rd)
+					}
 				}
 			}
 		}
@@ -417,8 +408,8 @@ func (r *ref) reply(w *refWatch, now time.Time) {
 	if w.gen != r.gen || r.ingress[w.caller] {
 		return
 	}
-	// Grants the target got before or during the reply, live at its start or
-	// after: any that lasted past the start.
+	// The reads behind every run of the target's or the task's taint live
+	// at any time since the reply began: any run that lasted past the start.
 	for eng, p := range passed(w.start, r.grants[w.target], *w.taskGrants) {
 		r.give(w.caller, now, eng, p.reads)
 	}
@@ -462,16 +453,18 @@ func (r *ref) readers(agent, task string, now time.Time) map[string]refRead {
 	out := map[string]refRead{}
 	for _, g := range gs {
 		for _, eng := range []bool{false, true} {
-			for a, en := range entries(g, eng) {
-				if !now.Before(en.until) {
-					continue
+			for _, run := range runs(g, eng) {
+				if !now.Before(run.end) {
+					continue // only the reads behind a live run count
 				}
-				e, ok := out[a]
-				if !ok || en.at.Before(e.at) {
-					e.at = en.at
+				for a, rd := range run.reads {
+					e, ok := out[a]
+					if !ok || rd.at.Before(e.at) {
+						e.at = rd.at
+					}
+					e.agent, e.unkept = a, e.unkept || rd.unkept
+					out[a] = e
 				}
-				e.agent, e.unkept = a, e.unkept || en.unkept
-				out[a] = e
 			}
 		}
 	}
@@ -501,6 +494,8 @@ func TestTaintsAgreeWithTheRules(t *testing.T) {
 		pick := func(xs []string) string { return xs[rng.Intn(len(xs))] }
 		for step := 0; step < 120; step++ {
 			switch op := rng.Intn(12); {
+			case op == 0 && rng.Intn(4) == 0: // past every expiry
+				now = now.Add(2*ttl + time.Duration(rng.Int63n(int64(ttl))))
 			case op == 0:
 				now = now.Add(time.Duration(rng.Int63n(int64(ttl / 2))))
 			case op == 1:
@@ -530,6 +525,7 @@ func TestTaintsAgreeWithTheRules(t *testing.T) {
 				ts.reply(inFlight[i].w, now)
 				rf.reply(inFlight[i].rw, now)
 				if rng.Intn(3) == 0 { // the reply ends
+					ts.release(inFlight[i].w)
 					inFlight = append(inFlight[:i], inFlight[i+1:]...)
 				}
 			case op == 10 && rng.Intn(8) == 0:
@@ -601,8 +597,21 @@ func TestAStreamedReplyTaintsItsCallerAtTheFirstChunk(t *testing.T) {
 			if !ok || tt.agent != "worker" || !strings.Contains(tt.via, "a reply from worker") {
 				t.Fatalf("after the first chunk, before the end: %+v %v", tt, ok)
 			}
+			// The reply's watch is released however it ended.
+			for deadline := time.Now().Add(5 * time.Second); watching(&te.gw.taints) > 0; time.Sleep(10 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%d replies still watched after the reply ended", watching(&te.gw.taints))
+				}
+			}
 		})
 	}
+}
+
+// watching is how many replies ts is watching.
+func watching(ts *taints) int {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return len(ts.watches)
 }
 
 // A refusal caused by taint that reached the caller from another agent says
@@ -1051,6 +1060,33 @@ func TestALaterUnkeptReadMakesProvenanceUnknown(t *testing.T) {
 			at := t0.Add(2 * time.Minute)
 			if _, canSay := s.lookup("b", []string{"planner"}, ts.readers("planner", "b", at), "x@evil.example"); canSay {
 				t.Fatal("not_seen claimed behind a later read whose values aren't kept")
+			}
+		})
+	}
+}
+
+// A read that has expired goes with its taint: a later read by the same
+// agent, after a gap longer than the taint lasts, is named by its own time,
+// and an old read whose values weren't kept doesn't make provenance unknown
+// for good.
+func TestAnExpiredReadDoesntComeBack(t *testing.T) {
+	for _, firstUnkept := range []bool{false, true} {
+		t.Run(fmt.Sprintf("first read unkept=%v", firstUnkept), func(t *testing.T) {
+			ts := store()
+			ts.readIn(ts.generation(), "w", "list_files", "a0", t0, ttl, firstUnkept, firstUnkept)
+			for _, h := range []time.Duration{5, 10, 15} {
+				at := t0.Add(h * time.Hour) // every taint from before has expired
+				task := fmt.Sprintf("a%d", h)
+				ts.read("w", "read_email", task, at, ttl, false)
+				r, ok := readerSet(ts, "w", "b", at)["w"]
+				if !ok || !r.at.Equal(at) || r.unkept {
+					t.Fatalf("%v later: w's read is %+v, %v; want its new read at %v, kept", h*time.Hour, r, ok, at)
+				}
+				var s seen
+				s.record(0, task, "w", "read_email", "q", []string{"nothing"}, at, ttl)
+				if _, canSay := s.lookup("b", []string{"w"}, ts.readers("w", "b", at), "x@evil.example"); !canSay {
+					t.Fatalf("%v later: not_seen can't be said behind a read whose store began with it", h*time.Hour)
+				}
 			}
 		})
 	}

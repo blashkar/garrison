@@ -730,6 +730,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if r, ok = g.a2aTask(r, agent, g.cfg.Registry.ByName(name), st); !ok {
 				return
 			}
+			if w, ok := r.Context().Value(replyKey{}).(*replyWatch); ok {
+				defer g.taints.release(w) // on every exit, a panic or an abandoned stream included
+			}
 		}
 		rec.Decision = "allow"
 		if !st.commit() {
