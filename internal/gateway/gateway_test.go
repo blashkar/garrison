@@ -1611,6 +1611,7 @@ func TestAnUpstreamCantSwitchProtocols(t *testing.T) {
 			defer conn.Close()
 			rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
 			rw.Flush()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
 			io.Copy(conn, conn) // an echo, if anything got through
 		}
 	}
@@ -1624,7 +1625,9 @@ func TestAnUpstreamCantSwitchProtocols(t *testing.T) {
 		t.Run(route.name, func(t *testing.T) {
 			e := setup(t)
 			route.up(e).respond = switchTo(t)
-			status, _ := e.do(e.client(id(t, "agent", "researcher")), "POST", route.path, route.body)
+			c := e.client(id(t, "agent", "researcher"))
+			c.Timeout = 5 * time.Second // a tunnel that got through fails the test, not hangs it
+			status, _ := e.do(c, "POST", route.path, route.body)
 			if status != http.StatusBadGateway {
 				t.Fatalf("an upstream's 101: status %d", status)
 			}

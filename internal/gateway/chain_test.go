@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 
@@ -38,6 +39,7 @@ func TestTheWholeChainDoesntSwitchProtocols(t *testing.T) {
 		defer conn.Close()
 		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
 		rw.Flush()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
 		io.Copy(conn, conn)
 	}))
 	defer worker.Close()
@@ -68,9 +70,9 @@ func TestTheWholeChainDoesntSwitchProtocols(t *testing.T) {
 		for i := 0; i+1 < len(hdr); i += 2 {
 			req.Header.Set(hdr[i], hdr[i+1])
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal(err) // a tunnel that got through times out here
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()

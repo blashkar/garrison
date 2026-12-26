@@ -847,13 +847,16 @@ func TestAWorkersSwitchIsRefusedWhileItsReplyIsWatched(t *testing.T) {
 		defer conn.Close()
 		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
 		rw.Flush()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
 		io.Copy(conn, conn) // an echo, if anything got through
 	}
 	req, _ := http.NewRequest("POST", te.gwURL+"/a2a/worker/", strings.NewReader(sendMessage("look")))
 	req.Header.Set(tasktoken.Header, root)
-	resp, err := te.client(id(t, "agent", "planner")).Do(req)
+	c := te.client(id(t, "agent", "planner"))
+	c.Timeout = 5 * time.Second // a tunnel that got through fails the test, not hangs it
+	resp, err := c.Do(req)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("a worker's 101 under tasks: %v", err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
