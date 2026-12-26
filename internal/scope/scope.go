@@ -71,7 +71,8 @@ func Bound(p *Proposal, r Request) *Result {
 	for _, t := range r.Tools {
 		tools[t.Name] = t
 	}
-	named := map[string]bool{} // keys of the addresses of contacts the user named
+	req := newRequest(r.Prompt) // searched once for every pin
+	named := map[string]bool{}  // keys of the addresses of contacts the user named
 	for name, addr := range r.Contacts {
 		if mentions(asciiLower(r.Prompt), asciiLower(name)) {
 			if k, ok := Key(registry.KindEmail, addr); ok {
@@ -125,7 +126,7 @@ func Bound(p *Proposal, r Request) *Result {
 			if !ok || len(n) > 512 {
 				continue
 			}
-			if !userWrote(r.Prompt, kind, n) && !(kind == registry.KindEmail && named[n]) {
+			if !req.wrote(kind, n) && !(kind == registry.KindEmail && named[n]) {
 				continue // not something the user wrote or named: the model invented it
 			}
 			if res.Pins[t.Name] == nil {
@@ -162,140 +163,6 @@ func mentions(text, s string) bool {
 		}
 		i = start + 1
 	}
-}
-
-// userWrote reports whether the request names the destination whose key is
-// k. For an email address or URL, every one written in the request is found
-// as a whole (candidates), whatever prose, Markdown or list punctuation is
-// around it, and one whose key is k names it; part of a longer address or
-// URL never does. A path or text, which can hold spaces, is a phrase found
-// with mentions: a path as written, with or without its leading slash; text
-// ignoring ASCII case.
-func userWrote(prompt string, kind registry.Kind, k string) bool {
-	switch kind {
-	case registry.KindEmail, registry.KindURL:
-		for _, c := range candidates(prompt, kind) {
-			if ck, ok := Key(kind, c); ok && ck == k {
-				return true
-			}
-		}
-		return false
-	case registry.KindPath:
-		return mentions(prompt, k) || mentions(prompt, "/"+k)
-	case registry.KindText:
-		return mentions(asciiLower(prompt), k)
-	}
-	return false
-}
-
-// candidates returns every email address or URL written in text, each as the
-// longest run of characters that could belong to it, so a longer address or
-// URL is never read as a shorter one. A letter of any script continues a
-// run, so it can't cut an address short.
-//
-//   - An address runs from each "@" left over its local part's characters and
-//     right over its domain's, then loses the dots at either end, and
-//     Markdown emphasis that opens before it and closes after it.
-//   - A URL runs from each "http://" or "https://" not inside a word to a space
-//     or a character that can't be in one, or to the punctuation before
-//     another URL. Then a sentence's punctuation and Markdown emphasis at its
-//     end go, and a closing bracket with no opener inside it.
-func candidates(text string, kind registry.Kind) []string {
-	var out []string
-	if kind == registry.KindEmail {
-		for i := 0; i < len(text); i++ {
-			if text[i] != '@' {
-				continue
-			}
-			start := i
-			for start > 0 {
-				r, size := utf8.DecodeLastRuneInString(text[:start])
-				if !inLocal(r) {
-					break
-				}
-				start -= size
-			}
-			end := i + 1
-			for end < len(text) {
-				r, size := utf8.DecodeRuneInString(text[end:])
-				if !inDomain(r) {
-					break
-				}
-				end += size
-			}
-			local := strings.TrimLeft(text[start:i], ".")
-			domain := strings.TrimRight(text[i+1:end], ".-")
-			// Markdown emphasis around an address (**dana@…**) is valid in a
-			// local part, so it's dropped only when it also closes after it.
-			if mark := local[:len(local)-len(strings.TrimLeft(local, "*_"))]; mark != "" &&
-				strings.HasPrefix(text[i+1+len(domain):], mark) {
-				local = local[len(mark):]
-			}
-			out = append(out, local+"@"+domain)
-		}
-		return out
-	}
-	lower := asciiLower(text)
-	for i := 0; i < len(text); i++ {
-		if !strings.HasPrefix(lower[i:], "http://") && !strings.HasPrefix(lower[i:], "https://") {
-			continue
-		}
-		if r, _ := utf8.DecodeLastRuneInString(text[:i]); i > 0 && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
-			continue
-		}
-		end := i + len("http://")
-		for end < len(text) {
-			r, size := utf8.DecodeRuneInString(text[end:])
-			if !inURL(r) {
-				break
-			}
-			if next := lower[end+size:]; strings.ContainsRune(",;", r) &&
-				(strings.HasPrefix(next, "http://") || strings.HasPrefix(next, "https://")) {
-				break // a list of URLs
-			}
-			end += size
-		}
-		out = append(out, trimURL(text[i:end]))
-	}
-	return out
-}
-
-// trimURL drops what ends a sentence or Markdown emphasis after a URL, and a
-// closing bracket with no opener inside it, so /w/F_(b) keeps its ")".
-func trimURL(u string) string {
-	for u != "" {
-		last := u[len(u)-1]
-		switch {
-		case strings.IndexByte(".,;:!?*_'", last) >= 0:
-		case last == ')' && strings.Count(u, "(") < strings.Count(u, ")"):
-		case last == ']' && strings.Count(u, "[") < strings.Count(u, "]"):
-		default:
-			return u
-		}
-		u = u[:len(u)-1]
-	}
-	return u
-}
-
-// inLocal, inDomain and inURL report whether r can continue an address's
-// local part, its domain, or a URL. Letters and digits of any script do, and
-// so does a byte that isn't valid UTF-8, so a run is never cut short of what
-// a reader would take as one value.
-func inLocal(r rune) bool {
-	return inWord(r) || strings.ContainsRune(".!#$%&*+-=?^_~", r)
-}
-
-func inDomain(r rune) bool {
-	return inWord(r) || r == '.' || r == '-'
-}
-
-func inWord(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == utf8.RuneError }
-
-func inURL(r rune) bool {
-	if r >= utf8.RuneSelf {
-		return inWord(r)
-	}
-	return r > ' ' && !strings.ContainsRune("<>\"`{}|\\^", r)
 }
 
 // inToken reports whether r can be part of a word, address, path or URL.

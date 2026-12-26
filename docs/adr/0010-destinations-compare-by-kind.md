@@ -30,17 +30,21 @@ Each sink destination declares its kind in the registry: `email`, `url`, `path` 
 - **path:** exact and case-sensitive, ignoring one leading `/`. Refused: backslashes, and empty, `.` or `..` segments.
 - **text** (a search query): ASCII letters compare ignoring case; otherwise exact. The query goes to the same provider whatever its case.
 
-**Does the request name it?** Every email address and URL written in the request is found whole, whatever prose, Markdown or list punctuation surrounds it, and one whose key equals the pin's names it.
-- An address runs from each `@` over the characters its local part and domain can hold, with letters of any script counted, so a longer address is never read as a shorter one.
-- A URL runs from its scheme to a space, a character that can't be in one, or the punctuation before the next URL. It then loses a sentence's punctuation and a closing bracket with no opener inside it, so `/w/F_(b)` keeps its `)`.
+**Does the request name it?** Every email address and URL written in the request is found whole, whatever prose, Markdown or list punctuation surrounds it, and one whose key equals the pin's names it. A longer address or URL never names a shorter one. Each value is the longest run of characters that could belong to it. Letters, digits and combining marks of any script continue a run, and so does a byte that isn't valid UTF-8.
+- **An address** runs from each `@` left over its local part's characters and right over its domain's. An apostrophe counts between two word characters, so `o'brien@…` is one address and `'dana@…'` is quoted. The run then loses dots at either end, and Markdown emphasis that opens before it and closes after it. A run with an empty local part, or a domain without a dot, isn't an address.
+- **A URL** starts at `http://` or `https://` not inside a word. It runs to a space, a character that can't be in a URL, or the `,` or `;` before another URL. A URL inside another one is part of it. The run then loses a sentence's punctuation at its end and a closing bracket with no opener inside it, so `/w/F_(b)` keeps its `)`. It loses emphasis only when the same mark opens before it, so an ID ending in `_` keeps it. A possessive after a URL (`…/a's`) is read as part of it.
+
+The search is one pass over the text and is made once per request, so a long request costs time in proportion to its length.
 
 A path or text, which can hold spaces, is a phrase found with the existing whole-token boundaries. The user's own addresses go in every email destination of a chosen sink, whatever the argument is called. The gateway refuses to start if one of the user's addresses or contacts has no key.
 
-**Which way the mistake falls.** For a pin, and for the "yours" and "contact" labels, the safe mistake is "different", so they compare by key. Two answers fail safe the other way, and compare by a looser form (`scope.Resembling`: Unicode case mapping, the space around a value, and a URL's trailing slashes ignored):
+**Which way the mistake falls.** For a pin, and for the "yours" and "contact" labels, the safe mistake is "different", so they compare by key. Two answers fail safe the other way:
 - whether a value was read in an untrusted result, where the false answer would be "not seen";
 - whether a person already refused a destination, where the false answer would ask them again.
 
-A result holding a value with no key can't say what that value resembles, so its store answers "unknown" rather than "not seen".
+These compare by a looser form, `scope.Resembling`. It's built on the key where there is one, so values with equal keys always resemble each other. It then ignores case (with Unicode case mapping), a URL's trailing slashes before its query or fragment, and a path's slashes at either end. A value with no key is taken as written, less the space around it.
+
+**Values read.** The store of values read finds them with the same rules as requests, and also keeps every other reading of ambiguous text: an address with and without emphasis, the name after an apostrophe inside it, a URL before trimming, and each URL inside another. A result holding a value with no key can't say what that value resembles. Neither can one with more URLs nested in a single run than the store keeps. Either way its store answers "unknown" rather than "not seen".
 
 ## Alternatives considered
 
@@ -55,4 +59,4 @@ A result holding a value with no key can't say what that value resembles, so its
 - **URL paths and queries are case-sensitive, and a trailing slash counts.** A user who writes `/Pricing` and an agent that fetches `/pricing/` now differ. From a tainted context, the call is refused or held.
 - **Unusual forms are refused, not guessed:** a URL with userinfo or dot segments, an address with a display name, a non-canonical IP address. From a clean context they go through as before; from a tainted one they can't be pinned.
 - **A registry must declare a kind for each destination.** A catalog without kinds no longer loads, and neither does a user's address or a contact with no key.
-- **Ambiguous phrasing isn't guessed.** A possessive after a URL (`…/a's`) is read as part of the URL, so it doesn't name `…/a`.
+- **Ambiguous phrasing isn't guessed.** A possessive after a URL (`…/a's`) is read as part of the URL, so it doesn't name `…/a`; emphasis marks that don't match on both sides stay part of the value.

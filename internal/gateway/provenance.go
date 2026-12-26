@@ -7,7 +7,6 @@ package gateway
 import (
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,14 +32,6 @@ const (
 	LabelNotSeen = "not_seen" // in nothing the gateway saw under this task
 	LabelUnknown = "unknown"  // the gateway can't say: it stopped recording, or doesn't track values of this kind
 )
-
-var (
-	emailPattern = regexp.MustCompile(`[\p{L}\p{N}._%+\-]+@[\p{L}\p{N}\-]+(?:\.[\p{L}\p{N}\-]+)+`)
-	urlPattern   = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
-)
-
-// trailing is punctuation that ends a sentence, not an address.
-const trailing = ".,;:!?)]}>'\""
 
 // seenKey is how a value of kind is compared with the values read: emails
 // and URLs, in their resembling form (scope.Resembling), not by the strict
@@ -130,15 +121,22 @@ func (s *seen) record(gen uint64, task, agent, tool, request string, texts []str
 	a.until = now.Add(ttl)
 	src := readSource{Tool: tool, Request: request}
 	for _, text := range texts {
-		for kind, re := range map[registry.Kind]*regexp.Regexp{registry.KindEmail: emailPattern, registry.KindURL: urlPattern} {
-			for _, m := range re.FindAllString(text, -1) {
-				m = strings.TrimRight(m, trailing)
+		// The same finder as for requests, with every reading of the text
+		// (scope.Readings): here the safe mistake is to record too much.
+		for _, kind := range []registry.Kind{registry.KindEmail, registry.KindURL} {
+			values, others, complete := scope.Readings(text, kind)
+			if !complete {
+				t.unclear, a.unclear = true, true
+			}
+			for _, m := range values {
+				if _, ok := scope.Key(kind, m); !ok {
+					t.unclear, a.unclear = true, true // what it resembles can't be said
+				}
+			}
+			for _, m := range append(values, others...) {
 				if key, ok := seenKey(kind, m); ok {
 					t.add(key, src)
 					a.add(key, src)
-				}
-				if _, ok := scope.Key(kind, m); !ok {
-					t.unclear, a.unclear = true, true
 				}
 			}
 		}

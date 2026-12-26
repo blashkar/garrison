@@ -292,6 +292,18 @@ func TestUserWroteInProse(t *testing.T) {
 		{"open https://x.example/a/b", urlK, u, false},
 		{"open https://x.example/aé", urlK, u, false},
 		{"open xhttps://x.example/a", urlK, u, false},
+		{"write to o'brien@acme.example", email, "o'brien@acme.example", true},
+		{"write to o'brien@acme.example", email, "brien@acme.example", false},
+		{"write to 'brien@acme.example'", email, "brien@acme.example", true},
+		{"mail dana@acme.example\u0301 now", email, a, false},
+		{"mail e\u0301dana@acme.example now", email, a, false},
+		{"mail info@\u0909\u0926\u093e\u0939\u0930\u0923.\u092d\u093e\u0930\u0924.", email, "info@\u0909\u0926\u093e\u0939\u0930\u0923.\u092d\u093e\u0930\u0924", true},
+		{"open https://web.example/save/https://x.example/a", urlK, u, false},
+		{"open https://evil.example/?u=https://x.example/a", urlK, u, false},
+		{"watch https://v.example/abc_ now", urlK, "https://v.example/abc_", true},
+		{"watch https://v.example/abc_ now", urlK, "https://v.example/abc", false},
+		{"watch _https://v.example/abc_ now", urlK, "https://v.example/abc", true},
+		{"open https://x.example/a\u0301", urlK, u, false},
 	} {
 		if got := userWrote(c.prompt, c.kind, c.k); got != c.want {
 			t.Errorf("userWrote(%q, %s) = %v", c.prompt, c.kind, got)
@@ -299,33 +311,49 @@ func TestUserWroteInProse(t *testing.T) {
 	}
 }
 
-// Property: an address or URL in random surrounding punctuation is named,
-// and the same one extended by a letter, digit or label isn't.
+// Property: a value in random surrounding punctuation is named, and the same
+// value extended (by a letter, digit, combining mark, label, path segment,
+// or a name before an apostrophe) isn't. Values include an apostrophe in a
+// name, non-Latin scripts with combining marks, and URLs ending in _ or -.
 func TestUserWroteAroundAndExtended(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
-	before := []string{"", " ", "(", "[", "<", "\"", "'", "`", "“", ": ", "- ", "*", "**", "_"}
-	after := []string{"", " ", ")", "]", ">", "\"", "'", "`", "”", ".", ",", ";", ":", "!", "?", "…", "—x", "*", "**", "_", ").", "'s"}
+	before := []string{"", " ", "(", "[", "<", "\"", "'", "`", "\u201c", ": ", "- ", "*", "**", "_", "To:", "mailto:"}
+	after := []string{"", " ", ")", "]", ">", "\"", "'", "`", "\u201d", ".", ",", ";", ":", "!", "?", "\u2026", "\u2014x", "*", "**", "_", ").", "'s"}
 	values := []struct {
 		kind registry.Kind
 		v    string
-	}{{email, "dana@acme.example"}, {email, "a.b+c@mail.acme.example"}, {urlK, "https://x.example/a"}, {urlK, "https://x.example/a?q=1"}}
-	for i := 0; i < 3000; i++ {
+	}{
+		{email, "dana@acme.example"}, {email, "a.b+c@mail.acme.example"}, {email, "o'brien@acme.example"},
+		{email, "info@\u0909\u0926\u093e\u0939\u0930\u0923.\u092d\u093e\u0930\u0924"},
+		{urlK, "https://x.example/a"}, {urlK, "https://x.example/a?q=1"},
+		{urlK, "https://v.example/abc_"}, {urlK, "https://v.example/abc-"},
+	}
+	for i := 0; i < 5000; i++ {
 		val := values[rng.Intn(len(values))]
-		k, _ := Key(val.kind, val.v)
-		b, a := before[rng.Intn(len(before))], after[rng.Intn(len(after))]
-		if val.kind == urlK && a == "'s" {
-			continue // ' and s can be part of a URL: a possessive after one is ambiguous
+		k, ok := Key(val.kind, val.v)
+		if !ok {
+			t.Fatalf("%q has no key", val.v)
 		}
-		if b == "*" && strings.HasPrefix(a, "*") || b == "_" && strings.HasPrefix(a, "_") || strings.HasPrefix(b, "**") && strings.HasPrefix(a, "**") {
-			// emphasis that closes: named
-		} else if val.kind == email && (strings.HasSuffix(b, "*") || strings.HasSuffix(b, "_")) {
-			continue // a lone * or _ is part of a local part
+		b, a := before[rng.Intn(len(before))], after[rng.Intn(len(after))]
+		// Emphasis is dropped only when the same marks open and close it.
+		mark := b[len(strings.TrimRight(b, "*_")):]
+		closes := func(m string) bool { return m != "" && mark == m && a[:len(a)-len(strings.TrimLeft(a, "*_"))] == m }
+		emph := mark != "" || strings.HasPrefix(a, "*") || strings.HasPrefix(a, "_")
+		switch {
+		case b == "mailto:" && val.kind == urlK, b == "To:" && val.kind == urlK:
+			continue
+		case emph && !closes(mark):
+			continue // an emphasis mark that doesn't close is part of a local part or URL
+		case val.kind == urlK && a == "'s":
+			continue // ' and s can be part of a URL: a possessive after one is ambiguous
+		case strings.HasSuffix(val.v, "_") && closes("_"), strings.HasSuffix(val.v, "'") && a == "'s":
+			continue
 		}
 		prompt := "please use " + b + val.v + a + " today"
 		if !userWrote(prompt, val.kind, k) {
 			t.Fatalf("%q doesn't name %q", prompt, val.v)
 		}
-		ext := []string{"x", "7", "é", ".evil", "-x"}[rng.Intn(5)]
+		ext := []string{"x", "7", "\u00e9", "\u0301", ".evil", "-x"}[rng.Intn(6)]
 		longer := "please use " + b + val.v + ext + a + " today"
 		if val.kind == urlK && rng.Intn(2) == 0 {
 			longer = "please use " + b + val.v + "/" + ext + a + " today"
@@ -333,11 +361,29 @@ func TestUserWroteAroundAndExtended(t *testing.T) {
 		if userWrote(longer, val.kind, k) {
 			t.Fatalf("%q names %q", longer, val.v)
 		}
-		if val.kind == email {
-			first, _ := utf8.DecodeRuneInString(ext)
-			prefixed := "please use " + b + string(first) + val.v + a + " today"
-			if first != '.' && userWrote(prefixed, val.kind, k) {
-				t.Fatalf("%q names %q", prefixed, val.v)
+		first, _ := utf8.DecodeRuneInString(ext)
+		pre := string(first)
+		if first == '\u0301' {
+			pre = "e" + pre
+		}
+		if val.kind == email && first != '.' && first != '-' {
+			for _, prefixed := range []string{
+				"please use " + b + pre + val.v + a + " today",
+				"please use " + b + "x'" + val.v + a + " today", // an apostrophe inside a longer name
+			} {
+				if userWrote(prefixed, val.kind, k) {
+					t.Fatalf("%q names %q", prefixed, val.v)
+				}
+			}
+		}
+		if val.kind == urlK {
+			for _, outer := range []string{
+				"please use https://web.example/save/" + val.v + a + " today",
+				"please use https://evil.example/?u=" + val.v + a + " today",
+			} {
+				if userWrote(outer, val.kind, k) {
+					t.Fatalf("%q names %q", outer, val.v)
+				}
 			}
 		}
 	}
@@ -351,7 +397,7 @@ func FuzzUserWrote(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, text string) {
 		for _, kind := range []registry.Kind{email, urlK} {
-			for _, c := range candidates(text, kind) {
+			for _, c := range find(text, kind) {
 				k, ok := Key(kind, c)
 				if ok && userWrote(text, kind, k) != userWrote(" "+text+" ", kind, k) {
 					t.Fatalf("%q: spaces around the text change whether it names %q", text, c)

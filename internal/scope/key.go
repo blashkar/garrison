@@ -192,13 +192,28 @@ func isASCII(s string) bool {
 // Resembling is a looser form of a value of kind, for the answers where
 // treating two values as the same is the safe direction: whether a value
 // was read in an untrusted result ("read" rather than "not seen"), and
-// whether a person already refused a destination (not asked again). It
-// ignores case, with Unicode case mapping, and the space around a value; for
-// a URL, also trailing slashes. It never pins anything: pins use Key.
+// whether a person already refused a destination (not asked again). It's
+// built on the value's key where it has one, so values with equal keys always
+// resemble each other, and then ignores case, with Unicode case mapping; for
+// a URL, trailing slashes before the query or fragment; for a path, slashes
+// at either end. A value with no key is taken as written, less the space
+// around it. It never pins anything: pins use Key.
 func Resembling(kind registry.Kind, v string) string {
-	v = strings.ToLower(strings.TrimSpace(v))
-	if kind == registry.KindURL {
-		v = strings.TrimRight(v, "/")
+	if k, ok := Key(kind, v); ok {
+		v = k
+	} else {
+		v = strings.TrimSpace(v)
+	}
+	v = strings.ToLower(v)
+	switch kind {
+	case registry.KindURL:
+		base, tail := v, ""
+		if i := strings.IndexAny(v, "?#"); i >= 0 {
+			base, tail = v[:i], v[i:]
+		}
+		v = strings.TrimRight(base, "/") + tail
+	case registry.KindPath:
+		v = strings.Trim(v, "/")
 	}
 	return v
 }

@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blashkar/garrison/internal/registry"
 )
@@ -163,6 +164,9 @@ func FuzzKey(f *testing.F) {
 			if !okb || ka != kb {
 				continue
 			}
+			if Resembling(kind, a) != Resembling(kind, b) {
+				t.Fatalf("%s %q and %q: equal keys, but they don't resemble each other", kind, a, b)
+			}
 			switch kind {
 			case email:
 				ea, _ := mail.ParseAddress(a)
@@ -194,3 +198,47 @@ func FuzzKey(f *testing.F) {
 func domain(addr string) string { return addr[strings.LastIndexByte(addr, '@')+1:] }
 
 func emptyPath(u *url.URL) bool { p := u.EscapedPath(); return p == "" || p == "/" }
+
+// Resembling is looser than Key: values with equal keys resemble each other,
+// and so do these, which Key keeps apart.
+func TestResembling(t *testing.T) {
+	for _, c := range []struct {
+		kind registry.Kind
+		a, b string
+	}{
+		{urlK, "https://evil.example:443/drop", "https://evil.example/drop"},
+		{urlK, "https://evil.example?d=1", "https://evil.example/?d=1"},
+		{urlK, "https://evil.example/drop/?d=1", "https://evil.example/drop?d=1"},
+		{urlK, "https://evil.example/Drop/", "https://evil.example/drop"},
+		{urlK, " https://evil.example/drop", "https://evil.example/drop"},
+		{path, "notes/a.md", "/notes/a.md"},
+		{path, "Notes/A.md/", "notes/a.md"},
+		{email, "dana@f\u0130rm.example", "dana@firm.example"},
+		{email, " Dana@acme.example", "dana@acme.example"},
+	} {
+		if ra, rb := Resembling(c.kind, c.a), Resembling(c.kind, c.b); ra != rb {
+			t.Errorf("%s: %q -> %q, %q -> %q: want equal", c.kind, c.a, ra, c.b, rb)
+		}
+	}
+}
+
+// Finding values in text takes time in proportion to the text, whatever it
+// holds: a request or result is at most a few MiB.
+func TestFindingIsLinear(t *testing.T) {
+	const size = 4 << 20
+	for name, unit := range map[string]string{
+		"schemes": "http://", "nested": "https://x.example/", "closers": ")", "ats": "a@", "apostrophes": "a'",
+		"emphasis": "*_", "marks": "e\u0301",
+	} {
+		text := "https://x.example/(" + strings.Repeat(unit, size/len(unit)) + " dana@acme.example"
+		start := time.Now()
+		newRequest(text)
+		Readings(text, email)
+		Readings(text, urlK)
+		// A quadratic search would take hours here; a linear one, well under a
+		// second, or seconds with the race detector.
+		if d := time.Since(start); d > 30*time.Second {
+			t.Fatalf("%s: %s on %d bytes", name, d, len(text))
+		}
+	}
+}

@@ -186,6 +186,27 @@ func TestSeenKeyTracksEmailsAndURLsOnly(t *testing.T) {
 	}
 }
 
+// The store finds values as requests do (scope.Readings), and keeps every
+// reading of ambiguous text: an apostrophe inside a name, a URL inside a
+// URL, emphasis around an address.
+func TestTheStoreKeepsEveryReading(t *testing.T) {
+	var s seen
+	s.record(0, "t", "a", "read_email", "r1", []string{"write o'brien@evil.example, **ops@evil.example*, " +
+		"or https://web.example/save/https://x.example/a."}, time.Now(), time.Hour)
+	for _, c := range []struct {
+		kind registry.Kind
+		v    string
+	}{
+		{registry.KindEmail, "o'brien@evil.example"}, {registry.KindEmail, "brien@evil.example"},
+		{registry.KindEmail, "**ops@evil.example"}, {registry.KindEmail, "ops@evil.example"},
+		{registry.KindURL, "https://web.example/save/https://x.example/a"}, {registry.KindURL, "https://x.example/a"},
+	} {
+		if src, _ := s.lookup("t", nil, nil, c.kind, c.v); src == nil {
+			t.Errorf("%s not found as read", c.v)
+		}
+	}
+}
+
 // A store that read a value scope.Key refuses can't say what it resembles,
 // so "not seen" becomes "unknown" for the plain form of it.
 func TestAnUnclearValueReadMakesNotSeenUnknown(t *testing.T) {
