@@ -682,6 +682,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny(http.StatusBadRequest, CodeProtocolSwitch, "requests that switch protocols aren't served")
 		return
 	}
+	// The caller's Connection header could name headers the gateway adds
+	// (a task token, a model credential) as hop-by-hop, and the proxies would
+	// strip them on the way out. Its only other use, close, is already read.
+	r.Header.Del("Connection")
 
 	// An approver is served the approval routes and nothing else.
 	if a := g.cfg.Registry.Approver(id); a != nil {
@@ -744,6 +748,31 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny(http.StatusForbidden, CodeDelegationNotAllowed, fmt.Sprintf("%s may not call %s", agent.Name, name))
 			return
 		}
+		// An agent's A2A route serves its card and messages to it, and
+		// nothing else: no other path, no other method. The path is matched
+		// as sent, as on the model route: an encoded form or a query is
+		// refused, and so is a card request with a body.
+		if r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+			deny(http.StatusForbidden, CodeA2ARoute, "the A2A route takes plain paths without a query")
+			return
+		}
+		// A2A extensions change what a message means; none are allowed.
+		r.Header.Del("A2A-Extensions")
+		r.Header.Del("X-A2A-Extensions")
+		switch sub := strings.TrimPrefix(path, "/a2a/"+name); {
+		case r.Method == http.MethodGet && sub == "/.well-known/agent-card.json":
+			if r.ContentLength != 0 {
+				deny(http.StatusBadRequest, CodeA2ARoute, "a card request takes no body")
+				return
+			}
+			// Nor any header but what the clients send for one (testdata/a2a/
+			// card_fetch.json): a header would carry text to the target.
+			r.Header = cardHeaders(r.Header)
+		case r.Method == http.MethodPost && (sub == "" || sub == "/"):
+		default:
+			deny(http.StatusForbidden, CodeA2ARoute, fmt.Sprintf("%s %s isn't served on the A2A route", r.Method, bounded(sub).(string)))
+			return
+		}
 		if g.cfg.Tasks != nil {
 			var ok bool
 			if r, ok = g.a2aTask(r, agent, g.cfg.Registry.ByName(name), st); !ok {
@@ -751,6 +780,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if w, ok := r.Context().Value(replyKey{}).(*replyWatch); ok {
 				defer g.taints.release(w) // on every exit, a panic or an abandoned stream included
+			}
+		} else if r.Method == http.MethodPost {
+			var ok bool
+			if r, _, ok = g.a2aMessage(r, st); !ok {
+				return
 			}
 		}
 		rec.Decision = "allow"
@@ -796,8 +830,24 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// cardHeaders are the headers a card request is forwarded with: Accept, if
+// it's one the clients send, and nothing else, the task token included.
+func cardHeaders(in http.Header) http.Header {
+	out := http.Header{}
+	if a := in.Get("Accept"); a == "*/*" || a == "application/json" {
+		out.Set("Accept", a)
+	}
+	return out
+}
+
 // rpcFields are the keys the gateway decodes from JSON-RPC bodies (MCP and A2A).
 var rpcFields = strictjson.Fields{"jsonrpc", "id", "method", "params", "name", "arguments", "message", "parts", "text"}
+
+// a2aFields are rpcFields and every field an A2A message is checked for
+// (a2aFieldNotAllowed), so no key differs from one of them only in case.
+var a2aFields = append(slices.Clone(rpcFields), "configuration", "messageId", "role", "kind", "metadata",
+	"is_user_input", "taskId", "contextId", "referenceTaskIds", "extensions", "pushNotificationConfig",
+	"taskPushNotificationConfig", "file", "data", "raw", "url")
 
 // mcpMethods are the MCP methods the gateway forwards: tools only.
 var mcpMethods = map[string]bool{

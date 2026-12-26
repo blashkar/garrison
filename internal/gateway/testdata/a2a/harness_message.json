@@ -1,0 +1,25 @@
+{
+ "recorded_from": "harness: message",
+ "headers": {
+  "accept": "*/*",
+  "a2a-version": "1.0",
+  "content-type": "application/json"
+ },
+ "body": {
+  "method": "SendMessage",
+  "params": {
+   "message": {
+    "messageId": "MSG-ID",
+    "role": "ROLE_USER",
+    "parts": [
+     {
+      "text": "hello"
+     }
+    ]
+   },
+   "configuration": {}
+  },
+  "id": "RPC-ID",
+  "jsonrpc": "2.0"
+ }
+}

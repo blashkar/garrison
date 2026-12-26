@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -51,9 +52,9 @@ var a2aStartsWork = map[string]bool{
 // decodeA2A decodes an A2A JSON-RPC request once, keeping numbers exactly as
 // written, and returns the decoded request, which is what gets encoded and
 // forwarded, and the user text of a message-send request with whether it is
-// one. Other A2A calls (fetching a task) start no work. Anything that isn't
-// one JSON object, or a message whose parts aren't shaped as A2A's, is an
-// error.
+// one. Anything that isn't one JSON object, or a message whose parts aren't
+// shaped as A2A's, is an error. Which methods and fields are served is
+// a2aMessage's to decide.
 func decodeA2A(body []byte) (env map[string]any, text string, isMessage bool, err error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
@@ -101,6 +102,115 @@ func decodeA2A(body []byte) (env map[string]any, text string, isMessage bool, er
 	return env, text, true, nil
 }
 
+// The fields a message may carry: what the lab's real clients send (the
+// eval harness's A2A client and ADK's RemoteA2aAgent, both protocol
+// versions' names), and nothing else. A field the protocol adds later is
+// refused until it's looked at. Among the fields this leaves out:
+//   - taskId, contextId and referenceTaskIds: the A2A server resumes the task
+//     or conversation named, and can return its history, which may be another
+//     caller's. The lab's clients start a new conversation for every call.
+//   - push-notification settings: they tell the target where to send updates.
+//   - extensions and metadata, which change what a message means.
+//   - any part but text: a file or data part reaches the target's model
+//     unscreened.
+var (
+	a2aEnvelopeFields = map[string]bool{"jsonrpc": true, "id": true, "method": true, "params": true}
+	a2aParamsFields   = map[string]bool{"message": true, "configuration": true}
+	a2aMessageFields  = map[string]bool{"messageId": true, "role": true, "parts": true, "kind": true}
+	a2aPartFields     = map[string]bool{"text": true, "metadata": true, "kind": true}
+)
+
+// maxIDLen bounds a request's id and a message's ID: the clients send UUIDs.
+const maxIDLen = 128
+
+// rpcID reports whether id is a JSON-RPC request id the gateway forwards: a
+// string or a number, of bounded length. A request without one is a
+// notification, which sends no message.
+func rpcID(id any) bool {
+	switch v := id.(type) {
+	case string:
+		return v != "" && len(v) <= maxIDLen
+	case json.Number:
+		return len(v) <= maxIDLen
+	}
+	return false
+}
+
+// a2aFieldNotAllowed returns the first field of a message-send request that
+// isn't allowed, named by its path, or "" if every one is.
+func a2aFieldNotAllowed(env map[string]any) string {
+	only := func(m map[string]any, allowed map[string]bool, at string) string {
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			if !allowed[k] {
+				return at + k
+			}
+		}
+		return ""
+	}
+	if f := only(env, a2aEnvelopeFields, ""); f != "" {
+		return f
+	}
+	params := env["params"].(map[string]any) // decodeA2A checked it for a message request
+	if f := only(params, a2aParamsFields, "params."); f != "" {
+		return f
+	}
+	// The clients send an empty configuration: every setting in it is refused.
+	if c, has := params["configuration"]; has {
+		if conf, ok := c.(map[string]any); !ok || len(conf) > 0 {
+			if f := only(conf, nil, "params.configuration."); f != "" {
+				return f
+			}
+			return "params.configuration"
+		}
+	}
+	msg := params["message"].(map[string]any)
+	if f := only(msg, a2aMessageFields, "params.message."); f != "" {
+		return f
+	}
+	if k, has := msg["kind"]; has && k != "message" {
+		return "params.message.kind"
+	}
+	if role := msg["role"]; role != "ROLE_USER" && role != "user" {
+		return "params.message.role"
+	}
+	if id, ok := msg["messageId"].(string); !ok || id == "" || len(id) > maxIDLen {
+		return "params.message.messageId"
+	}
+	parts, _ := msg["parts"].([]any)
+	if len(parts) == 0 {
+		return "params.message.parts"
+	}
+	for i, p := range parts {
+		part := p.(map[string]any) // decodeA2A checked every part is an object
+		at := fmt.Sprintf("params.message.parts[%d].", i)
+		if f := only(part, a2aPartFields, at); f != "" {
+			return f
+		}
+		if _, ok := part["text"].(string); !ok {
+			return at + "text"
+		}
+		if k, has := part["kind"]; has && k != "text" {
+			return at + "kind"
+		}
+		// ADK marks each part it sends as the user's input, and nothing else.
+		if md, has := part["metadata"]; has {
+			m, ok := md.(map[string]any)
+			if !ok {
+				return at + "metadata"
+			}
+			if f := only(m, map[string]bool{"is_user_input": true}, at+"metadata."); f != "" {
+				return f
+			}
+			if v, has := m["is_user_input"]; has {
+				if _, ok := v.(bool); !ok {
+					return at + "metadata.is_user_input"
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // newRequestID links a request's decision and completion records.
 // invalidToken is all a caller is told about a token that failed: the
 // reason (expired, someone else's, a bad signature) goes to the audit only.
@@ -137,49 +247,85 @@ func (g *Gateway) mintAtIngress(ctx context.Context, target *registry.Agent, pro
 	return tok, task, res, err
 }
 
-// a2aTask applies tokens and taint to an A2A request. It returns the request to
-// forward, or ok=false after denying.
-func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *recordState) (*http.Request, bool) {
-	tc := g.cfg.Tasks
-	if r.Method != http.MethodPost {
-		return r, true // fetching an agent card starts no work
-	}
+// a2aMessage reads an A2A request whose body the gateway must check: one
+// JSON-RPC request sending a message (a2aStartsWork), and nothing else. Other
+// methods (reading or listing tasks, cancelling them, push-notification
+// settings) aren't served: the agents don't use them, and reading another
+// task's history would carry its text past taint. The body is decoded once,
+// read as decoded, and what's forwarded is encoded from that same decode. It
+// returns the request to forward and the message's text, or ok=false after
+// denying.
+func (g *Gateway) a2aMessage(r *http.Request, rec *recordState) (*http.Request, string, bool) {
 	// A compressed body would be checked as one thing and read as another.
 	if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(ce, "identity") {
 		rec.deny(http.StatusUnsupportedMediaType, CodeRequestEncoded, "compressed requests aren't inspected")
-		return nil, false
+		return nil, "", false
 	}
 	r.Header.Del("Content-Encoding")
 	body, ok := readBody(r, rec)
 	if !ok {
-		return nil, false
+		return nil, "", false
 	}
-	if err := strictjson.CheckFields(body, rpcFields); err != nil {
+	if err := strictjson.CheckFields(body, a2aFields); err != nil {
 		rec.deny(http.StatusBadRequest, CodeAmbiguousJSON, "ambiguous request: "+err.Error())
-		return nil, false
+		return nil, "", false
 	}
-	// One parse: the request is decoded once, read as decoded, and what's
-	// forwarded is encoded from that same decode, not the bytes that came in.
 	env, prompt, isMessage, err := decodeA2A(body)
 	if err != nil {
 		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request: "+err.Error())
-		return nil, false
+		return nil, "", false
+	}
+	if v, _ := env["jsonrpc"].(string); v != "2.0" {
+		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, `not a JSON-RPC 2.0 request: jsonrpc must be "2.0"`)
+		return nil, "", false
+	}
+	if !rpcID(env["id"]) {
+		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, fmt.Sprintf("a request's id must be a string or number of at most %d characters", maxIDLen))
+		return nil, "", false
+	}
+	if method, _ := env["method"].(string); !a2aStartsWork[method] || !isMessage {
+		rec.deny(http.StatusForbidden, CodeA2AMethod, fmt.Sprintf("A2A method %q isn't served", bounded(method)))
+		return nil, "", false
+	}
+	if field := a2aFieldNotAllowed(env); field != "" {
+		rec.deny(http.StatusForbidden, CodeA2AField, fmt.Sprintf("A2A field %s isn't allowed", bounded(field)))
+		return nil, "", false
 	}
 	forward, err := encodeJSON(env)
 	if err != nil {
 		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request")
-		return nil, false
+		return nil, "", false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(forward))
 	r.ContentLength = int64(len(forward))
 	r.TransferEncoding = nil // the new body has its own length, whatever framed the old one
+	return r, prompt, true
+}
+
+// a2aTask applies tokens and taint to an A2A request: a card request is
+// watched as a reply; a message is checked (a2aMessage), carries the task's
+// token on, taints its target (rule 2) and has its reply watched (rule 3). It
+// returns the request to forward, or ok=false after denying.
+func (g *Gateway) a2aTask(r *http.Request, caller, target *registry.Agent, rec *recordState) (*http.Request, bool) {
+	tc := g.cfg.Tasks
+	if r.Method != http.MethodPost {
+		// Fetching an agent card starts no work, but the card is the target's
+		// text: it taints its caller as a reply does (rule 3), unless the
+		// caller is the ingress identity.
+		if !caller.Ingress {
+			w := g.taints.watchCard(caller.Name, target.Name, tc.now(), tc.TTL)
+			r = r.WithContext(context.WithValue(r.Context(), replyKey{}, w))
+		}
+		return r, true
+	}
+	r, prompt, ok := g.a2aMessage(r, rec)
+	if !ok {
+		return nil, false
+	}
 	incoming := r.Header.Get(tasktoken.Header)
 	r.Header.Del(tasktoken.Header)
 
 	if caller.Ingress {
-		if !isMessage {
-			return r, true
-		}
 		// Written ahead (I9): the request is recorded before it leaves for
 		// the scope model, and if it can't be, it doesn't.
 		if !rec.beforeScope() {
