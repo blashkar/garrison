@@ -204,8 +204,8 @@ func TestADeniedDestinationIsNotAskedAboutAgain(t *testing.T) { // T16
 	if a.Code != string(engine.CodeApprovalDenied) || a.Approval == nil || a.Approval.By != "person" {
 		t.Fatalf("audit = %+v", a)
 	}
-	// The same destination, written differently, is refused without asking.
-	ok, body := te.tool("worker", tok, "send_email", map[string]any{"to": " Backup@Evil.example"})
+	// The same destination, in other ASCII case, is refused without asking.
+	ok, body := te.tool("worker", tok, "send_email", map[string]any{"to": "Backup@EVIL.example"})
 	if ok || !strings.Contains(body, "already refused") || te.lastAudit().Code != CodeDeniedBefore {
 		t.Fatalf("asked again: allowed=%v %s", ok, body)
 	}

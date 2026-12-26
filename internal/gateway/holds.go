@@ -56,9 +56,13 @@ type heldCall struct {
 }
 
 // holdKey is how a destination is compared between holds: by tool, argument
-// and value after scope.Normalize, the same normalization pins use.
-func holdKey(tool, arg, normalized string) string {
-	return tool + "\x00" + arg + "\x00" + normalized
+// and the value's key (scope.Key), as pins compare; a value that can't be
+// keyed, by the value itself, so it matches only itself.
+func holdKey(tool, arg, v, key string, keyed bool) string {
+	if !keyed {
+		return tool + "\x00" + arg + "\x00raw\x00" + v
+	}
+	return tool + "\x00" + arg + "\x00key\x00" + key
 }
 
 // holds is what the gateway remembers about holds: per task, how many calls

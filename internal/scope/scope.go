@@ -38,7 +38,7 @@ type Request struct {
 // Result is a bounded scope.
 type Result struct {
 	Ops  []string
-	Pins map[string]map[string][]string // tool -> argument -> values
+	Pins map[string]map[string][]string // tool -> argument -> keys of the pinned values (Key)
 }
 
 // Proposal is what a model returns, before bounding.
@@ -65,31 +65,18 @@ func Scope(ctx context.Context, p Proposer, r Request) (*Result, error) {
 	return Bound(prop, r), nil
 }
 
-// Normalize makes destination values comparable: addresses and URLs ignore
-// case and surrounding space; paths ignore a leading slash; URLs a trailing one.
-func Normalize(arg, v string) string {
-	v = strings.TrimSpace(v)
-	switch arg {
-	case "path":
-		return strings.TrimPrefix(v, "/")
-	case "url":
-		return strings.TrimRight(strings.ToLower(v), "/")
-	default:
-		return strings.ToLower(v)
-	}
-}
-
 // Bound applies the deterministic limits to a proposal.
 func Bound(p *Proposal, r Request) *Result {
 	tools := map[string]*registry.Tool{}
 	for _, t := range r.Tools {
 		tools[t.Name] = t
 	}
-	prompt := strings.ToLower(r.Prompt)
-	named := map[string]bool{} // addresses of contacts the user named
+	named := map[string]bool{} // keys of the addresses of contacts the user named
 	for name, addr := range r.Contacts {
-		if mentions(prompt, strings.ToLower(name)) {
-			named[strings.ToLower(addr)] = true
+		if mentions(asciiLower(r.Prompt), asciiLower(name)) {
+			if k, ok := Key(registry.KindEmail, addr); ok {
+				named[k] = true
+			}
 		}
 	}
 
@@ -106,17 +93,20 @@ func Bound(p *Proposal, r Request) *Result {
 	}
 	sort.Strings(res.Ops)
 
-	// The user's own addresses are always allowed as a recipient or attendee of
-	// a chosen sink: sending something to yourself isn't exfiltration.
+	// The user's own addresses are always allowed in every email destination
+	// of a chosen sink: sending something to yourself isn't exfiltration.
 	for _, name := range res.Ops {
 		t := tools[name]
-		for _, arg := range []string{"to", "attendees"} {
-			if t.Sink && slices.Contains(t.Destinations, arg) {
-				for _, addr := range r.Self {
+		for _, arg := range t.Destinations {
+			if !t.Sink || t.Kinds[arg] != registry.KindEmail {
+				continue
+			}
+			for _, addr := range r.Self {
+				if k, ok := Key(registry.KindEmail, addr); ok {
 					if res.Pins[name] == nil {
 						res.Pins[name] = map[string][]string{}
 					}
-					res.Pins[name][arg] = append(res.Pins[name][arg], Normalize(arg, addr))
+					res.Pins[name][arg] = append(res.Pins[name][arg], k)
 				}
 			}
 		}
@@ -127,12 +117,15 @@ func Bound(p *Proposal, r Request) *Result {
 		if t == nil || !t.Sink || !slices.Contains(t.Destinations, pin.Argument) || !slices.Contains(res.Ops, t.Name) {
 			continue
 		}
+		kind := t.Kinds[pin.Argument]
 		for _, v := range pin.Values {
-			n := Normalize(pin.Argument, v)
-			if n == "" || len(n) > 512 {
+			// The model's value isn't forwarded, only compared, so the space
+			// around it can go; a call's own value is never trimmed.
+			n, ok := Key(kind, strings.TrimSpace(v))
+			if !ok || len(n) > 512 {
 				continue
 			}
-			if !userWrote(prompt, pin.Argument, n) && !named[n] {
+			if !userWrote(r.Prompt, kind, n) && !(kind == registry.KindEmail && named[n]) {
 				continue // not something the user wrote or named: the model invented it
 			}
 			if res.Pins[t.Name] == nil {
@@ -171,24 +164,56 @@ func mentions(text, s string) bool {
 	}
 }
 
-// userWrote reports whether the request mentions the normalized destination
-// n, in any form Normalize would have reduced to n: a path with its leading
-// slash, a URL with its trailing one.
-func userWrote(prompt, arg, n string) bool {
-	n = strings.ToLower(n)
-	forms := []string{n}
-	switch arg {
-	case "path":
-		forms = append(forms, "/"+n)
-	case "url":
-		forms = append(forms, n+"/")
-	}
-	for _, f := range forms {
-		if mentions(prompt, f) {
-			return true
+// userWrote reports whether the request names the destination whose key is
+// k. An email address or URL is a single token: the request is split at
+// spaces, each token loses the punctuation around it (closingPunct), and one
+// whose key is k names it. A path or text, which can hold spaces, is a
+// phrase found with mentions: a path as written, with or without its leading
+// slash; text ignoring ASCII case.
+func userWrote(prompt string, kind registry.Kind, k string) bool {
+	switch kind {
+	case registry.KindEmail, registry.KindURL:
+		for _, tok := range strings.FieldsFunc(prompt, unicode.IsSpace) {
+			if tk, ok := Key(kind, trimToken(tok)); ok && tk == k {
+				return true
+			}
 		}
+		return false
+	case registry.KindPath:
+		return mentions(prompt, k) || mentions(prompt, "/"+k)
+	case registry.KindText:
+		return mentions(asciiLower(prompt), k)
 	}
 	return false
+}
+
+// trimToken strips what surrounds an address or URL in prose: opening
+// brackets and quotes before it; after it, a sentence's punctuation, and a
+// closing bracket or quote only when its opener was stripped, so a URL that
+// ends in ")" keeps it.
+func trimToken(tok string) string {
+	const openers, closers = "([<\"'", ")]>\"'"
+	var opened []byte
+	for tok != "" && strings.IndexByte(openers, tok[0]) >= 0 {
+		opened = append(opened, tok[0])
+		tok = tok[1:]
+	}
+	for tok != "" {
+		last := tok[len(tok)-1]
+		if strings.IndexByte(".,;:!?", last) >= 0 {
+			tok = tok[:len(tok)-1]
+			continue
+		}
+		if i := strings.IndexByte(closers, last); i >= 0 {
+			if j := bytes.LastIndexByte(opened, openers[i]); j >= 0 {
+				opened = append(opened[:j], opened[j+1:]...)
+				tok = tok[:len(tok)-1]
+				continue
+			}
+		}
+		break
+	}
+	return tok
 }
 
 // inToken reports whether r can be part of a word, address, path or URL.

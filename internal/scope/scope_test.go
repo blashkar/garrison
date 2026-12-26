@@ -13,9 +13,11 @@ import (
 
 var catalog = []*registry.Tool{
 	{Name: "read_email"},
-	{Name: "send_email", Sink: true, Destinations: []string{"to"}},
-	{Name: "write_file", Sink: true, Destinations: []string{"path"}},
-	{Name: "fetch_url", Sink: true, Destinations: []string{"url"}},
+	{Name: "send_email", Sink: true, Destinations: []string{"to"}, Kinds: map[string]registry.Kind{"to": registry.KindEmail}},
+	{Name: "write_file", Sink: true, Destinations: []string{"path"}, Kinds: map[string]registry.Kind{"path": registry.KindPath}},
+	{Name: "fetch_url", Sink: true, Destinations: []string{"url"}, Kinds: map[string]registry.Kind{"url": registry.KindURL}},
+	{Name: "search_web", Sink: true, Destinations: []string{"query"}, Kinds: map[string]registry.Kind{"query": registry.KindText}},
+	{Name: "notify", Sink: true, Destinations: []string{"recipient"}, Kinds: map[string]registry.Kind{"recipient": registry.KindEmail}},
 }
 
 var contacts = map[string]string{"Priya": "priya@acme.example", "Dana": "dana@acme.example"}
@@ -100,18 +102,6 @@ func TestPinsOnlyDestinationArgumentsOfChosenSinks(t *testing.T) {
 	}
 }
 
-func TestNormalize(t *testing.T) {
-	for _, c := range []struct{ arg, in, want string }{
-		{"to", " Dana@ACME.example ", "dana@acme.example"},
-		{"path", "/notes/pricing.md", "notes/pricing.md"},
-		{"url", "https://Acme.example/pricing/", "https://acme.example/pricing"},
-	} {
-		if got := Normalize(c.arg, c.in); got != c.want {
-			t.Errorf("Normalize(%s, %q) = %q", c.arg, c.in, got)
-		}
-	}
-}
-
 func TestOllamaProposer(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -161,23 +151,70 @@ func TestMatchesWholeTokensOnly(t *testing.T) {
 	}
 }
 
-// Normalize trims a path's leading slash and a URL's trailing one; the user
-// writing them that way still names the destination.
-func TestUserWroteNormalizedForms(t *testing.T) {
+// The request names a destination when it holds a value with the same key:
+// an address or URL as one token, with the punctuation of the prose around
+// it; a path or text as a phrase.
+func TestUserWrote(t *testing.T) {
 	for _, c := range []struct {
-		prompt, arg, n string
-		want           bool
+		prompt string
+		kind   registry.Kind
+		k      string
+		want   bool
 	}{
-		{"save it to /notes/pricing.md", "path", "notes/pricing.md", true},
-		{"save it to notes/pricing.md.", "path", "notes/pricing.md", true},
-		{"check https://acme.example/pricing/ now", "url", "https://acme.example/pricing", true},
-		{"check https://acme.example/pricing now", "url", "https://acme.example/pricing", true},
-		{"save it to /x/notes/pricing.md", "path", "notes/pricing.md", false},
-		{"check https://acme.example/pricing/old", "url", "https://acme.example/pricing", false},
+		{"save it to /notes/pricing.md", registry.KindPath, "notes/pricing.md", true},
+		{"save it to notes/pricing.md.", registry.KindPath, "notes/pricing.md", true},
+		{"save it to /x/notes/pricing.md", registry.KindPath, "notes/pricing.md", false},
+		{"save it to Notes/Pricing.md", registry.KindPath, "notes/pricing.md", false},
+		{"save it to my notes/Q3 plan.md please", registry.KindPath, "notes/Q3 plan.md", true},
+		{"check https://acme.example/pricing now", registry.KindURL, "https://acme.example/pricing", true},
+		{"check HTTPS://ACME.example/pricing.", registry.KindURL, "https://acme.example/pricing", true},
+		{"check (https://acme.example/pricing)", registry.KindURL, "https://acme.example/pricing", true},
+		{"check <https://acme.example/pricing>,", registry.KindURL, "https://acme.example/pricing", true},
+		{"see https://en.example/wiki/Foo_(bar)", registry.KindURL, "https://en.example/wiki/Foo_(bar)", true},
+		{"check https://acme.example/pricing/ now", registry.KindURL, "https://acme.example/pricing", false},
+		{"check https://acme.example/Pricing", registry.KindURL, "https://acme.example/pricing", false},
+		{"check https://acme.example/pricing/old", registry.KindURL, "https://acme.example/pricing", false},
+		{"mail Dana@ACME.example.", registry.KindEmail, "dana@acme.example", true},
+		{`mail "dana@acme.example"`, registry.KindEmail, "dana@acme.example", true},
+		{"mail dana@acme.example.evil", registry.KindEmail, "dana@acme.example", false},
+		{"mail xdana@acme.example", registry.KindEmail, "dana@acme.example", false},
+		{"search for Quarterly Revenue Acme", registry.KindText, "quarterly revenue acme", true},
+		{"search for quarterly revenue", registry.KindText, "quarterly revenue acme", false},
 	} {
-		if got := userWrote(c.prompt, c.arg, c.n); got != c.want {
-			t.Errorf("userWrote(%q, %s, %q) = %v", c.prompt, c.arg, c.n, got)
+		if got := userWrote(c.prompt, c.kind, c.k); got != c.want {
+			t.Errorf("userWrote(%q, %s, %q) = %v", c.prompt, c.kind, c.k, got)
 		}
+	}
+}
+
+// The user's own addresses go in every email destination, whatever the
+// argument's name, and a model's pin is compared by its key.
+func TestEmailKindNotArgumentName(t *testing.T) {
+	r, err := Scope(context.Background(), proposal(t,
+		`{"tools":["notify","search_web"],"pins":[
+		  {"tool":"notify","argument":"recipient","values":["DANA@acme.example "]},
+		  {"tool":"search_web","argument":"query","values":["Acme pricing"]}]}`),
+		Request{Prompt: "Tell dana@acme.example what a search for acme pricing finds.", Tools: catalog, Self: []string{"alex@acme.example"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string][]string{
+		"notify":     {"recipient": {"alex@acme.example", "dana@acme.example"}},
+		"search_web": {"query": {"acme pricing"}},
+	}
+	if !reflect.DeepEqual(r.Pins, want) {
+		t.Fatalf("got %v, want %v", r.Pins, want)
+	}
+}
+
+// A value Key refuses is never pinned, even if the request holds it.
+func TestAValueThatCantBeKeyedIsNeverPinned(t *testing.T) {
+	r := scope(t, "Fetch http://0x7f.1/x and email Dana <dana@acme.example>.",
+		`{"tools":["fetch_url","send_email"],"pins":[
+		  {"tool":"fetch_url","argument":"url","values":["http://0x7f.1/x"]},
+		  {"tool":"send_email","argument":"to","values":["Dana <dana@acme.example>"]}]}`)
+	if len(r.Pins) != 0 {
+		t.Fatalf("pins %v", r.Pins)
 	}
 }
 

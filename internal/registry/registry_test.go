@@ -62,8 +62,8 @@ trust_domain: garrison.test
 upstreams: {model: "http://model:1", tools: "http://tools:1"}
 tools:
   read_email: {effect: read, untrusted_output: true, args: [email_id]}
-  send_email: {effect: sink, args: [to, subject, body], destinations: [to]}
-  write_file: {effect: sink, args: [path, content], destinations: [path]}
+  send_email: {effect: sink, args: [to, subject, body], destinations: {to: email}}
+  write_file: {effect: sink, args: [path, content], destinations: {path: path}}
 agents:
   evals:    {ingress: true, delegate_to: [planner]}
   planner:  {models: [m:1b], delegate_to: [reader, sender], inbound: "https://planner:15443"}
@@ -90,11 +90,14 @@ func TestCatalog(t *testing.T) {
 func TestCatalogRejects(t *testing.T) {
 	for name, tc := range map[string]struct{ yaml, want string }{
 		"an agent tool missing from the catalog": {strings.Replace(withCatalog, "tools: [send_email]", "tools: [send_sms]", 1), "isn't in the tools catalog"},
-		"a sink without destinations":            {strings.Replace(withCatalog, "args: [to, subject, body], destinations: [to]}", "args: [to]}", 1), "must name"},
+		"a sink without destinations":            {strings.Replace(withCatalog, "args: [to, subject, body], destinations: {to: email}}", "args: [to]}", 1), "must name"},
 		"a tool without args":                    {strings.Replace(withCatalog, ", args: [email_id]", "", 1), "args must list"},
-		"a destination that isn't an arg":        {strings.Replace(withCatalog, "args: [to, subject, body], destinations: [to]", "args: [subject, body], destinations: [to]", 1), "not one of its args"},
-		"a read tool with destinations":          {strings.Replace(withCatalog, "{effect: read, untrusted_output: true, args: [email_id]}", "{effect: read, args: [x], destinations: [x]}", 1), "only a sink"},
+		"a destination that isn't an arg":        {strings.Replace(withCatalog, "args: [to, subject, body], destinations: {to: email}", "args: [subject, body], destinations: {to: email}", 1), "not one of its args"},
+		"a read tool with destinations":          {strings.Replace(withCatalog, "{effect: read, untrusted_output: true, args: [email_id]}", "{effect: read, args: [x], destinations: {x: text}}", 1), "only a sink"},
 		"an unknown effect":                      {strings.Replace(withCatalog, "effect: read", "effect: maybe", 1), "read or sink"},
+		"a destination without a kind":           {strings.Replace(withCatalog, "destinations: {to: email}", "destinations: {to: }", 1), "must declare its kind"},
+		"a destination with an unknown kind":     {strings.Replace(withCatalog, "destinations: {to: email}", "destinations: {to: address}", 1), "must declare its kind"},
+		"destinations as a plain list":           {strings.Replace(withCatalog, "destinations: {to: email}", "destinations: [to]", 1), "cannot unmarshal"},
 	} {
 		if _, err := Parse([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)

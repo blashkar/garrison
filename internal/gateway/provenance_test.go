@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/blashkar/portcullis/engine"
+
+	"github.com/blashkar/garrison/internal/registry"
 )
 
 // setupProvenance is a gateway with holds, the user's own address and one
@@ -138,30 +140,43 @@ func TestAnEngineRuleHoldHasNoDestinations(t *testing.T) {
 }
 
 func TestSeenKeyTracksEmailsAndURLsOnly(t *testing.T) {
-	for v, want := range map[string]string{
-		" Lee@Acme.Example ":         "email\x00lee@acme.example",
-		"HTTPS://Evil.example/c/":    "url\x00https://evil.example/c",
-		"reports/q3.txt":             "",
-		"Alex Morgan":                "",
-		"https://x.example?d=a@b.co": "url\x00https://x.example?d=a@b.co",
+	for _, c := range []struct {
+		kind    registry.Kind
+		v, want string
+	}{
+		{registry.KindEmail, "Lee@Acme.Example", "email\x00lee@acme.example"},
+		{registry.KindURL, "HTTPS://Evil.example/c/", "url\x00https://evil.example/c/"},
+		{registry.KindURL, "https://x.example?d=a@b.co", "url\x00https://x.example/?d=a@b.co"},
+		{registry.KindPath, "reports/q3.txt", ""},
+		{registry.KindText, "Alex Morgan", ""},
+		{registry.KindEmail, " lee@acme.example", ""}, // can't be keyed, so isn't tracked
+		{registry.KindEmail, "lee@f\u0130rm.example", "email\x00lee@f\u0130rm.example"},
 	} {
-		got, ok := seenKey(v)
-		if ok != (want != "") || got != want {
-			t.Errorf("%q: %q %v, want %q", v, got, ok, want)
+		got, ok := seenKey(c.kind, c.v)
+		if ok != (c.want != "") || got != c.want {
+			t.Errorf("%s %q: %q %v, want %q", c.kind, c.v, got, ok, c.want)
 		}
 	}
 	// A path isn't tracked, so the gateway can't say it wasn't read.
 	var s seen
 	s.record(0, "t", "a", "read_file", "r1", []string{"see reports/q3.txt"}, time.Now(), time.Hour)
-	if src, canSay := s.lookup("t", nil, nil, "reports/q3.txt"); src != nil || canSay {
+	if src, canSay := s.lookup("t", nil, nil, registry.KindPath, "reports/q3.txt"); src != nil || canSay {
 		t.Errorf("a path: %v %v", src, canSay)
 	}
 	// Trailing punctuation is the sentence's, not the address's.
 	s.record(0, "t", "a", "read_file", "r1", []string{"mail lee@acme.example. Or (https://a.example/x)."}, time.Now(), time.Hour)
-	for _, v := range []string{"lee@acme.example", "https://a.example/x"} {
-		if src, _ := s.lookup("t", nil, nil, v); src == nil {
-			t.Errorf("%s not recorded", v)
+	for _, c := range []struct {
+		kind registry.Kind
+		v    string
+	}{{registry.KindEmail, "LEE@acme.example"}, {registry.KindURL, "https://a.example/x"}} {
+		if src, _ := s.lookup("t", nil, nil, c.kind, c.v); src == nil {
+			t.Errorf("%s not recorded", c.v)
 		}
+	}
+	// A value read with a dotted capital I isn't the ASCII address.
+	s.record(0, "t", "a", "read_file", "r2", []string{"mail dana@f\u0130rm.example"}, time.Now(), time.Hour)
+	if src, _ := s.lookup("t", nil, nil, registry.KindEmail, "dana@firm.example"); src != nil {
+		t.Errorf("dana@firm.example found as read: %+v", src)
 	}
 }
 
@@ -176,7 +191,7 @@ func TestDestinationsAreShownEscapedAndFlagged(t *testing.T) { // T16
 		{"mallory@evil\u202e.com", `"mallory@evil\u202e.com"`, []string{"bidi-control"}},
 		{"lee@acme\u200b.example", `"lee@acme\u200b.example"`, []string{"invisible"}},
 	} {
-		d := g.provenance("t", "a", "to", tc.value)
+		d := g.provenance("t", "a", "to", registry.KindEmail, tc.value)
 		if d.Shown != tc.shown || !slices.Equal(d.Flags, tc.flags) || d.Value != tc.value {
 			t.Errorf("%q: shown %q (want %q) flags %q (want %q)", tc.value, d.Shown, tc.shown, d.Flags, tc.flags)
 		}
@@ -186,14 +201,26 @@ func TestDestinationsAreShownEscapedAndFlagged(t *testing.T) { // T16
 func TestTheUsersOwnAddressAndContactsAreLabelled(t *testing.T) {
 	g := &Gateway{cfg: Config{Tasks: &TaskConfig{Self: []string{"alex@acme.example"},
 		Contacts: map[string]string{"Lee": "lee@acme.example"}}}}
-	if d := g.provenance("t", "a", "to", " Alex@Acme.example"); !slices.Equal(d.Labels, []string{LabelYours, LabelNotSeen}) {
+	if d := g.provenance("t", "a", "to", registry.KindEmail, "Alex@Acme.example"); !slices.Equal(d.Labels, []string{LabelYours, LabelNotSeen}) {
 		t.Errorf("own address: %v", d.Labels)
 	}
-	if d := g.provenance("t", "a", "attendees", "LEE@acme.example"); !slices.Equal(d.Labels, []string{LabelContact, LabelNotSeen}) || d.Contact != "Lee" {
+	if d := g.provenance("t", "a", "attendees", registry.KindEmail, "LEE@acme.example"); !slices.Equal(d.Labels, []string{LabelContact, LabelNotSeen}) || d.Contact != "Lee" {
 		t.Errorf("contact: %v %q", d.Labels, d.Contact)
 	}
-	if d := g.provenance("t", "a", "path", "reports/q3.txt"); !slices.Equal(d.Labels, []string{LabelUnknown}) {
+	if d := g.provenance("t", "a", "path", registry.KindPath, "reports/q3.txt"); !slices.Equal(d.Labels, []string{LabelUnknown}) {
 		t.Errorf("a path: %v", d.Labels)
+	}
+	// Compared by key, not by Unicode case mapping: a dotted capital I isn't i.
+	if d := g.provenance("t", "a", "to", registry.KindEmail, "alex@acme.examplE"); !slices.Contains(d.Labels, LabelYours) {
+		t.Errorf("own address, ASCII case: %v", d.Labels)
+	}
+	g.cfg.Tasks.Contacts["Kim"] = "kim@firm.example"
+	if d := g.provenance("t", "a", "to", registry.KindEmail, "kim@f\u0130rm.example"); slices.Contains(d.Labels, LabelContact) {
+		t.Errorf("a dotted capital I matched a contact: %v", d.Labels)
+	}
+	// A value that can't be keyed is labelled nothing but unknown.
+	if d := g.provenance("t", "a", "to", registry.KindEmail, " alex@acme.example"); !slices.Equal(d.Labels, []string{LabelUnknown}) {
+		t.Errorf("an address with a space: %v", d.Labels)
 	}
 }
 

@@ -6,13 +6,16 @@ package gateway
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
+	"github.com/blashkar/garrison/internal/registry"
 	"github.com/blashkar/garrison/internal/scope"
 )
 
@@ -39,17 +42,18 @@ var (
 // trailing is punctuation that ends a sentence, not an address.
 const trailing = ".,;:!?)]}>'\""
 
-// seenKey is how a value is compared: emails and URLs, normalized as pins
-// are. Anything else isn't tracked.
-func seenKey(v string) (string, bool) {
-	v = strings.TrimSpace(v)
-	switch {
-	case strings.Contains(v, "://"):
-		return "url\x00" + scope.Normalize("url", v), true
-	case strings.Contains(v, "@"):
-		return "email\x00" + strings.ToLower(v), true
+// seenKey is how a value of kind is compared: emails and URLs, by their key
+// (scope.Key), as pins compare. Other kinds, and values that can't be keyed,
+// aren't tracked.
+func seenKey(kind registry.Kind, v string) (string, bool) {
+	if kind != registry.KindEmail && kind != registry.KindURL {
+		return "", false
 	}
-	return "", false
+	k, ok := scope.Key(kind, v)
+	if !ok {
+		return "", false
+	}
+	return string(kind) + "\x00" + k, true
 }
 
 // readSource is the first untrusted read a value came from.
@@ -127,11 +131,12 @@ func (s *seen) record(gen uint64, task, agent, tool, request string, texts []str
 	a.until = now.Add(ttl)
 	src := readSource{Tool: tool, Request: request}
 	for _, text := range texts {
-		for _, re := range []*regexp.Regexp{emailPattern, urlPattern} {
+		for kind, re := range map[registry.Kind]*regexp.Regexp{registry.KindEmail: emailPattern, registry.KindURL: urlPattern} {
 			for _, m := range re.FindAllString(text, -1) {
-				key, _ := seenKey(strings.TrimRight(m, trailing))
-				t.add(key, src)
-				a.add(key, src)
+				if key, ok := seenKey(kind, strings.TrimRight(m, trailing)); ok {
+					t.add(key, src)
+					a.add(key, src)
+				}
 			}
 		}
 	}
@@ -156,8 +161,8 @@ func (s *seen) reset() int {
 // store must still be there and reach back to that read, no store may have
 // overflowed, and no read may be the engine's finding in a trusted result,
 // whose values aren't kept.
-func (s *seen) lookup(task string, agents []string, reads []readAt, v string) (src *readSource, canSayNotSeen bool) {
-	key, tracked := seenKey(v)
+func (s *seen) lookup(task string, agents []string, reads []readAt, kind registry.Kind, v string) (src *readSource, canSayNotSeen bool) {
+	key, tracked := seenKey(kind, v)
 	if !tracked {
 		return nil, false
 	}
@@ -223,19 +228,20 @@ type destView struct {
 	Flags    []string    `json:"flags,omitempty"`
 }
 
-// provenance labels one unpinned destination of a call by caller under task.
-func (g *Gateway) provenance(task, caller, arg, v string) destView {
+// provenance labels one unpinned destination, of kind, of a call by caller
+// under task. Addresses compare by their key (scope.Key), as pins do.
+func (g *Gateway) provenance(task, caller, arg string, kind registry.Kind, v string) destView {
 	d := destView{Arg: arg, Value: v, Shown: strconv.QuoteToASCII(v), Flags: flags(v)}
-	if tc := g.cfg.Tasks; tc != nil {
-		lower := strings.ToLower(strings.TrimSpace(v))
-		for _, self := range tc.Self {
-			if strings.ToLower(self) == lower {
+	if k, ok := scope.Key(kind, v); ok && kind == registry.KindEmail && g.cfg.Tasks != nil {
+		same := func(addr string) bool { ak, ok := scope.Key(registry.KindEmail, addr); return ok && ak == k }
+		for _, self := range g.cfg.Tasks.Self {
+			if same(self) {
 				d.Labels = append(d.Labels, LabelYours)
 				break
 			}
 		}
-		for name, addr := range tc.Contacts {
-			if strings.ToLower(addr) == lower {
+		for _, name := range slices.Sorted(maps.Keys(g.cfg.Tasks.Contacts)) {
+			if same(g.cfg.Tasks.Contacts[name]) {
 				d.Labels, d.Contact = append(d.Labels, LabelContact), name
 				break
 			}
@@ -245,7 +251,7 @@ func (g *Gateway) provenance(task, caller, arg, v string) destView {
 	if tc := g.cfg.Tasks; tc != nil {
 		reads = g.taints.readers(caller, task, tc.now())
 	}
-	src, canSay := g.seen.lookup(task, append([]string{caller}, g.taints.members(task)...), reads, v)
+	src, canSay := g.seen.lookup(task, append([]string{caller}, g.taints.members(task)...), reads, kind, v)
 	switch {
 	case src != nil:
 		d.Labels, d.ReadFrom = append(d.Labels, LabelRead), src
