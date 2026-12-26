@@ -302,7 +302,7 @@ func (g *Gateway) toolTask(w http.ResponseWriter, r *http.Request, caller *regis
 							return deny(CodeUnpinnedDestination, fmt.Sprintf("%s %s=%q blocked: this task has read untrusted data (%s), "+
 								"and the user's request doesn't name that destination", name, arg, v, tt.describe(caller.Name)))
 						}
-						keys = append(keys, holdKey(name, arg, v, key, keyed))
+						keys = append(keys, holdKey(name, arg, tool.Kinds[arg], v))
 						unpinned = append(unpinned, [2]string{arg, v})
 						if !slices.Contains(unpinnedArgs, arg) {
 							unpinnedArgs = append(unpinnedArgs, arg)

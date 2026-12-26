@@ -204,10 +204,13 @@ func TestADeniedDestinationIsNotAskedAboutAgain(t *testing.T) { // T16
 	if a.Code != string(engine.CodeApprovalDenied) || a.Approval == nil || a.Approval.By != "person" {
 		t.Fatalf("audit = %+v", a)
 	}
-	// The same destination, in other ASCII case, is refused without asking.
-	ok, body := te.tool("worker", tok, "send_email", map[string]any{"to": "Backup@EVIL.example"})
-	if ok || !strings.Contains(body, "already refused") || te.lastAudit().Code != CodeDeniedBefore {
-		t.Fatalf("asked again: allowed=%v %s", ok, body)
+	// A value resembling the one refused, in case or the space around it, is
+	// refused without asking, even one with no key of its own.
+	for _, v := range []string{"Backup@EVIL.example", " backup@evil.example", "BACKUP@evil.example\t"} {
+		ok, body := te.tool("worker", tok, "send_email", map[string]any{"to": v})
+		if ok || !strings.Contains(body, "already refused") || te.lastAudit().Code != CodeDeniedBefore {
+			t.Fatalf("%q asked again: allowed=%v %s", v, ok, body)
+		}
 	}
 	te.waitPending(0)
 	// Another destination is still asked about.

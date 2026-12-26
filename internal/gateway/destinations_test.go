@@ -1,7 +1,10 @@
 package gateway
 
 import (
+	"strings"
 	"testing"
+
+	"github.com/blashkar/garrison/internal/registry"
 )
 
 // A destination is pinned only when its key equals a pin's (scope.Key): no
@@ -37,5 +40,30 @@ func TestTaintedSinksCompareDestinationsByKey(t *testing.T) {
 				t.Fatalf("tainted %s to the pinned %q was denied: %s", c.tool, c.pinned, body)
 			}
 		})
+	}
+}
+
+// The gateway refuses to start with a user's address or a contact that
+// scope.Key refuses, naming it, rather than drop it and later refuse the
+// user's own destination.
+func TestAnAddressWithNoKeyStopsTheStart(t *testing.T) {
+	reg, err := registry.Parse([]byte("trust_domain: garrison.test\nupstreams: {model: http://m, tools: http://t}\nagents:\n  a: {models: [m:1b]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		tasks *TaskConfig
+		want  string
+	}{
+		{&TaskConfig{Self: []string{"Alex <alex@acme.example>"}}, `"Alex <alex@acme.example>"`},
+		{&TaskConfig{Contacts: map[string]string{"Lee": "lee@acme.example ", "Dana": "dana@acme.example"}}, `contact "Lee"`},
+	} {
+		if _, err := New(Config{Registry: reg, Tasks: c.tasks}); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: err = %v, want it to name %s", c.tasks, err, c.want)
+		}
+	}
+	if _, err := New(Config{Registry: reg, Tasks: &TaskConfig{Self: []string{"alex@acme.example"},
+		Contacts: map[string]string{"Lee": "Lee@acme.example"}}}); err != nil && strings.Contains(err.Error(), "email address") {
+		t.Errorf("good addresses: %v", err) // this registry has no catalog, which is refused next
 	}
 }

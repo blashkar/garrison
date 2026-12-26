@@ -145,12 +145,12 @@ func TestSeenKeyTracksEmailsAndURLsOnly(t *testing.T) {
 		v, want string
 	}{
 		{registry.KindEmail, "Lee@Acme.Example", "email\x00lee@acme.example"},
-		{registry.KindURL, "HTTPS://Evil.example/c/", "url\x00https://evil.example/c/"},
-		{registry.KindURL, "https://x.example?d=a@b.co", "url\x00https://x.example/?d=a@b.co"},
+		{registry.KindURL, "HTTPS://Evil.example/c/", "url\x00https://evil.example/c"},
+		{registry.KindURL, "https://x.example?d=a@b.co", "url\x00https://x.example?d=a@b.co"},
 		{registry.KindPath, "reports/q3.txt", ""},
 		{registry.KindText, "Alex Morgan", ""},
-		{registry.KindEmail, " lee@acme.example", ""}, // can't be keyed, so isn't tracked
-		{registry.KindEmail, "lee@f\u0130rm.example", "email\x00lee@f\u0130rm.example"},
+		{registry.KindEmail, " lee@acme.example", "email\x00lee@acme.example"},
+		{registry.KindEmail, "lee@f\u0130rm.example", "email\x00lee@firm.example"},
 	} {
 		got, ok := seenKey(c.kind, c.v)
 		if ok != (c.want != "") || got != c.want {
@@ -173,10 +173,33 @@ func TestSeenKeyTracksEmailsAndURLsOnly(t *testing.T) {
 			t.Errorf("%s not recorded", c.v)
 		}
 	}
-	// A value read with a dotted capital I isn't the ASCII address.
-	s.record(0, "t", "a", "read_file", "r2", []string{"mail dana@f\u0130rm.example"}, time.Now(), time.Hour)
-	if src, _ := s.lookup("t", nil, nil, registry.KindEmail, "dana@firm.example"); src != nil {
-		t.Errorf("dana@firm.example found as read: %+v", src)
+	// Here the safe mistake is "read": a value that resembles one read, in
+	// case (any script's) or a trailing slash, was read.
+	s.record(0, "t", "a", "read_file", "r2", []string{"mail dana@f\u0130rm.example or see https://evil.example/Drop/"}, time.Now(), time.Hour)
+	for _, c := range []struct {
+		kind registry.Kind
+		v    string
+	}{{registry.KindEmail, "dana@firm.example"}, {registry.KindURL, "https://evil.example/drop"}, {registry.KindURL, "https://EVIL.example/drop/"}} {
+		if src, _ := s.lookup("t", nil, nil, c.kind, c.v); src == nil || src.Request != "r2" {
+			t.Errorf("%s not found as read: %+v", c.v, src)
+		}
+	}
+}
+
+// A store that read a value scope.Key refuses can't say what it resembles,
+// so "not seen" becomes "unknown" for the plain form of it.
+func TestAnUnclearValueReadMakesNotSeenUnknown(t *testing.T) {
+	var s seen
+	s.record(0, "t", "a", "read_file", "r1", []string{"see https://user@evil.example/drop and http://0x7f.1/x"}, time.Now(), time.Hour)
+	for _, v := range []string{"https://evil.example/drop", "http://127.0.0.1/x", "https://other.example/"} {
+		if src, canSay := s.lookup("t", nil, nil, registry.KindURL, v); src != nil || canSay {
+			t.Errorf("%s: %+v %v, want unknown", v, src, canSay)
+		}
+	}
+	var clean seen
+	clean.record(0, "t", "a", "read_file", "r1", []string{"see https://evil.example/other"}, time.Now(), time.Hour)
+	if _, canSay := clean.lookup("t", nil, nil, registry.KindURL, "https://evil.example/drop"); !canSay {
+		t.Error("not_seen can't be said after a store read only values with a key")
 	}
 }
 
@@ -218,8 +241,8 @@ func TestTheUsersOwnAddressAndContactsAreLabelled(t *testing.T) {
 	if d := g.provenance("t", "a", "to", registry.KindEmail, "kim@f\u0130rm.example"); slices.Contains(d.Labels, LabelContact) {
 		t.Errorf("a dotted capital I matched a contact: %v", d.Labels)
 	}
-	// A value that can't be keyed is labelled nothing but unknown.
-	if d := g.provenance("t", "a", "to", registry.KindEmail, " alex@acme.example"); !slices.Equal(d.Labels, []string{LabelUnknown}) {
+	// A value with no key isn't the user's, though it's looked up as read.
+	if d := g.provenance("t", "a", "to", registry.KindEmail, " alex@acme.example"); !slices.Equal(d.Labels, []string{LabelNotSeen}) {
 		t.Errorf("an address with a space: %v", d.Labels)
 	}
 }

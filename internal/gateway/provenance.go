@@ -42,18 +42,16 @@ var (
 // trailing is punctuation that ends a sentence, not an address.
 const trailing = ".,;:!?)]}>'\""
 
-// seenKey is how a value of kind is compared: emails and URLs, by their key
-// (scope.Key), as pins compare. Other kinds, and values that can't be keyed,
-// aren't tracked.
+// seenKey is how a value of kind is compared with the values read: emails
+// and URLs, in their resembling form (scope.Resembling), not by the strict
+// key pins use. Here the safe mistake is to say "read", so a value that
+// differs from one read only in case or a trailing slash counts as read.
+// Other kinds aren't tracked.
 func seenKey(kind registry.Kind, v string) (string, bool) {
 	if kind != registry.KindEmail && kind != registry.KindURL {
 		return "", false
 	}
-	k, ok := scope.Key(kind, v)
-	if !ok {
-		return "", false
-	}
-	return string(kind) + "\x00" + k, true
+	return string(kind) + "\x00" + scope.Resembling(kind, v), true
 }
 
 // readSource is the first untrusted read a value came from.
@@ -84,6 +82,7 @@ func (s *seen) generation() uint64 {
 type seenValues struct {
 	values   map[string]readSource
 	overflow bool
+	unclear  bool      // it read a value scope.Key refuses: what it resembles can't be said
 	since    time.Time // when this store began: it holds nothing read before
 	until    time.Time
 }
@@ -133,9 +132,13 @@ func (s *seen) record(gen uint64, task, agent, tool, request string, texts []str
 	for _, text := range texts {
 		for kind, re := range map[registry.Kind]*regexp.Regexp{registry.KindEmail: emailPattern, registry.KindURL: urlPattern} {
 			for _, m := range re.FindAllString(text, -1) {
-				if key, ok := seenKey(kind, strings.TrimRight(m, trailing)); ok {
+				m = strings.TrimRight(m, trailing)
+				if key, ok := seenKey(kind, m); ok {
 					t.add(key, src)
 					a.add(key, src)
+				}
+				if _, ok := scope.Key(kind, m); !ok {
+					t.unclear, a.unclear = true, true
 				}
 			}
 		}
@@ -190,7 +193,7 @@ func (s *seen) lookup(task string, agents []string, reads []readAt, kind registr
 		if r, ok := st.values[key]; ok {
 			return &r, true
 		}
-		if st.overflow {
+		if st.overflow || st.unclear {
 			canSayNotSeen = false
 		}
 	}

@@ -87,7 +87,7 @@ func TestKeyRefusesAmbiguousForms(t *testing.T) {
 		{email, "dana@acme.example "},
 		{email, "dana@acme.example\n"},
 		{email, "da\x00na@acme.example"},
-		{email, "dana@acme.example "},
+		{email, "dana@acme.example\u2028"},
 		{email, "Dana <dana@acme.example>"},
 		{email, "<dana@acme.example>"},
 		{email, "dana@acme.example (Dana)"},

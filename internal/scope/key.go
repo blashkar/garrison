@@ -43,7 +43,7 @@ func Key(kind registry.Kind, v string) (string, bool) {
 		return "", false
 	}
 	for _, r := range v {
-		if unicode.IsControl(r) || r == ' ' || r == ' ' {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return "", false
 		}
 	}
@@ -187,4 +187,18 @@ func isASCII(s string) bool {
 		}
 	}
 	return true
+}
+
+// Resembling is a looser form of a value of kind, for the answers where
+// treating two values as the same is the safe direction: whether a value
+// was read in an untrusted result ("read" rather than "not seen"), and
+// whether a person already refused a destination (not asked again). It
+// ignores case, with Unicode case mapping, and the space around a value; for
+// a URL, also trailing slashes. It never pins anything: pins use Key.
+func Resembling(kind registry.Kind, v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if kind == registry.KindURL {
+		v = strings.TrimRight(v, "/")
+	}
+	return v
 }

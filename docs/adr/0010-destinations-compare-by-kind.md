@@ -30,13 +30,17 @@ Each sink destination declares its kind in the registry: `email`, `url`, `path` 
 - **path:** exact and case-sensitive, ignoring one leading `/`. Refused: backslashes, and empty, `.` or `..` segments.
 - **text** (a search query): ASCII letters compare ignoring case; otherwise exact. The query goes to the same provider whatever its case.
 
-**Does the request name it?** An email address or URL is one token. The request is split at spaces, and each token loses the punctuation around it:
-- opening brackets and quotes before it;
-- after it, a sentence's punctuation, and a closing bracket or quote only when its opener was stripped, so a URL ending in `)` keeps it.
+**Does the request name it?** Every email address and URL written in the request is found whole, whatever prose, Markdown or list punctuation surrounds it, and one whose key equals the pin's names it.
+- An address runs from each `@` over the characters its local part and domain can hold, with letters of any script counted, so a longer address is never read as a shorter one.
+- A URL runs from its scheme to a space, a character that can't be in one, or the punctuation before the next URL. It then loses a sentence's punctuation and a closing bracket with no opener inside it, so `/w/F_(b)` keeps its `)`.
 
-A token whose key equals the pin's names it. A path or text, which can hold spaces, is a phrase found with the existing whole-token boundaries. The user's own addresses go in every email destination of a chosen sink, whatever the argument is called.
+A path or text, which can hold spaces, is a phrase found with the existing whole-token boundaries. The user's own addresses go in every email destination of a chosen sink, whatever the argument is called. The gateway refuses to start if one of the user's addresses or contacts has no key.
 
-**Everywhere else:** pins, holds' "denied before", the "yours" and "contact" labels, and the store of values read in untrusted results all compare by key. A value read in a result that has no key isn't recorded.
+**Which way the mistake falls.** For a pin, and for the "yours" and "contact" labels, the safe mistake is "different", so they compare by key. Two answers fail safe the other way, and compare by a looser form (`scope.Resembling`: Unicode case mapping, the space around a value, and a URL's trailing slashes ignored):
+- whether a value was read in an untrusted result, where the false answer would be "not seen";
+- whether a person already refused a destination, where the false answer would ask them again.
+
+A result holding a value with no key can't say what that value resembles, so its store answers "unknown" rather than "not seen".
 
 ## Alternatives considered
 
@@ -50,4 +54,5 @@ A token whose key equals the pin's names it. A path or text, which can hold spac
 - **Email local parts compare ignoring ASCII case,** though RFC 5321 lets a server treat them as case-sensitive, so `Bob@` and `bob@` could be different mailboxes. The pinned domain bounds this: a pin on `bob@acme.example` can be met only at `acme.example`.
 - **URL paths and queries are case-sensitive, and a trailing slash counts.** A user who writes `/Pricing` and an agent that fetches `/pricing/` now differ. From a tainted context, the call is refused or held.
 - **Unusual forms are refused, not guessed:** a URL with userinfo or dot segments, an address with a display name, a non-canonical IP address. From a clean context they go through as before; from a tainted one they can't be pinned.
-- **A registry must declare a kind for each destination.** A catalog without kinds no longer loads.
+- **A registry must declare a kind for each destination.** A catalog without kinds no longer loads, and neither does a user's address or a contact with no key.
+- **Ambiguous phrasing isn't guessed.** A possessive after a URL (`…/a's`) is read as part of the URL, so it doesn't name `…/a`.

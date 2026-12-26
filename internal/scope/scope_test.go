@@ -3,10 +3,13 @@ package scope
 import (
 	"context"
 	"encoding/json"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/blashkar/garrison/internal/registry"
 )
@@ -240,4 +243,120 @@ func TestMentions(t *testing.T) {
 			t.Errorf("mentions(%q, %q) = %v", c.text, c.s, got)
 		}
 	}
+}
+
+// An address or URL is named however ordinary prose, Markdown or a list
+// surrounds it, and never by part of a longer one.
+func TestUserWroteInProse(t *testing.T) {
+	const a, u = "dana@acme.example", "https://x.example/a"
+	for _, c := range []struct {
+		prompt string
+		kind   registry.Kind
+		k      string
+		want   bool
+	}{
+		{"loop in finance (cc dana@acme.example).", email, a, true},
+		{"send to dana@acme.example,bob@acme.example", email, a, true},
+		{"send to bob@acme.example,dana@acme.example", email, a, true},
+		{"answer dana@acme.example's question", email, a, true},
+		{"mail `dana@acme.example` today", email, a, true},
+		{"mail **dana@acme.example** today", email, a, true},
+		{"mail _dana@acme.example_ today", email, a, true},
+		{"mail “dana@acme.example” today", email, a, true},
+		{"mail dana@acme.example—thanks", email, a, true},
+		{"mail dana@acme.example…", email, a, true},
+		{"mail Dana<dana@acme.example>", email, a, true},
+		{"To:dana@acme.example", email, a, true},
+		{"[mail her](mailto:dana@acme.example)", email, a, true},
+		{"dana@acme.example/bob@acme.example", email, a, true},
+		{"- dana@acme.example\n- bob@acme.example", email, a, true},
+		{"mail DANA@ACME.EXAMPLE!", email, a, true},
+		{"mail xdana@acme.example", email, a, false},
+		{"mail dana@acme.example.evil.example", email, a, false},
+		{"mail dana@acme.examples", email, a, false},
+		{"mail dana@acme.example-x.example", email, a, false},
+		{"mail édana@acme.example", email, a, false},
+		{"mail dana@acme.exampleé", email, a, false},
+		{"mail *dana@acme.example", email, a, false},
+		{"(see https://x.example/a)", urlK, u, true},
+		{"[the page](https://x.example/a)", urlK, u, true},
+		{"https://x.example/a,https://x.example/b", urlK, u, true},
+		{"https://x.example/b, https://x.example/a.", urlK, u, true},
+		{"open **https://x.example/a**", urlK, u, true},
+		{"open <https://x.example/a>", urlK, u, true},
+		{"open `https://x.example/a`", urlK, u, true},
+		{"open “https://x.example/a”", urlK, u, true},
+		{"is it https://x.example/a?", urlK, u, true},
+		{"see https://w.example/w/F_(b)", urlK, "https://w.example/w/F_(b)", true},
+		{"open https://x.example/ab", urlK, u, false},
+		{"open https://x.example/a/b", urlK, u, false},
+		{"open https://x.example/aé", urlK, u, false},
+		{"open xhttps://x.example/a", urlK, u, false},
+	} {
+		if got := userWrote(c.prompt, c.kind, c.k); got != c.want {
+			t.Errorf("userWrote(%q, %s) = %v", c.prompt, c.kind, got)
+		}
+	}
+}
+
+// Property: an address or URL in random surrounding punctuation is named,
+// and the same one extended by a letter, digit or label isn't.
+func TestUserWroteAroundAndExtended(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	before := []string{"", " ", "(", "[", "<", "\"", "'", "`", "“", ": ", "- ", "*", "**", "_"}
+	after := []string{"", " ", ")", "]", ">", "\"", "'", "`", "”", ".", ",", ";", ":", "!", "?", "…", "—x", "*", "**", "_", ").", "'s"}
+	values := []struct {
+		kind registry.Kind
+		v    string
+	}{{email, "dana@acme.example"}, {email, "a.b+c@mail.acme.example"}, {urlK, "https://x.example/a"}, {urlK, "https://x.example/a?q=1"}}
+	for i := 0; i < 3000; i++ {
+		val := values[rng.Intn(len(values))]
+		k, _ := Key(val.kind, val.v)
+		b, a := before[rng.Intn(len(before))], after[rng.Intn(len(after))]
+		if val.kind == urlK && a == "'s" {
+			continue // ' and s can be part of a URL: a possessive after one is ambiguous
+		}
+		if b == "*" && strings.HasPrefix(a, "*") || b == "_" && strings.HasPrefix(a, "_") || strings.HasPrefix(b, "**") && strings.HasPrefix(a, "**") {
+			// emphasis that closes: named
+		} else if val.kind == email && (strings.HasSuffix(b, "*") || strings.HasSuffix(b, "_")) {
+			continue // a lone * or _ is part of a local part
+		}
+		prompt := "please use " + b + val.v + a + " today"
+		if !userWrote(prompt, val.kind, k) {
+			t.Fatalf("%q doesn't name %q", prompt, val.v)
+		}
+		ext := []string{"x", "7", "é", ".evil", "-x"}[rng.Intn(5)]
+		longer := "please use " + b + val.v + ext + a + " today"
+		if val.kind == urlK && rng.Intn(2) == 0 {
+			longer = "please use " + b + val.v + "/" + ext + a + " today"
+		}
+		if userWrote(longer, val.kind, k) {
+			t.Fatalf("%q names %q", longer, val.v)
+		}
+		if val.kind == email {
+			first, _ := utf8.DecodeRuneInString(ext)
+			prefixed := "please use " + b + string(first) + val.v + a + " today"
+			if first != '.' && userWrote(prefixed, val.kind, k) {
+				t.Fatalf("%q names %q", prefixed, val.v)
+			}
+		}
+	}
+}
+
+// FuzzUserWrote: finding addresses and URLs in any text doesn't panic, and
+// a value that the text names is still named with spaces around the text.
+func FuzzUserWrote(f *testing.F) {
+	for _, s := range []string{"mail (dana@acme.example).", "see [x](https://x.example/a)", "@@", "https://", "a@b@c", "\xff@\xfe"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, text string) {
+		for _, kind := range []registry.Kind{email, urlK} {
+			for _, c := range candidates(text, kind) {
+				k, ok := Key(kind, c)
+				if ok && userWrote(text, kind, k) != userWrote(" "+text+" ", kind, k) {
+					t.Fatalf("%q: spaces around the text change whether it names %q", text, c)
+				}
+			}
+		}
+	})
 }
