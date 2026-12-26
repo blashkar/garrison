@@ -765,6 +765,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				deny(http.StatusBadRequest, CodeA2ARoute, "a card request takes no body")
 				return
 			}
+			// Nor any header but what the clients send for one (testdata/a2a/
+			// card_fetch.json): a header would carry text to the target.
+			r.Header = cardHeaders(r.Header)
 		case r.Method == http.MethodPost && (sub == "" || sub == "/"):
 		default:
 			deny(http.StatusForbidden, CodeA2ARoute, fmt.Sprintf("%s %s isn't served on the A2A route", r.Method, bounded(sub).(string)))
@@ -825,6 +828,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		deny(http.StatusNotFound, CodeUnknownRoute, "unknown route")
 	}
+}
+
+// cardHeaders are the headers a card request is forwarded with: Accept, if
+// it's one the clients send, and nothing else, the task token included.
+func cardHeaders(in http.Header) http.Header {
+	out := http.Header{}
+	if a := in.Get("Accept"); a == "*/*" || a == "application/json" {
+		out.Set("Accept", a)
+	}
+	return out
 }
 
 // rpcFields are the keys the gateway decodes from JSON-RPC bodies (MCP and A2A).

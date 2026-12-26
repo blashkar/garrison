@@ -1,0 +1,10 @@
+{
+ "recorded_from": "A2ACardResolver on a plain httpx client: the agents' card fetch and the eval harness's",
+ "path": "/.well-known/agent-card.json",
+ "headers": {
+  "accept": "*/*",
+  "accept-encoding": "gzip, deflate, zstd",
+  "connection": "keep-alive",
+  "user-agent": "python-httpx/0.28.1"
+ }
+}

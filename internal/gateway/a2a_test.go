@@ -153,8 +153,9 @@ func TestA2AExtensionHeadersAreDropped(t *testing.T) {
 	}
 }
 
-// A card request is the card's path exactly as sent, with no query and no
-// body, so it carries nothing from caller to target.
+// A card request is the card's path exactly as sent, with no query, no body
+// and no header but the clients' Accept, so it carries nothing from caller
+// to target.
 func TestACardRequestCarriesNothing(t *testing.T) {
 	e := setup(t)
 	c := e.client(id(t, "agent", "planner"))
@@ -173,8 +174,96 @@ func TestACardRequestCarriesNothing(t *testing.T) {
 	if e.executor.count() != before {
 		t.Fatal("a refused card request reached the agent")
 	}
-	if status, _ := e.do(c, "GET", "/a2a/executor/.well-known/agent-card.json", ""); status != http.StatusOK {
+	// The headers a client sends for a card (testdata/a2a/card_fetch.json)
+	// pass, but only Accept reaches the agent: any other header, the task
+	// token included, would carry text to it.
+	b, err := os.ReadFile("testdata/a2a/card_fetch.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Headers map[string]string `json:"headers"`
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	var h []string
+	for k, v := range f.Headers {
+		if !strings.EqualFold(k, "connection") {
+			h = append(h, k, v)
+		}
+	}
+	h = append(h, "X-Probe", "secret text", tasktoken.Header, "a token", "Cookie", "a=b", "Accept-Language", "text")
+	if status, _ := e.do(c, "GET", "/a2a/executor/.well-known/agent-card.json", "", h...); status != http.StatusOK {
 		t.Fatalf("the card: status %d", status)
+	}
+	got := e.executor.reqs[len(e.executor.reqs)-1].Header
+	for k := range got {
+		if !strings.EqualFold(k, "Accept") && !strings.EqualFold(k, "Accept-Encoding") && !strings.EqualFold(k, "User-Agent") {
+			t.Errorf("header %s reached the agent: %q", k, got.Values(k))
+		}
+	}
+	if got.Get("Accept") != "*/*" || got.Get("User-Agent") != "" {
+		t.Errorf("forwarded headers: %v", got)
+	}
+	// An Accept outside the clients' set carries nothing either.
+	e.do(c, "GET", "/a2a/executor/.well-known/agent-card.json", "", "Accept", "text/plain; note=secret text")
+	if a := e.executor.reqs[len(e.executor.reqs)-1].Header.Get("Accept"); a != "" {
+		t.Errorf("Accept %q reached the agent", a)
+	}
+}
+
+// The envelope's values are checked too: a JSON-RPC 2.0 request whose id is
+// a string or number, and a message ID that is a string, each bounded.
+func TestAMessagesEnvelopeIsChecked(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	root := te.start()
+	long := strings.Repeat("x", 129)
+	env := func(jsonrpc, id, messageID string) string {
+		b := `{"method":"SendMessage","params":{"message":{"role":"ROLE_USER","parts":[{"text":"hi"}]`
+		if messageID != "" {
+			b += `,"messageId":` + messageID
+		}
+		b += `}}`
+		if jsonrpc != "" {
+			b += `,"jsonrpc":` + jsonrpc
+		}
+		if id != "" {
+			b += `,"id":` + id
+		}
+		return b + `}`
+	}
+	for name, c := range map[string]struct {
+		body, code string
+		status     int
+	}{
+		"jsonrpc 1.0":         {env(`"1.0"`, `1`, `"m1"`), CodeNotSingleRequest, http.StatusBadRequest},
+		"jsonrpc an object":   {env(`{"x":1}`, `1`, `"m1"`), CodeNotSingleRequest, http.StatusBadRequest},
+		"no jsonrpc":          {env(``, `1`, `"m1"`), CodeNotSingleRequest, http.StatusBadRequest},
+		"id an object":        {env(`"2.0"`, `{"a":"text for the agent"}`, `"m1"`), CodeNotSingleRequest, http.StatusBadRequest},
+		"id a list":           {env(`"2.0"`, `["text"]`, `"m1"`), CodeNotSingleRequest, http.StatusBadRequest},
+		"id true":             {env(`"2.0"`, `true`, `"m1"`), CodeNotSingleRequest, http.StatusBadRequest},
+		"id null":             {env(`"2.0"`, `null`, `"m1"`), CodeNotSingleRequest, http.StatusBadRequest},
+		"no id":               {env(`"2.0"`, ``, `"m1"`), CodeNotSingleRequest, http.StatusBadRequest},
+		"id too long":         {env(`"2.0"`, `"`+long+`"`, `"m1"`), CodeNotSingleRequest, http.StatusBadRequest},
+		"messageId an object": {env(`"2.0"`, `1`, `{"a":"text"}`), CodeA2AField, http.StatusForbidden},
+		"messageId empty":     {env(`"2.0"`, `1`, `""`), CodeA2AField, http.StatusForbidden},
+		"messageId too long":  {env(`"2.0"`, `1`, `"`+long+`"`), CodeA2AField, http.StatusForbidden},
+		"messageId a number":  {env(`"2.0"`, `1`, `7`), CodeA2AField, http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := te.agents["worker"].count()
+			status, _ := te.do(te.client(id(t, "agent", "planner")), "POST", "/a2a/worker/", c.body, tasktoken.Header, root)
+			if status != c.status || te.agents["worker"].count() != before || te.lastAudit().Code != c.code {
+				t.Fatalf("status %d, code %s, reached %v", status, te.lastAudit().Code, te.agents["worker"].count() != before)
+			}
+		})
+	}
+	for _, rid := range []string{`"a-uuid-like-id"`, `12345678901234567890123`, `-1.5e3`} {
+		if status, _ := te.do(te.client(id(t, "agent", "planner")), "POST", "/a2a/worker/", env(`"2.0"`, rid, `"m1"`),
+			tasktoken.Header, root); status != http.StatusOK {
+			t.Fatalf("id %s: status %d", rid, status)
+		}
 	}
 }
 

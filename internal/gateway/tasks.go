@@ -120,6 +120,22 @@ var (
 	a2aPartFields     = map[string]bool{"text": true, "metadata": true, "kind": true}
 )
 
+// maxIDLen bounds a request's id and a message's ID: the clients send UUIDs.
+const maxIDLen = 128
+
+// rpcID reports whether id is a JSON-RPC request id the gateway forwards: a
+// string or a number, of bounded length. A request without one is a
+// notification, which sends no message.
+func rpcID(id any) bool {
+	switch v := id.(type) {
+	case string:
+		return v != "" && len(v) <= maxIDLen
+	case json.Number:
+		return len(v) <= maxIDLen
+	}
+	return false
+}
+
 // a2aFieldNotAllowed returns the first field of a message-send request that
 // isn't allowed, named by its path, or "" if every one is.
 func a2aFieldNotAllowed(env map[string]any) string {
@@ -157,7 +173,7 @@ func a2aFieldNotAllowed(env map[string]any) string {
 	if role := msg["role"]; role != "ROLE_USER" && role != "user" {
 		return "params.message.role"
 	}
-	if _, ok := msg["messageId"].(string); !ok {
+	if id, ok := msg["messageId"].(string); !ok || id == "" || len(id) > maxIDLen {
 		return "params.message.messageId"
 	}
 	parts, _ := msg["parts"].([]any)
@@ -257,6 +273,14 @@ func (g *Gateway) a2aMessage(r *http.Request, rec *recordState) (*http.Request, 
 	env, prompt, isMessage, err := decodeA2A(body)
 	if err != nil {
 		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, "not a single JSON-RPC request: "+err.Error())
+		return nil, "", false
+	}
+	if v, _ := env["jsonrpc"].(string); v != "2.0" {
+		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, `not a JSON-RPC 2.0 request: jsonrpc must be "2.0"`)
+		return nil, "", false
+	}
+	if !rpcID(env["id"]) {
+		rec.deny(http.StatusBadRequest, CodeNotSingleRequest, fmt.Sprintf("a request's id must be a string or number of at most %d characters", maxIDLen))
 		return nil, "", false
 	}
 	if method, _ := env["method"].(string); !a2aStartsWork[method] || !isMessage {
