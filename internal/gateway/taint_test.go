@@ -986,3 +986,72 @@ func TestAReplyTaintsItsCallerAtTheEnd(t *testing.T) {
 		t.Fatal("the reply ended without tainting its caller")
 	}
 }
+
+// Each body chunk of a reply marks its caller before it's written: a target
+// tainted after the headers have gone, mid-stream, taints the caller before
+// the next chunk reaches it.
+func TestAReplysNextChunkTaintsItsCallerFirst(t *testing.T) {
+	te := setupTasks(t, scopeReadAndSendToDana)
+	root := te.start()
+	gotFirst, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	te.agents["worker"].respond = func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		io.WriteString(w, "first.")
+		w.(http.Flusher).Flush()
+		select {
+		case <-gotFirst:
+		case <-time.After(5 * time.Second):
+			t.Error("the caller never got the first chunk")
+			return
+		}
+		te.gw.taints.read("worker", "read_email", "elsewhere", te.gw.cfg.Tasks.now(), time.Hour, false)
+		io.WriteString(w, "second")
+		w.(http.Flusher).Flush()
+		<-release // the reply doesn't end while we look
+	}
+	req, _ := http.NewRequest("POST", te.gwURL+"/a2a/worker/", strings.NewReader(sendMessage("look")))
+	req.Header.Set(tasktoken.Header, root)
+	resp, err := te.client(id(t, "agent", "planner")).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	first := make([]byte, len("first."))
+	if _, err := io.ReadFull(resp.Body, first); err != nil {
+		t.Fatal(err)
+	}
+	if tainted(&te.gw.taints, "planner", "q", te.gw.cfg.Tasks.now()) {
+		t.Fatal("the caller was tainted before the worker was")
+	}
+	close(gotFirst)
+	second := make([]byte, 1)
+	if _, err := io.ReadFull(resp.Body, second); err != nil {
+		t.Fatal(err)
+	}
+	if !tainted(&te.gw.taints, "planner", "q", te.gw.cfg.Tasks.now()) {
+		t.Fatal("the next chunk reached the caller before it was tainted")
+	}
+}
+
+// An agent's reads are named once, and a later read whose values aren't
+// kept makes provenance unknown even when its first read's values were.
+func TestALaterUnkeptReadMakesProvenanceUnknown(t *testing.T) {
+	for _, firstUntrusted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("first read untrusted=%v", firstUntrusted), func(t *testing.T) {
+			ts := store()
+			ts.join("a", "planner", t0, ttl)
+			if firstUntrusted {
+				ts.readIn(ts.generation(), "worker", "read_email", "a", t0, ttl, false, false)
+			} else { // the engine's finding in an untrusted result: values kept
+				ts.readIn(ts.generation(), "worker", "read_email", "a", t0, ttl, true, false)
+			}
+			ts.readIn(ts.generation(), "worker", "list_files", "a", t0.Add(time.Minute), ttl, true, true)
+			var s seen
+			s.record(0, "a", "worker", "read_email", "q", []string{"nothing"}, t0.Add(-time.Minute), ttl)
+			at := t0.Add(2 * time.Minute)
+			if _, canSay := s.lookup("b", []string{"planner"}, ts.readers("planner", "b", at), "x@evil.example"); canSay {
+				t.Fatal("not_seen claimed behind a later read whose values aren't kept")
+			}
+		})
+	}
+}
